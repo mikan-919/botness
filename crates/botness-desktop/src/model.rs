@@ -11,11 +11,12 @@ pub enum Conn {
 }
 
 /// タイムラインの 1 行
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
+    /// 人間の発言や要約
     Entry(u64),
-    /// 実行中のストリーム出力
-    Live,
+    /// 続けて動いた Bot の応答（assistant エントリの seq）。live は末尾に実行中のストリーム出力があるか
+    Group { seqs: Vec<u64>, live: bool },
 }
 
 pub struct Model {
@@ -83,16 +84,25 @@ impl Model {
     /// 選択中の Bot の行。ツールの結果は呼び出し側の行にまとめ、要約済みのエントリは出さない
     pub fn rows(&self) -> Vec<Row> {
         let Some(id) = self.selected.as_deref() else { return vec![] };
-        let mut rows: Vec<Row> = self
+        let mut rows: Vec<Row> = vec![];
+        let shown = self
             .timelines
             .get(id)
             .into_iter()
             .flatten()
-            .filter(|e| e.role != "tool_result" && botness_client::superseded_reason(e).as_deref() != Some("compacted"))
-            .map(|e| Row::Entry(e.seq))
-            .collect();
+            .filter(|e| e.role != "tool_result" && botness_client::superseded_reason(e).as_deref() != Some("compacted"));
+        for e in shown {
+            match (e.role.as_str(), rows.last_mut()) {
+                ("assistant", Some(Row::Group { seqs, .. })) => seqs.push(e.seq),
+                ("assistant", _) => rows.push(Row::Group { seqs: vec![e.seq], live: false }),
+                _ => rows.push(Row::Entry(e.seq)),
+            }
+        }
         if self.live.get(id).is_some_and(|l| !l.is_empty()) {
-            rows.push(Row::Live);
+            match rows.last_mut() {
+                Some(Row::Group { live, .. }) => *live = true,
+                _ => rows.push(Row::Group { seqs: vec![], live: true }),
+            }
         }
         rows
     }
@@ -303,15 +313,20 @@ mod tests {
         assert!(matches!(&out[..], [TuiToDaemon::GetBotTimeline { bot_id, .. }] if bot_id == "a"));
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(2, "user", json!({"text": "x"})), entry(1, "user", json!({}))] });
         m.apply(DaemonToTui::StreamDelta { bot_id: "a".into(), kind: botness_protocol::DeltaKind::Text, chunk: "typing".into() });
-        assert_eq!(m.rows(), vec![Row::Entry(1), Row::Entry(2), Row::Live]);
+        let group = |seqs: &[u64], live: bool| Row::Group { seqs: seqs.to_vec(), live };
+        assert_eq!(m.rows(), vec![Row::Entry(1), Row::Entry(2), group(&[], true)]);
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(3, "assistant", json!({"text": "done"}))] });
-        assert_eq!(m.rows(), vec![Row::Entry(1), Row::Entry(2), Row::Entry(3)], "assistant entry replaces the live stream");
+        assert_eq!(m.rows(), vec![Row::Entry(1), Row::Entry(2), group(&[3], false)], "assistant entry replaces the live stream");
         assert!(!m.touched);
         let call = json!({"text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}]});
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(4, "assistant", call)] });
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(5, "tool_result", json!({"tool_call_id": "c1", "content": "ok"}))] });
         assert!(std::mem::take(&mut m.touched), "a new result re-measures its call row");
-        assert_eq!(m.rows().last(), Some(&Row::Entry(4)), "results are not rows of their own");
+        assert_eq!(m.rows().last(), Some(&group(&[3, 4], false)), "consecutive bot steps form one row; results are not rows of their own");
+        m.apply(DaemonToTui::StreamDelta { bot_id: "a".into(), kind: botness_protocol::DeltaKind::Thinking, chunk: "hm".into() });
+        assert_eq!(m.rows().last(), Some(&group(&[3, 4], true)), "the live stream joins the running group");
+        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(6, "user", json!({"text": "next"}))] });
+        assert_eq!(m.rows()[2..], [group(&[3, 4], false), Row::Entry(6), group(&[], true)], "a user message ends the group; the stream stays last");
         assert_eq!(m.result_for("c1").unwrap().seq, 5);
         let mut changed = entry(2, "user", json!({"text": "x"}));
         changed.lifecycle = json!({"Superseded": {"by_seq": 3, "reason": "re_read", "stub": ""}});

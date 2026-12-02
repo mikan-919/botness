@@ -14,7 +14,7 @@ use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, Inpu
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -51,13 +51,13 @@ fn centered(child: impl IntoElement) -> Div {
 /// ツールの出力を開いたときに見せる最大行数
 const OUTPUT_LINES: usize = 400;
 
-/// ストリーム中の出力を見せる枠の最大の高さ。超えた分は枠の中でスクロールする
-const LIVE_HEIGHT: f32 = 220.;
+/// Bot の作業（思考・ツール・途中の発言・ストリーム出力）を入れる枠の最大の高さ。超えた分は枠の中でスクロールする
+const STEPS_HEIGHT: f32 = 260.;
 /// 枠の上下をぼかす高さ
-const LIVE_FADE: f32 = 28.;
+const STEPS_FADE: f32 = 28.;
 /// 1 フレームで残りの距離のどれだけ進むか（0〜1。大きいほど速く追いつく）
-const LIVE_LERP: f32 = 0.18;
-/// 枠に入れておく末尾の行数
+const STEPS_LERP: f32 = 0.18;
+/// ストリーム出力のうち枠に入れておく末尾の行数
 const LIVE_KEEP_LINES: usize = 200;
 
 /// 判断の帯やレビューで、入力欄に何を書いているか
@@ -69,11 +69,19 @@ pub enum Action {
     Comment { path: String, line: usize },
 }
 
-/// タイムラインの行が前後の行とつながっているか（同じ Bot の応答が続いている）
-#[derive(Clone, Copy, Default)]
-pub struct Join {
-    pub before: bool,
-    pub after: bool,
+/// 作業の枠 1 つ分のスクロール状態
+pub struct StepsScroll {
+    handle: ScrollHandle,
+    /// 描画中のスクロール位置（下向きが正）
+    offset: f32,
+    /// 中身の量（項目数、ストリーム出力の長さ）。変わったら一番下へ送る
+    size: (usize, usize),
+    /// 一番下へ送っている途中か。中身が増えた直後は寸法の計測が 1 フレーム遅れるので、数フレームは続ける
+    follow: u8,
+    /// 作ったばかり（まだ計測されていない）
+    fresh: bool,
+    /// 次のフレームで、動かさずに一番下へ合わせる
+    snap: bool,
 }
 
 pub struct Review {
@@ -121,9 +129,8 @@ pub struct BotnessApp {
     new_bot_input: Entity<InputState>,
     /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
     expanded: HashSet<String>,
-    /// ストリーム中の出力の枠のスクロール位置（描画中の値。目標は一番下）
-    live_scroll: ScrollHandle,
-    live_offset: f32,
+    /// 作業の枠ごとのスクロール状態（キーはまとまりの先頭の seq）
+    steps_scroll: HashMap<u64, StepsScroll>,
     /// 入力欄の placeholder を合わせた Bot
     placeholder_for: Option<String>,
     _subs: Vec<Subscription>,
@@ -316,8 +323,7 @@ impl BotnessApp {
             creating: None,
             new_bot_input,
             expanded: HashSet::new(),
-            live_scroll: ScrollHandle::new(),
-            live_offset: 0.,
+            steps_scroll: HashMap::new(),
             placeholder_for: None,
             mention: None,
             last_sent: None,
@@ -385,32 +391,27 @@ impl BotnessApp {
     fn sync_rows(&mut self) {
         let new = self.model.rows();
         let touched = std::mem::take(&mut self.model.touched);
-        // ストリームが終わったら、次のストリームは枠の先頭から始める
-        if new.last() != Some(&Row::Live) {
-            self.live_offset = 0.;
-            self.live_scroll.set_offset(point(px(0.), px(0.)));
-        }
+        let live = |rows: &[Row]| matches!(rows.last(), Some(Row::Group { live: true, .. }));
         if new == self.rows {
             let n = new.len();
             if touched {
                 self.list.splice(0..n, n);
-            } else if new.last() == Some(&Row::Live) {
+            } else if live(&new) {
+                // ストリーム出力が伸びた最後の行だけ測り直す
                 self.list.splice(n - 1..n, 1);
             }
             return;
         }
         let old = std::mem::replace(&mut self.rows, new);
-        let keep = old.iter().zip(&self.rows).take_while(|(a, b)| a == b && **a != Row::Live).count();
-        let appended_only = !old.is_empty() && keep == old.iter().filter(|r| **r != Row::Live).count();
-        if !appended_only {
+        let keep = old.iter().zip(&self.rows).take_while(|(a, b)| a == b).count();
+        if keep == 0 {
             self.list.reset(self.rows.len());
         } else if touched {
             // 既存の行の中身も変わった（ツールの結果が届いた）ので全体を測り直す
             self.list.splice(0..old.len(), self.rows.len());
         } else {
-            // 直前の行も、後ろに応答が続くかで下の余白が変わるので測り直す
-            let from = keep.saturating_sub(1);
-            self.list.splice(from..old.len(), self.rows.len() - from);
+            // 末尾のまとまりに手順が増えた、または行が足された
+            self.list.splice(keep..old.len(), self.rows.len() - keep);
         }
     }
 
@@ -423,6 +424,7 @@ impl BotnessApp {
             self.action = None;
             self.settings = None;
             self.expanded.clear();
+            self.steps_scroll.clear();
             self.sync_rows();
         }
         let _ = window;
@@ -861,23 +863,15 @@ impl BotnessApp {
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
     fn turn(seq: Option<u64>, who: impl IntoElement, body: impl IntoElement) -> Div {
-        Self::turn_in(seq, Some(who.into_any_element()), body, Join::default())
-    }
-
-    /// join で前後の行とつなげる。つながった側は余白を詰め、続きの行では番号と発言者名を出さない
-    fn turn_in(seq: Option<u64>, who: Option<AnyElement>, body: impl IntoElement, join: Join) -> Div {
         h_flex()
             .items_start()
             .px_8()
-            .when(join.before, |d| d.pt_0p5())
-            .when(!join.before, |d| d.pt_2p5())
-            .when(join.after, |d| d.pb_0p5())
-            .when(!join.after, |d| d.pb_2p5())
+            .py_2p5()
             .gap_4()
             .child(
                 div().w(px(28.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().child(seq.map(|s| s.to_string()).unwrap_or_default()),
             )
-            .child(v_flex().flex_1().min_w_0().gap_1().children(who).child(body))
+            .child(v_flex().flex_1().min_w_0().gap_1().child(who).child(body))
     }
 
     /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す
@@ -984,7 +978,7 @@ impl BotnessApp {
         self.fold_row(id, icon, parts, color, pending && !waiting, body, cx)
     }
 
-    fn render_entry(&self, e: &TimelineEntry, join: Join, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(&self, e: &TimelineEntry, cx: &mut Context<Self>) -> AnyElement {
         let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
         match e.role.as_str() {
             "user" => {
@@ -1017,122 +1011,148 @@ impl BotnessApp {
                 let source = e.payload["source"].as_str().unwrap_or("user");
                 Self::turn(Some(e.seq), label(source_label(source).into()), div().text_color(c(pal::TEXT)).child(text)).into_any_element()
             }
-            "assistant" => {
-                let bot = self.model.selected.clone().unwrap_or_default();
-                let text = e.payload["text"].as_str().unwrap_or("").trim().to_string();
-                let thinking = e.payload["thinking"].as_str().unwrap_or("").trim().to_string();
-                let calls: Vec<Value> = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
-                let thought = (!thinking.is_empty()).then(|| {
-                    // 丸の中のチェック
-                    let icon = div()
-                        .size(px(13.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(c(pal::FAINT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(8.))
-                        .text_color(c(pal::FAINT))
-                        .child("✓")
-                        .into_any_element();
-                    let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.clone()).into_any_element();
-                    let parts = vec![div().flex_none().child("Thought").into_any_element()];
-                    self.fold_row(format!("think-{}", e.seq), icon, parts, c(pal::MUTED), false, Some(body), cx)
-                });
-                let body = v_flex()
-                    .gap_1()
-                    .children(thought)
-                    .when(!text.is_empty(), |d| d.child(div().py_0p5().text_color(c(pal::TEXT)).child(text)))
-                    .children(calls.iter().map(|call| self.render_call(call, cx)));
-                // 続けて動いている間は、最初の 1 回だけ番号と名前を出す
-                let (seq, who) = if join.before { (None, None) } else { (Some(e.seq), Some(label(bot).into_any_element())) };
-                Self::turn_in(seq, who, body, join).into_any_element()
-            }
             _ => div().into_any_element(),
         }
     }
 
-    /// Bot の応答（またはストリーム中の出力）の行か
-    fn is_bot_row(&self, ix: Option<usize>) -> bool {
-        match ix.and_then(|i| self.rows.get(i)) {
-            Some(Row::Live) => true,
-            Some(Row::Entry(seq)) => self.model.entry(*seq).is_some_and(|e| e.role == "assistant"),
-            None => false,
+    /// Bot の 1 手（思考・発言・ツール呼び出し）を作業の枠に並べる項目にする。with_text が false なら発言は除く
+    fn render_steps(&self, e: &TimelineEntry, with_text: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let text = e.payload["text"].as_str().unwrap_or("").trim().to_string();
+        let thinking = e.payload["thinking"].as_str().unwrap_or("").trim().to_string();
+        let calls: Vec<Value> = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
+        let mut out = vec![];
+        if !thinking.is_empty() {
+            // 丸の中のチェック
+            let icon = div()
+                .size(px(13.))
+                .rounded_full()
+                .border_1()
+                .border_color(c(pal::FAINT))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(8.))
+                .text_color(c(pal::FAINT))
+                .child("✓")
+                .into_any_element();
+            let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking).into_any_element();
+            let parts = vec![div().flex_none().child("Thought").into_any_element()];
+            out.push(self.fold_row(format!("think-{}", e.seq), icon, parts, c(pal::MUTED), false, Some(body), cx));
         }
+        if with_text && !text.is_empty() {
+            out.push(div().py_0p5().text_color(c(pal::TEXT)).child(text).into_any_element());
+        }
+        out.extend(calls.iter().map(|call| self.render_call(call, cx)));
+        out
+    }
+
+    /// 続けて動いた Bot の応答 1 まとまり。作業（思考・ツール・途中の発言・ストリーム出力）は高さに上限のある枠に入れ、
+    /// 中身が増えたら枠の一番下へなめらかに送る。最後の発言（ツールを呼ばずに終えた返答）だけは枠の外に出す
+    fn render_group(&mut self, seqs: &[u64], live: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let bot = self.model.selected.clone().unwrap_or_default();
+        let entries: Vec<TimelineEntry> = seqs.iter().filter_map(|s| self.model.entry(*s).cloned()).collect();
+        let answer = entries
+            .last()
+            .filter(|e| !live && e.payload["tool_calls"].as_array().is_none_or(|a| a.is_empty()))
+            .map(|e| e.payload["text"].as_str().unwrap_or("").trim().to_string())
+            .filter(|t| !t.is_empty());
+        let mut items: Vec<AnyElement> = vec![];
+        for (i, e) in entries.iter().enumerate() {
+            let is_answer = answer.is_some() && i + 1 == entries.len();
+            items.extend(self.render_steps(e, !is_answer, cx));
+        }
+        let live_text = if live { self.model.live.get(&bot).cloned().unwrap_or_default() } else { String::new() };
+        if live {
+            // 描画が重くならないように末尾だけ持つ（枠の高さより十分多い行数）
+            let tail: Vec<&str> = live_text.lines().rev().take(LIVE_KEEP_LINES).collect::<Vec<_>>().into_iter().rev().collect();
+            let caret = div().w(px(7.)).h(px(15.)).flex_none().bg(c(pal::TEXT)).with_animation(
+                "caret",
+                Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 0.9)),
+                |d, t| d.opacity(t),
+            );
+            // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
+            items.push(
+                h_flex().items_end().gap_1().child(div().min_w_0().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret).into_any_element(),
+            );
+        }
+        let key = seqs.first().copied().unwrap_or(u64::MAX);
+        let size = (items.len(), live_text.len());
+        let steps = (!items.is_empty()).then(|| self.steps_box(key, size, items, window));
+        let body = v_flex().gap_1().children(steps).children(answer.map(|t| div().pt_1().text_color(c(pal::TEXT)).child(t)));
+        Self::turn(seqs.first().copied(), div().text_xs().text_color(c(pal::FAINT)).child(bot), body).into_any_element()
+    }
+
+    /// 上下がぼやける、高さに上限のある枠。中身の量（size）が変わったら一番下へ毎フレーム少しずつ近づける（LERP）。
+    /// 変わっていない間は手でスクロールした位置を保つ（途中の項目を開いても下へ戻されない）
+    fn steps_box(&mut self, key: u64, size: (usize, usize), items: Vec<AnyElement>, window: &mut Window) -> AnyElement {
+        let st = self.steps_scroll.entry(key).or_insert_with(|| StepsScroll { handle: ScrollHandle::new(), offset: 0., size, follow: 0, fresh: true, snap: false });
+        // 目標は前のフレームで計測した一番下の位置
+        let target = f32::from(st.handle.max_offset().height);
+        if st.fresh {
+            // 最初の描画では寸法が分からないので、次のフレームで一番下に合わせる（過去のまとまりをいちいち流さない）
+            st.fresh = false;
+            st.snap = true;
+            window.request_animation_frame();
+        } else if st.snap {
+            st.snap = false;
+            st.offset = target;
+        } else {
+            if st.size != size {
+                st.size = size;
+                st.follow = 3;
+            }
+            if st.follow > 0 {
+                let gap = target - st.offset;
+                if gap.abs() > 0.5 {
+                    st.offset += gap * STEPS_LERP;
+                } else {
+                    st.offset = target;
+                    st.follow -= 1;
+                }
+                window.request_animation_frame();
+            } else {
+                // 手でスクロールした位置
+                st.offset = -f32::from(st.handle.offset().y);
+            }
+        }
+        st.handle.set_offset(point(px(0.), px(-st.offset)));
+        let overflow = target > 0.5;
+        let (top, bottom) = (overflow && st.offset > 1., overflow && target - st.offset > 1.);
+        let fade = |angle: f32| {
+            div().absolute().left_0().right_0().h(px(STEPS_FADE)).bg(linear_gradient(
+                angle,
+                linear_color_stop(c(pal::BG).opacity(0.), 0.),
+                linear_color_stop(c(pal::BG), 1.),
+            ))
+        };
+        div()
+            .relative()
+            .w_full()
+            .child(
+                v_flex()
+                    .id(("steps", key as usize))
+                    .w_full()
+                    .max_h(px(STEPS_HEIGHT))
+                    .overflow_y_scroll()
+                    .track_scroll(&st.handle)
+                    .gap_1()
+                    // 上下のフェードに文字が隠れきらないように余白を取る
+                    .when(overflow, |d| d.py(px(STEPS_FADE / 2.)))
+                    .children(items),
+            )
+            // 上端は 0 度（下から上へ透明 → 背景色）、下端は 180 度
+            .when(top, |d| d.child(fade(0.).top_0()))
+            .when(bottom, |d| d.child(fade(180.).bottom_0()))
+            .into_any_element()
     }
 
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // 連続した Bot の応答は 1 つのまとまりとして詰めて表示する
-        let join = if self.is_bot_row(Some(ix)) {
-            Join { before: self.is_bot_row(ix.checked_sub(1)), after: self.is_bot_row(Some(ix + 1)) }
-        } else {
-            Join::default()
-        };
-        let row = match self.rows.get(ix) {
-            Some(Row::Entry(seq)) => match self.model.entry(*seq).cloned() {
-                Some(e) => self.render_entry(&e, join, cx),
+        let row = match self.rows.get(ix).cloned() {
+            Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
+                Some(e) => self.render_entry(&e, cx),
                 None => div().into_any_element(),
             },
-            Some(Row::Live) => {
-                let bot = self.model.selected.clone().unwrap_or_default();
-                let live = self.model.live.get(&bot).cloned().unwrap_or_default();
-                // 描画が重くならないように末尾だけ持つ（枠の高さより十分多い行数）
-                let tail: Vec<&str> = live.lines().rev().take(LIVE_KEEP_LINES).collect::<Vec<_>>().into_iter().rev().collect();
-                let caret = div().w(px(7.)).h(px(15.)).flex_none().bg(c(pal::TEXT)).with_animation(
-                    "caret",
-                    Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 0.9)),
-                    |d, t| d.opacity(t),
-                );
-                // 一番下へ毎フレーム少しずつ近づける（LERP）。前のフレームの計測結果を目標に使う
-                let target = f32::from(self.live_scroll.max_offset().height);
-                let gap = target - self.live_offset;
-                if gap.abs() > 0.5 {
-                    self.live_offset += gap * LIVE_LERP;
-                    window.request_animation_frame();
-                } else {
-                    self.live_offset = target;
-                }
-                self.live_scroll.set_offset(point(px(0.), px(-self.live_offset)));
-                let overflow = target > 0.5;
-                let fade = |angle: f32| {
-                    div().absolute().left_0().right_0().h(px(LIVE_FADE)).bg(linear_gradient(
-                        angle,
-                        linear_color_stop(c(pal::BG).opacity(0.), 0.),
-                        linear_color_stop(c(pal::BG), 1.),
-                    ))
-                };
-                let text = h_flex()
-                    .items_end()
-                    .gap_1()
-                    // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
-                    .child(div().min_w_0().text_color(c(pal::MUTED)).child(tail.join("\n")))
-                    .child(caret);
-                let window_el = div()
-                    .relative()
-                    .w_full()
-                    .child(
-                        div()
-                            .id("live-scroll")
-                            .w_full()
-                            .max_h(px(LIVE_HEIGHT))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.live_scroll)
-                            // 上下のフェードに文字が隠れきらないように余白を取る
-                            .when(overflow, |d| d.py(px(LIVE_FADE / 2.)))
-                            .child(text),
-                    )
-                    // 上端は 0 度（下から上へ透明 → 背景色）、下端は 180 度
-                    .when(overflow && self.live_offset > 1., |d| d.child(fade(0.).top_0()))
-                    .when(overflow && gap.abs() > 1., |d| d.child(fade(180.).bottom_0()));
-                Self::turn_in(
-                    None,
-                    (!join.before).then(|| div().text_xs().text_color(c(pal::FAINT)).child(bot).into_any_element()),
-                    window_el,
-                    join,
-                )
-                .into_any_element()
-            }
+            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
             None => div().into_any_element(),
         };
         centered(row).into_any_element()
