@@ -702,6 +702,22 @@ impl Daemon {
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
             }
+            TuiToDaemon::CreateBot { bot_id } => {
+                anyhow::ensure!(config::valid_bot_id(&bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");
+                let dir = self.home.bot_dir(&bot_id);
+                anyhow::ensure!(!dir.exists(), "bot `{bot_id}` already exists");
+                std::fs::create_dir_all(&dir)?;
+                let toml = format!("name = \"{bot_id}\"\n");
+                std::fs::write(dir.join("bot.toml"), &toml)?;
+                if let Err(e) = self.register(&bot_id, false).await {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(e);
+                }
+                self.emit(self.snapshot());
+                // 要求元には Bot 一覧を BotConfig より先に届ける（broadcast 経由だと順序が保証されない）
+                let _ = tx.send(self.snapshot());
+                let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
         }
         Ok(())
     }

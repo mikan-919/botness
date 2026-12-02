@@ -79,6 +79,10 @@ pub struct BotnessApp {
     settings: Option<String>,
     saving: bool,
     settings_input: Entity<InputState>,
+    /// サイドバーで新しい Bot の名前を入力中か、作成の返事待ちの bot_id
+    adding_bot: bool,
+    creating: Option<String>,
+    new_bot_input: Entity<InputState>,
     /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
     expanded: HashSet<String>,
     /// 入力欄の placeholder を合わせた Bot
@@ -175,6 +179,7 @@ impl BotnessApp {
         let action_input = cx.new(|cx| InputState::new(window, cx));
         let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder("What should change overall? (optional)"));
         let settings_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder("bot id (a-z 0-9 _ -)"));
         let subs = vec![
             cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -184,6 +189,11 @@ impl BotnessApp {
             cx.subscribe_in(&action_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.submit_action(window, cx);
+                }
+            }),
+            cx.subscribe_in(&new_bot_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.create_bot(window, cx);
                 }
             }),
             cx.subscribe_in(&summary_input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -231,6 +241,9 @@ impl BotnessApp {
             settings: None,
             saving: false,
             settings_input,
+            adding_bot: false,
+            creating: None,
+            new_bot_input,
             expanded: HashSet::new(),
             placeholder_for: None,
             _subs: subs,
@@ -244,7 +257,14 @@ impl BotnessApp {
     fn on_incoming(&mut self, msg: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
             Incoming::Event(DaemonToTui::BotConfig { bot_id, toml }) => {
-                if self.settings.as_ref() == Some(&bot_id) {
+                if self.creating.as_ref() == Some(&bot_id) {
+                    // 作ったばかりの Bot を選び、そのまま設定を開く
+                    self.creating = None;
+                    self.select_bot(bot_id.clone(), window, cx);
+                    self.settings = Some(bot_id.clone());
+                    self.settings_input.update(cx, |s, cx| s.set_value(toml, window, cx));
+                    self.model.set_status(format!("Created {bot_id}. Set it up, then press Start."));
+                } else if self.settings.as_ref() == Some(&bot_id) {
                     if std::mem::take(&mut self.saving) {
                         self.settings = None;
                         self.model.set_status(format!("Saved. {bot_id} reloaded its settings."));
@@ -253,9 +273,10 @@ impl BotnessApp {
                     }
                 }
             }
-            Incoming::Event(ev @ DaemonToTui::Error { .. }) if self.saving => {
-                // 保存に失敗した。編集中の内容はそのまま残す
+            Incoming::Event(ev @ DaemonToTui::Error { .. }) if self.saving || self.creating.is_some() => {
+                // 保存や作成に失敗した。編集中の内容はそのまま残す
                 self.saving = false;
+                self.creating = None;
                 for m in self.model.apply(ev) {
                     self.send(m);
                 }
@@ -495,6 +516,27 @@ impl BotnessApp {
                         .when(!self.model.items.is_empty(), |d| d.child(Self::section("Waiting on you")).children(waiting))
                         .child(Self::section("Bots"))
                         .children(bots)
+                        .child(if self.adding_bot {
+                            div().mx_2().px_2().py_1().child(Input::new(&self.new_bot_input)).into_any_element()
+                        } else {
+                            div()
+                                .id("new-bot")
+                                .mx_2()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(6.))
+                                .text_sm()
+                                .text_color(c(pal::FAINT))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                .child("+ New bot")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.adding_bot = true;
+                                    window.focus(&this.new_bot_input.focus_handle(cx));
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        })
                         .when(!self.model.tasks.is_empty(), |d| d.child(Self::section("Shared work")).children(tasks))
                         .overflow_y_scrollbar(),
                 ),
@@ -511,7 +553,7 @@ impl BotnessApp {
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(b) = self.model.selected_bot().cloned() else {
             let msg = match self.model.conn {
-                Conn::Connected if self.model.bots.is_empty() => "No bots yet. Add a folder under ~/.botness/bots/ and reload.",
+                Conn::Connected if self.model.bots.is_empty() => "No bots yet. Press + New bot on the left to add one.",
                 Conn::Connected => "Pick a bot on the left to see what it is doing.",
                 _ => "Waiting for botnessd. Start it with `botnessd` and this window connects on its own.",
             };
@@ -843,6 +885,18 @@ impl BotnessApp {
             })
             .when(!editing, |d| d.child(actions))
             .into_any_element()
+    }
+
+    /// 空のまま Enter で入力をやめる。id の検査は daemon に任せる
+    fn create_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.new_bot_input.read(cx).value().trim().to_string();
+        self.adding_bot = false;
+        self.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
+        if !id.is_empty() {
+            self.send(TuiToDaemon::CreateBot { bot_id: id.clone() });
+            self.creating = Some(id);
+        }
+        cx.notify();
     }
 
     fn open_settings(&mut self, bot: String, window: &mut Window, cx: &mut Context<Self>) {

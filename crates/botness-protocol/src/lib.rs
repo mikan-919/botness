@@ -241,6 +241,8 @@ pub enum TuiToDaemon {
     GetBotConfig { bot_id: String },
     /// bot.toml を書き換えて読み直す。読み直せない内容なら元に戻して Error、成功なら BotConfig を返す
     SaveBotConfig { bot_id: String, toml: String },
+    /// bots/<bot_id>/bot.toml を作って登録する（起動はしない）。成功したら BotConfig を返す
+    CreateBot { bot_id: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
