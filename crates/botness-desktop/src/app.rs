@@ -701,7 +701,8 @@ impl BotnessApp {
                 Self::turn(
                     None,
                     div().text_xs().text_color(c(pal::FAINT)).child(bot),
-                    h_flex().items_end().gap_1().child(div().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret),
+                    // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
+                    h_flex().items_end().gap_1().child(div().min_w_0().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret),
                 )
                 .into_any_element()
             }
