@@ -89,6 +89,8 @@ pub struct Llm {
     pub kind: Kind,
     pub base_url: String,
     pub api_key: Option<String>,
+    /// Provider::tool_history_as_text（openai_compat のみ）
+    pub tool_history_as_text: bool,
     http: reqwest::Client,
 }
 
@@ -97,7 +99,7 @@ pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 impl Llm {
     pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
-        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, http }
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, http }
     }
 
     pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
@@ -119,12 +121,14 @@ impl Llm {
             }
             .into()
         });
-        Llm::new(kind, p.base_url.clone().unwrap_or_else(|| default_url.into()), env.get(&key_env).cloned())
+        let mut llm = Llm::new(kind, p.base_url.clone().unwrap_or_else(|| default_url.into()), env.get(&key_env).cloned());
+        llm.tool_history_as_text = p.tool_history_as_text;
+        llm
     }
 
     fn build(&self, req: &LlmRequest) -> reqwest::RequestBuilder {
         let (url, body) = match self.kind {
-            Kind::OpenAi => (format!("{}/chat/completions", self.base_url), openai_body(req)),
+            Kind::OpenAi => (format!("{}/chat/completions", self.base_url), openai_body(req, self.tool_history_as_text)),
             Kind::Anthropic => (format!("{}/messages", self.base_url), anthropic_body(req)),
             Kind::Gemini => (format!("{}/models/{}:streamGenerateContent?alt=sse", self.base_url, req.model), gemini_body(req)),
         };
@@ -295,7 +299,9 @@ impl Acc {
                 extra: c.extra,
             })
             .collect();
-        LlmResponse { text: self.text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0 }
+        // 思考と同じ文を本文にも入れて返すプロバイダがある。同じなら本文は空にする
+        let text = if !self.thinking.is_empty() && self.text.trim() == self.thinking.trim() { String::new() } else { self.text };
+        LlmResponse { text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0 }
     }
 
     fn openai(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
@@ -307,11 +313,10 @@ impl Acc {
             self.text.push_str(t);
             emit(DeltaKind::Text, t);
         }
-        for key in ["reasoning_content", "reasoning"] {
-            if let Some(t) = d[key].as_str().filter(|t| !t.is_empty()) {
-                self.thinking.push_str(t);
-                emit(DeltaKind::Thinking, t);
-            }
+        // 両方の名前で同じ内容を送るプロバイダがあるので、先に見つかった方だけ使う
+        if let Some(t) = ["reasoning_content", "reasoning"].iter().find_map(|k| d[*k].as_str().filter(|t| !t.is_empty())) {
+            self.thinking.push_str(t);
+            emit(DeltaKind::Thinking, t);
         }
         for tc in d["tool_calls"].as_array().into_iter().flatten() {
             let idx = tc["index"].as_u64().unwrap_or(self.calls.len() as u64);
@@ -443,23 +448,34 @@ fn args_object(a: &Value) -> Value {
     }
 }
 
-fn openai_body(req: &LlmRequest) -> Value {
+fn call_args(c: &ToolCall) -> String {
+    match &c.arguments {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+
+/// as_text: ツールの結果を、どの呼び出しへの結果かを添えた user の文にする（tool 履歴を捨てるプロバイダ向け）。
+/// assistant 側の tool_calls はそのまま送る。呼び出しを文にすると、モデルがその書式を真似て本当の呼び出しをしなくなる
+fn openai_body(req: &LlmRequest, as_text: bool) -> Value {
     let mut msgs = vec![json!({"role": "system", "content": req.system})];
+    let mut args_of: HashMap<&str, String> = HashMap::new();
     for m in req.messages {
         msgs.push(match m {
             Msg::User(t) => json!({"role": "user", "content": t}),
+            Msg::Tool { call_id, name, content } if as_text => {
+                let args = args_of.get(call_id.as_str()).cloned().unwrap_or_default();
+                json!({"role": "user", "content": format!("[tool result] {name} {args} returned:\n{content}")})
+            }
             Msg::Assistant { text, calls } => {
                 let mut a = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+                for c in calls {
+                    args_of.insert(&c.id, call_args(c));
+                }
                 if !calls.is_empty() {
                     a["tool_calls"] = calls
                         .iter()
-                        .map(|c| {
-                            let args = match &c.arguments {
-                                Value::String(s) => s.clone(),
-                                v => v.to_string(),
-                            };
-                            json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": args}})
-                        })
+                        .map(|c| json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": call_args(c)}}))
                         .collect();
                 }
                 a
@@ -583,6 +599,30 @@ fn gemini_body(req: &LlmRequest) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_history_as_text_and_duplicate_reasoning() {
+        let call = ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({"cmd": "ls"}), extra: None };
+        let msgs = [
+            Msg::User("go".into()),
+            Msg::Assistant { text: String::new(), calls: vec![call] },
+            Msg::Tool { call_id: "c1".into(), name: "bash".into(), content: "a.txt".into() },
+        ];
+        let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0 };
+        let normal = openai_body(&req, false);
+        assert_eq!(normal["messages"][3]["role"], "tool");
+        assert_eq!(normal["messages"][2]["tool_calls"][0]["function"]["arguments"], r#"{"cmd":"ls"}"#);
+        let text = openai_body(&req, true);
+        assert_eq!(text["messages"][2], normal["messages"][2], "the model's own calls stay native so it does not imitate a text format");
+        assert_eq!(text["messages"][3], json!({"role": "user", "content": "[tool result] bash {\"cmd\":\"ls\"} returned:\na.txt"}));
+
+        // reasoning と reasoning_content の両方で同じ思考が届く。思考を本文にも入れてくる
+        let r = run(
+            Kind::OpenAi,
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"hm\",\"reasoning_content\":\"hm\",\"content\":\"hm\"}}]}\n\ndata: [DONE]\n\n",
+        );
+        assert_eq!((r.thinking.as_str(), r.text.as_str()), ("hm", ""));
+    }
 
     fn run(kind: Kind, sse: &str) -> LlmResponse {
         let mut acc = Acc::default();

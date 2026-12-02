@@ -94,6 +94,10 @@ pub struct Provider {
     pub kind: String,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    /// openai_compat で、ツールの呼び出しと結果を普通の文として送る。
+    /// role = "tool" や tool_calls の履歴をモデルに渡さないプロバイダ向け（渡らないとモデルは同じツールを呼び続ける）
+    #[serde(default)]
+    pub tool_history_as_text: bool,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -213,7 +217,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     let provider_name = bot.model_provider.or(d.model_provider.clone());
     let provider = match &provider_name {
         Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
-        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None },
+        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false },
     };
     if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
         return Err(format!("unknown provider kind `{}`", provider.kind));
