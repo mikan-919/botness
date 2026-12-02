@@ -237,6 +237,10 @@ pub enum TuiToDaemon {
     StartBot { bot_id: String },
     StopBot { bot_id: String },
     ReloadBot { bot_id: String },
+    /// bot.toml の中身を BotConfig で返す
+    GetBotConfig { bot_id: String },
+    /// bot.toml を書き換えて読み直す。読み直せない内容なら元に戻して Error、成功なら BotConfig を返す
+    SaveBotConfig { bot_id: String, toml: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -262,6 +266,7 @@ pub enum DaemonToTui {
     ItemResolved { item_id: String, status: String },
     ContextSuperseded { bot_id: String, target_seq: u64, by_seq: u64, reason: String },
     SharedContextAppended { entry_id: u64, author_bot: String, kind: String, content: String },
+    BotConfig { bot_id: String, toml: String },
     Error { code: String, message: String },
 }
 
@@ -272,7 +277,8 @@ impl DaemonToTui {
             DaemonToTui::BotTimeline { bot_id, .. }
             | DaemonToTui::BotStatusChanged { bot_id, .. }
             | DaemonToTui::StreamDelta { bot_id, .. }
-            | DaemonToTui::ContextSuperseded { bot_id, .. } => Some(bot_id),
+            | DaemonToTui::ContextSuperseded { bot_id, .. }
+            | DaemonToTui::BotConfig { bot_id, .. } => Some(bot_id),
             DaemonToTui::ItemCreated { item } => Some(&item.bot_id),
             _ => None,
         }

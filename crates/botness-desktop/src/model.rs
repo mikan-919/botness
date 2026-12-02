@@ -185,6 +185,8 @@ impl Model {
                 self.set_status(format!("{author_bot} {what}: {}", botness_client::short(&content, 120)));
             }
             DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
+            // 設定の編集画面（app.rs）が受け取る
+            DaemonToTui::BotConfig { .. } => {}
         }
         out
     }

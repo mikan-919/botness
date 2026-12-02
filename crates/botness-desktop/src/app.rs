@@ -4,7 +4,7 @@
 use crate::bridge::Incoming;
 use crate::model::{Conn, Model, Row};
 use botness_client::{parse_diff, request_id, short, superseded_reason, DiffLine};
-use botness_protocol::{BotItemSummary, BotStatus, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
+use botness_protocol::{BotItemSummary, BotStatus, DaemonToTui, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -75,6 +75,10 @@ pub struct BotnessApp {
     summary_input: Entity<InputState>,
     action: Option<Action>,
     review: Option<Review>,
+    /// bot.toml を編集中の Bot と、保存の返事待ちか
+    settings: Option<String>,
+    saving: bool,
+    settings_input: Entity<InputState>,
     /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
     expanded: HashSet<String>,
     /// 入力欄の placeholder を合わせた Bot
@@ -170,6 +174,7 @@ impl BotnessApp {
         let prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Message a bot"));
         let action_input = cx.new(|cx| InputState::new(window, cx));
         let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder("What should change overall? (optional)"));
+        let settings_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let subs = vec![
             cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -187,9 +192,9 @@ impl BotnessApp {
                 }
             }),
         ];
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(msg) = events.next().await {
-                if this.update(cx, |this, cx| this.on_incoming(msg, cx)).is_err() {
+                if this.update_in(cx, |this, window, cx| this.on_incoming(msg, window, cx)).is_err() {
                     break;
                 }
             }
@@ -223,6 +228,9 @@ impl BotnessApp {
             summary_input,
             action: None,
             review: None,
+            settings: None,
+            saving: false,
+            settings_input,
             expanded: HashSet::new(),
             placeholder_for: None,
             _subs: subs,
@@ -233,8 +241,25 @@ impl BotnessApp {
         let _ = self.cmd.send(m);
     }
 
-    fn on_incoming(&mut self, msg: Incoming, cx: &mut Context<Self>) {
+    fn on_incoming(&mut self, msg: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
+            Incoming::Event(DaemonToTui::BotConfig { bot_id, toml }) => {
+                if self.settings.as_ref() == Some(&bot_id) {
+                    if std::mem::take(&mut self.saving) {
+                        self.settings = None;
+                        self.model.set_status(format!("Saved. {bot_id} reloaded its settings."));
+                    } else {
+                        self.settings_input.update(cx, |s, cx| s.set_value(toml, window, cx));
+                    }
+                }
+            }
+            Incoming::Event(ev @ DaemonToTui::Error { .. }) if self.saving => {
+                // 保存に失敗した。編集中の内容はそのまま残す
+                self.saving = false;
+                for m in self.model.apply(ev) {
+                    self.send(m);
+                }
+            }
             Incoming::Connected => {
                 self.model.conn = Conn::Connected;
                 self.model.status.clear();
@@ -283,6 +308,7 @@ impl BotnessApp {
             }
             self.review = None;
             self.action = None;
+            self.settings = None;
             self.expanded.clear();
             self.sync_rows();
         }
@@ -531,7 +557,10 @@ impl BotnessApp {
                         d.child(act("start", "Start", |b| TuiToDaemon::StartBot { bot_id: b }))
                     })
                     .when(!matches!(b.status, BotStatus::Stopped), |d| d.child(act("stop", "Stop container", |b| TuiToDaemon::StopBot { bot_id: b })))
-                    .child(act("reload", "Reload settings", |b| TuiToDaemon::ReloadBot { bot_id: b })),
+                    .child(act("reload", "Reload settings", |b| TuiToDaemon::ReloadBot { bot_id: b }))
+                    .child(button("settings", "Edit settings", Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_settings(b.bot_id.clone(), window, cx)
+                    }))),
             )
     }
 
@@ -816,6 +845,59 @@ impl BotnessApp {
             .into_any_element()
     }
 
+    fn open_settings(&mut self, bot: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
+        self.settings = Some(bot);
+        self.saving = false;
+        self.review = None;
+        self.action = None;
+        window.focus(&self.settings_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(bot) = self.settings.clone() else { return };
+        let toml = self.settings_input.read(cx).value().to_string();
+        self.send(TuiToDaemon::SaveBotConfig { bot_id: bot, toml });
+        self.saving = true;
+        cx.notify();
+    }
+
+    /// bot.toml をそのまま編集する。保存すると daemon が読み直し、読めなければ元に戻す
+    fn render_settings(&self, bot: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_8()
+                    .pt_6()
+                    .pb_4()
+                    .gap_4()
+                    .items_end()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(format!("{bot} settings")))
+                            .child(div().text_sm().text_color(c(pal::MUTED)).child(format!("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back."))),
+                    )
+                    .child(button("close-settings", "Back to conversation", Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                        this.settings = None;
+                        this.saving = false;
+                        cx.notify();
+                    }))),
+            )
+            .child(div().flex_1().min_h_0().px_8().pb_4().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()))
+            .child(
+                h_flex().px_8().py_4().gap_3().justify_end().border_t_1().border_color(c(pal::LINE)).child(
+                    button("save-settings", if self.saving { "Saving…" } else { "Save and reload" }, Kind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                ),
+            )
+    }
+
     fn render_review(&self, r: &Review, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
         let current = match &self.action {
@@ -915,6 +997,14 @@ impl Render for BotnessApp {
                 .justify_center()
                 .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_review(r, cx)))
                 .into_any_element(),
+            None if self.settings.is_some() => {
+                let bot = self.settings.clone().unwrap_or_default();
+                h_flex()
+                    .size_full()
+                    .justify_center()
+                    .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_settings(&bot, cx)))
+                    .into_any_element()
+            }
             None => {
                 let sel = self.model.selected.clone();
                 let decisions: Vec<AnyElement> = self

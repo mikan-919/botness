@@ -683,6 +683,25 @@ impl Daemon {
                 self.reload(&bot_id).await?;
                 self.emit(self.snapshot());
             }
+            TuiToDaemon::GetBotConfig { bot_id } => {
+                known(&bot_id)?;
+                let toml = std::fs::read_to_string(self.home.bot_dir(&bot_id).join("bot.toml"))?;
+                let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::SaveBotConfig { bot_id, toml } => {
+                known(&bot_id)?;
+                let path = self.home.bot_dir(&bot_id).join("bot.toml");
+                let old = std::fs::read_to_string(&path)?;
+                std::fs::write(&path, &toml)?;
+                if let Err(e) = self.reload(&bot_id).await {
+                    // 読み直せない設定は残さない
+                    std::fs::write(&path, &old)?;
+                    let _ = self.reload(&bot_id).await;
+                    return Err(e.context("settings were not saved"));
+                }
+                self.emit(self.snapshot());
+                let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
         }
         Ok(())
     }
