@@ -33,6 +33,8 @@ pub struct Model {
     pub dirty: HashSet<String>,
     /// 既存エントリが書き換わった（行の高さを測り直す必要がある）
     pub touched: bool,
+    /// @ の候補に出すワークスペースのファイル（取得時刻と相対パス）
+    pub files: HashMap<String, (std::time::Instant, Vec<String>)>,
 }
 
 pub fn timeline_req(bot: &str) -> TuiToDaemon {
@@ -53,6 +55,7 @@ impl Model {
             status_at: None,
             dirty: HashSet::new(),
             touched: false,
+            files: HashMap::new(),
         }
     }
 
@@ -186,7 +189,10 @@ impl Model {
             }
             DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
             // 設定の編集画面（app.rs）が受け取る
-            DaemonToTui::BotConfig { .. } => {}
+            DaemonToTui::BotConfig { .. } | DaemonToTui::Attached { .. } => {}
+            DaemonToTui::WorkspaceFiles { bot_id, paths } => {
+                self.files.insert(bot_id, (std::time::Instant::now(), paths));
+            }
         }
         out
     }
@@ -218,7 +224,8 @@ impl Model {
 /// カーソル（バイト位置）の直前が `@xxx` なら、`@` の位置と xxx を返す。メールアドレス（a@b）は除く
 pub fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     let before = text.get(..cursor)?;
-    let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-';
+    // Bot 名とファイルのパス（src/main.rs など）に使う文字。daemon の attach::expand と区切りをそろえる
+    let word = |c: char| !c.is_whitespace() && c != '@' && !"`\"'()<>[]{},;".contains(c);
     let start = before.trim_end_matches(word).len();
     let at = start.checked_sub(1).filter(|&i| before[i..].starts_with('@'))?;
     if before[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
@@ -227,11 +234,28 @@ pub fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     Some((at, &before[start..]))
 }
 
-/// 前方一致を先に、次に部分一致
-pub fn mention_candidates(bots: &[BotSummary], query: &str) -> Vec<String> {
-    let ids = || bots.iter().map(|b| b.bot_id.as_str());
-    let mut v: Vec<String> = ids().filter(|id| id.starts_with(query)).map(String::from).collect();
-    v.extend(ids().filter(|id| !id.starts_with(query) && id.contains(query)).map(String::from));
+/// @ の候補。`@` の後ろに入れる文字列と、ファイルかどうか
+#[derive(Debug, Clone, PartialEq)]
+pub struct Candidate {
+    pub text: String,
+    pub is_file: bool,
+}
+
+/// 候補に出すファイルの数
+const FILE_CANDIDATES: usize = 30;
+
+/// Bot（前方一致、次に部分一致）の後にファイル（ファイル名の前方一致、次にパスの部分一致。大文字小文字は区別しない）
+pub fn mention_candidates(bots: &[BotSummary], files: &[String], query: &str, exclude: Option<&str>) -> Vec<Candidate> {
+    let ids = || bots.iter().map(|b| b.bot_id.as_str()).filter(|id| Some(*id) != exclude);
+    let bot = |s: &str| Candidate { text: s.into(), is_file: false };
+    let mut v: Vec<Candidate> = ids().filter(|id| id.starts_with(query)).map(bot).collect();
+    v.extend(ids().filter(|id| !id.starts_with(query) && id.contains(query)).map(bot));
+    let q = query.to_lowercase();
+    let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_lowercase();
+    let file = |s: &String| Candidate { text: s.clone(), is_file: true };
+    let first: Vec<&String> = files.iter().filter(|p| name(p).starts_with(&q) || p.to_lowercase().starts_with(&q)).collect();
+    let rest = files.iter().filter(|p| !first.contains(p) && p.to_lowercase().contains(&q));
+    v.extend(first.iter().copied().chain(rest).take(FILE_CANDIDATES).map(file));
     v
 }
 
@@ -246,9 +270,20 @@ mod tests {
         assert_eq!(mention_at("（@re", "（@re".len()), Some(("（".len(), "re")));
         assert_eq!(mention_at("a@b.com", 3), None);
         assert_eq!(mention_at("@coder hi", 9), None);
+        assert_eq!(mention_at("see @src/Main.rs", 16), Some((4, "src/Main.rs")));
+        assert_eq!(mention_at("(@a.md", 6), Some((1, "a.md")));
         let bots: Vec<_> = ["reviewer", "coder", "co-op"].iter().map(|b| bot(b)).collect();
-        assert_eq!(mention_candidates(&bots, "co"), vec!["coder", "co-op"]);
-        assert_eq!(mention_candidates(&bots, "er"), vec!["reviewer", "coder"]);
+        let texts = |v: Vec<super::Candidate>| v.into_iter().map(|c| (c.text, c.is_file)).collect::<Vec<_>>();
+        assert_eq!(texts(mention_candidates(&bots, &[], "co", None)), vec![("coder".into(), false), ("co-op".into(), false)]);
+        assert_eq!(texts(mention_candidates(&bots, &[], "er", Some("coder"))), vec![("reviewer".into(), false)]);
+        let files: Vec<String> = ["docs/config.md", "src/Config.rs", "src/main.rs"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            texts(mention_candidates(&bots, &files, "con", None)),
+            vec![("docs/config.md".into(), true), ("src/Config.rs".into(), true)],
+            "file names match case-insensitively"
+        );
+        assert_eq!(texts(mention_candidates(&[], &files, "src/m", None)), vec![("src/main.rs".into(), true)]);
+        assert_eq!(texts(mention_candidates(&[], &files, "fig", None)).len(), 2, "substring of the path");
     }
 
     use super::*;

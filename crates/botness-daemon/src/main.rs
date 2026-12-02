@@ -1,5 +1,7 @@
 //! botnessd: Bot 管理、Docker 制御、ホスト側 MCP、DeLM 基板、TUI IPC（仕様 2・7・8・9 章）。
 
+mod attach;
+
 use anyhow::{bail, Context, Result};
 use botness_core::channel::{ExternalChannel, Host, TuiChannel};
 use botness_core::config::{self, BotConfig, Home};
@@ -648,6 +650,7 @@ impl Daemon {
             }
             TuiToDaemon::SendPrompt { bot_id, request_id, content } => {
                 known(&bot_id)?;
+                let content = attach::expand(&self.home.workspace(&bot_id), &self.home.list_bots(), &content);
                 self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &content))?;
                 self.kick(&bot_id);
             }
@@ -701,6 +704,30 @@ impl Daemon {
                 }
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::ListWorkspaceFiles { bot_id } => {
+                known(&bot_id)?;
+                let root = self.home.workspace(&bot_id);
+                let paths = tokio::task::spawn_blocking(move || attach::list_files(&root)).await?;
+                let _ = tx.send(DaemonToTui::WorkspaceFiles { bot_id, paths });
+            }
+            TuiToDaemon::AttachFile { bot_id, request_id, name, data_base64 } => {
+                use base64::Engine as _;
+                known(&bot_id)?;
+                let data = base64::engine::general_purpose::STANDARD.decode(data_base64.as_bytes()).context("attachment is not valid base64")?;
+                anyhow::ensure!(data.len() <= attach::MAX_UPLOAD, "attachment is larger than {} MB", attach::MAX_UPLOAD >> 20);
+                let dir = self.home.workspace(&bot_id).join(attach::UPLOAD_DIR);
+                std::fs::create_dir_all(&dir)?;
+                // コンテナ内の実行ユーザー（HOST_GID のグループ）からも書けるように
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2775));
+                let mut file = attach::safe_name(&name);
+                if dir.join(&file).exists() {
+                    file = format!("{}-{file}", now_ms());
+                }
+                let p = dir.join(&file);
+                std::fs::write(&p, &data)?;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o664));
+                let _ = tx.send(DaemonToTui::Attached { bot_id, request_id, path: format!("{}/{file}", attach::UPLOAD_DIR) });
             }
             TuiToDaemon::CreateBot { bot_id } => {
                 anyhow::ensure!(config::valid_bot_id(&bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");

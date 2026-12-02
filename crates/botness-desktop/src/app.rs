@@ -70,7 +70,7 @@ pub struct Review {
 pub struct Mention {
     /// 入力欄での `@` のバイト位置
     pub at: usize,
-    pub candidates: Vec<String>,
+    pub candidates: Vec<crate::model::Candidate>,
     pub selected: usize,
 }
 
@@ -311,9 +311,19 @@ impl BotnessApp {
                 self.model.status.clear();
             }
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
+            Incoming::Event(DaemonToTui::Attached { bot_id, path, .. }) => {
+                if self.model.selected.as_ref() == Some(&bot_id) {
+                    self.insert_attachment(&path, window, cx);
+                }
+            }
             Incoming::Event(ev) => {
+                let files = matches!(ev, DaemonToTui::WorkspaceFiles { .. });
                 for m in self.model.apply(ev) {
                     self.send(m);
+                }
+                // 候補を出している最中に一覧が届いたら並べ直す
+                if files {
+                    self.update_mention(cx);
                 }
             }
         }
@@ -383,18 +393,76 @@ impl BotnessApp {
         let s = self.prompt.read(cx);
         let text = s.value();
         let prev = self.mention.as_ref().and_then(|m| m.candidates.get(m.selected).cloned());
-        self.mention = crate::model::mention_at(&text, s.cursor()).and_then(|(at, q)| {
-            let mut candidates = crate::model::mention_candidates(&self.model.bots, q);
+        let sel = self.model.selected.clone();
+        let found = crate::model::mention_at(&text, s.cursor()).map(|(at, q)| (at, q.to_string()));
+        // ファイル一覧は 10 秒より古ければ取り直す。要求した時刻を先に入れて、打つたびに要求しないようにする
+        if let (Some(_), Some(bot)) = (&found, &sel) {
+            let entry = self.model.files.entry(bot.clone()).or_insert_with(|| (std::time::Instant::now() - Duration::from_secs(60), vec![]));
+            if entry.0.elapsed() > Duration::from_secs(10) {
+                entry.0 = std::time::Instant::now();
+                let _ = self.cmd.send(TuiToDaemon::ListWorkspaceFiles { bot_id: bot.clone() });
+            }
+        }
+        let files: &[String] = sel.as_ref().and_then(|b| self.model.files.get(b)).map(|(_, f)| f.as_slice()).unwrap_or(&[]);
+        self.mention = found.and_then(|(at, q)| {
             // 話しかけている Bot 自身は出さない
-            candidates.retain(|c| Some(c) != self.model.selected.as_ref());
+            let candidates = crate::model::mention_candidates(&self.model.bots, files, &q, sel.as_deref());
             // 打ち切った名前そのものだけが残ったなら出さない
-            if candidates.is_empty() || candidates == [q] {
+            if candidates.is_empty() || (candidates.len() == 1 && candidates[0].text == q) {
                 return None;
             }
             let selected = prev.and_then(|p| candidates.iter().position(|c| *c == p)).unwrap_or(0);
             Some(Mention { at, candidates, selected })
         });
         cx.notify();
+    }
+
+    /// 手元のファイルを daemon に送り、Bot のワークスペースの .attachments/ に置かせる
+    fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        use base64::Engine as _;
+        let Some(bot) = self.model.selected.clone() else { return };
+        for p in paths {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            match std::fs::metadata(&p) {
+                Ok(m) if m.is_file() && m.len() <= 10 << 20 => {}
+                Ok(m) if m.is_file() => {
+                    self.model.set_status(format!("{name} is larger than 10 MB."));
+                    continue;
+                }
+                _ => continue,
+            }
+            match std::fs::read(&p) {
+                Ok(data) => {
+                    let data_base64 = base64::engine::general_purpose::STANDARD.encode(data);
+                    self.send(TuiToDaemon::AttachFile { bot_id: bot.clone(), request_id: request_id(), name: name.clone(), data_base64 });
+                    self.model.set_status(format!("Attaching {name}…"));
+                }
+                Err(e) => self.model.set_status(format!("Could not read {name}: {e}")),
+            }
+        }
+        cx.notify();
+    }
+
+    fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |this, cx| this.attach_paths(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// 置いたファイルを `@path ` としてカーソル位置に入れる
+    fn insert_attachment(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt.update(cx, |s, cx| {
+            let text = s.value();
+            let before = &text[..s.cursor().min(text.len())];
+            let pad = if before.is_empty() || before.ends_with(char::is_whitespace) { "" } else { " " };
+            s.replace(format!("{pad}@{path} "), window, cx);
+            s.focus(window, cx);
+        });
+        self.model.set_status(format!("Attached {path}. It is sent with your message."));
     }
 
     fn move_mention(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -408,7 +476,7 @@ impl BotnessApp {
     /// `@` からカーソルまでを `@<bot_id> ` に置き換える
     fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(m) = self.mention.take() else { return };
-        let Some(id) = m.candidates.get(pick.unwrap_or(m.selected)).cloned() else { return };
+        let Some(id) = m.candidates.get(pick.unwrap_or(m.selected)).map(|c| c.text.clone()) else { return };
         self.prompt.update(cx, |s, cx| {
             let text = s.value().to_string();
             let cursor = s.cursor().min(text.len());
@@ -424,20 +492,24 @@ impl BotnessApp {
 
     fn render_mention(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let m = self.mention.as_ref()?;
-        let rows = m.candidates.iter().take(8).enumerate().map(|(i, id)| {
-            let status = self.model.bots.iter().find(|b| &b.bot_id == id).map(|b| b.status).unwrap_or(BotStatus::Stopped);
-            h_flex()
-                .id(("mention", i))
-                .px_3()
-                .py_1p5()
-                .gap_2p5()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(i == m.selected, |d| d.bg(c(pal::HOVER)))
-                .child(status_dot(("mention-dot", i), status))
-                .child(div().text_sm().child(id.clone()))
-                .child(div().text_xs().text_color(c(pal::FAINT)).child(status_word(status)))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.accept_mention(Some(i), window, cx)))
+        const SHOWN: usize = 8;
+        // 選んでいる行が見える範囲の 8 件
+        let first = m.selected.saturating_sub(SHOWN - 1);
+        let mono = cx.theme().mono_font_family.clone();
+        let rows = m.candidates.iter().enumerate().skip(first).take(SHOWN).map(|(i, cand)| {
+            let row = h_flex().id(("mention", i)).px_3().py_1p5().gap_2p5().rounded(px(6.)).cursor_pointer().when(i == m.selected, |d| d.bg(c(pal::HOVER)));
+            let row = if cand.is_file {
+                let (dir, name) = cand.text.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), cand.text.clone()));
+                row.child(div().w(px(7.)).flex_none().text_xs().text_color(c(pal::FAINT)).child("·"))
+                    .child(div().font_family(mono.clone()).text_sm().child(name))
+                    .child(div().min_w_0().truncate().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(dir))
+            } else {
+                let status = self.model.bots.iter().find(|b| b.bot_id == cand.text).map(|b| b.status).unwrap_or(BotStatus::Stopped);
+                row.child(status_dot(("mention-dot", i), status))
+                    .child(div().text_sm().child(cand.text.clone()))
+                    .child(div().text_xs().text_color(c(pal::FAINT)).child(status_word(status)))
+            };
+            row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.accept_mention(Some(i), window, cx)))
         });
         Some(
             v_flex()
@@ -446,6 +518,7 @@ impl BotnessApp {
                 .left_0()
                 .mb_1()
                 .min_w(px(240.))
+                .max_w(px(560.))
                 .p_1()
                 .rounded(px(8.))
                 .bg(c(pal::SURFACE))
@@ -1351,6 +1424,9 @@ impl Render for BotnessApp {
                                     .border_1()
                                     .border_color(c(pal::LINE))
                                     .child(div().flex_1().child(Input::new(&self.prompt).appearance(false)))
+                                    // ファイルを入力欄に落としても添付できる
+                                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
+                                    .child(button("attach", "Attach", Kind::Quiet).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
                                     .child(button("send", "Send", Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))),
                             ),
                         ))

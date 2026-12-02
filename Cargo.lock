@@ -785,6 +785,7 @@ name = "botness-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "botness-core",
  "botness-protocol",
  "chrono",
@@ -799,6 +800,7 @@ name = "botness-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "botness-client",
  "botness-protocol",
  "env_logger",

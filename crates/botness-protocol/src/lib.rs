@@ -243,6 +243,10 @@ pub enum TuiToDaemon {
     SaveBotConfig { bot_id: String, toml: String },
     /// bots/<bot_id>/bot.toml を作って登録する（起動はしない）。成功したら BotConfig を返す
     CreateBot { bot_id: String },
+    /// workspaces/<bot_id>/ 以下のファイル一覧を WorkspaceFiles で返す（@ の候補用）
+    ListWorkspaceFiles { bot_id: String },
+    /// 手元のファイルを workspaces/<bot_id>/.attachments/ に置き、Attached で置いた場所を返す
+    AttachFile { bot_id: String, request_id: String, name: String, data_base64: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +273,9 @@ pub enum DaemonToTui {
     ContextSuperseded { bot_id: String, target_seq: u64, by_seq: u64, reason: String },
     SharedContextAppended { entry_id: u64, author_bot: String, kind: String, content: String },
     BotConfig { bot_id: String, toml: String },
+    /// ワークスペースからの相対パス
+    WorkspaceFiles { bot_id: String, paths: Vec<String> },
+    Attached { bot_id: String, request_id: String, path: String },
     Error { code: String, message: String },
 }
 
@@ -280,7 +287,9 @@ impl DaemonToTui {
             | DaemonToTui::BotStatusChanged { bot_id, .. }
             | DaemonToTui::StreamDelta { bot_id, .. }
             | DaemonToTui::ContextSuperseded { bot_id, .. }
-            | DaemonToTui::BotConfig { bot_id, .. } => Some(bot_id),
+            | DaemonToTui::BotConfig { bot_id, .. }
+            | DaemonToTui::WorkspaceFiles { bot_id, .. }
+            | DaemonToTui::Attached { bot_id, .. } => Some(bot_id),
             DaemonToTui::ItemCreated { item } => Some(&item.bot_id),
             _ => None,
         }

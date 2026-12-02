@@ -142,7 +142,7 @@ impl App {
                 self.status = format!("shared {kind} by @{author_bot}: {}", short(&content, 100));
             }
             DaemonToTui::Error { message, .. } => self.status = format!("error: {message}"),
-            DaemonToTui::BotConfig { .. } => {}
+            DaemonToTui::BotConfig { .. } | DaemonToTui::WorkspaceFiles { .. } | DaemonToTui::Attached { .. } => {}
         }
         out
     }
