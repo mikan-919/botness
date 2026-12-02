@@ -1,0 +1,12 @@
+[package]
+name = "botness-tui"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "botness"
+path = "src/main.rs"
+
+[dependencies]
+botness-core = { path = "../botness-core" }
+serde_json = "1"
