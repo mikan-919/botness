@@ -252,6 +252,8 @@ XWIN_ACCEPT_LICENSE=1 cargo xwin build --release -p botness-desktop --target x86
 
 gpui は Windows で DirectX 11 を使い、本来はビルド時に Windows SDK の `fxc.exe` でシェーダーをコンパイルします。Linux からのビルドではこれができないので、`vendor/gpui` に置いた gpui を直し、HLSL を実行ファイルに埋め込んで起動時に `d3dcompiler_47.dll`（Windows 10 以降に標準で入っています）でコンパイルしています。
 
+開発中は `nix develop .#windows -c scripts/dev-desktop.sh` を動かしておくと、`botness-desktop`・`botness-client`・`botness-protocol` のソースを保存するたびに Windows 版をビルドし直し、起動中の `botness-desktop.exe` を終了して新しいものを起動します。GPUI にはホットリロード（実行中のプロセスにコードの変更を反映する仕組み）が無いため、プロセスごと入れ替えています。exe は `%LOCALAPPDATA%\botness-dev\` に置きます。
+
 ## botness ctl
 
 スクリプトから daemon を操作するための CLI です。

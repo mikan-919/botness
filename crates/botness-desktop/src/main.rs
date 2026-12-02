@@ -3,6 +3,7 @@
 mod app;
 mod bridge;
 mod model;
+mod settings;
 
 use app::{c, pal};
 use gpui::*;

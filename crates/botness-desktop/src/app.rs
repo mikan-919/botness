@@ -3,6 +3,8 @@
 
 use crate::bridge::Incoming;
 use crate::model::{Conn, Model, Row};
+use crate::settings;
+use gpui_component::switch::Switch;
 use botness_client::{parse_diff, request_id, short, superseded_reason, DiffLine};
 use botness_protocol::{BotItemSummary, BotStatus, DaemonToTui, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
 use futures::StreamExt;
@@ -79,6 +81,13 @@ pub struct BotnessApp {
     settings: Option<String>,
     saving: bool,
     settings_input: Entity<InputState>,
+    /// TOML をそのまま編集しているか（false ならフォーム）
+    settings_raw: bool,
+    /// 最後に読んだ bot.toml。フォームの値はこれに重ねて保存する
+    settings_src: String,
+    /// settings::fields() と同じ順。文字の項目は入力欄、Bool / Choice は値
+    form_inputs: Vec<Entity<InputState>>,
+    form_vals: Vec<String>,
     /// サイドバーで新しい Bot の名前を入力中か、作成の返事待ちの bot_id
     adding_bot: bool,
     creating: Option<String>,
@@ -179,6 +188,8 @@ impl BotnessApp {
         let action_input = cx.new(|cx| InputState::new(window, cx));
         let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder("What should change overall? (optional)"));
         let settings_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let form_inputs = settings::fields().map(|f| cx.new(|cx| InputState::new(window, cx).placeholder(f.hint))).collect();
+        let form_vals = settings::fields().map(|_| String::new()).collect();
         let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder("bot id (a-z 0-9 _ -)"));
         let subs = vec![
             cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| {
@@ -241,6 +252,10 @@ impl BotnessApp {
             settings: None,
             saving: false,
             settings_input,
+            settings_raw: false,
+            settings_src: String::new(),
+            form_inputs,
+            form_vals,
             adding_bot: false,
             creating: None,
             new_bot_input,
@@ -262,14 +277,14 @@ impl BotnessApp {
                     self.creating = None;
                     self.select_bot(bot_id.clone(), window, cx);
                     self.settings = Some(bot_id.clone());
-                    self.settings_input.update(cx, |s, cx| s.set_value(toml, window, cx));
+                    self.fill_settings(toml, window, cx);
                     self.model.set_status(format!("Created {bot_id}. Set it up, then press Start."));
                 } else if self.settings.as_ref() == Some(&bot_id) {
                     if std::mem::take(&mut self.saving) {
                         self.settings = None;
                         self.model.set_status(format!("Saved. {bot_id} reloaded its settings."));
                     } else {
-                        self.settings_input.update(cx, |s, cx| s.set_value(toml, window, cx));
+                        self.fill_settings(toml, window, cx);
                     }
                 }
             }
@@ -900,27 +915,145 @@ impl BotnessApp {
     }
 
     fn open_settings(&mut self, bot: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.fill_settings(String::new(), window, cx);
         self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
         self.settings = Some(bot);
+        self.settings_raw = false;
         self.saving = false;
         self.review = None;
         self.action = None;
-        window.focus(&self.settings_input.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// 読んだ bot.toml をフォームと TOML 欄の両方に入れる。フォームで読めない内容なら TOML 欄で開く
+    fn fill_settings(&mut self, toml: String, window: &mut Window, cx: &mut Context<Self>) {
+        match toml.parse::<toml_edit::DocumentMut>() {
+            Ok(doc) => {
+                for (i, f) in settings::fields().enumerate() {
+                    let v = settings::read(&doc, f);
+                    match f.kind {
+                        settings::Kind::Bool | settings::Kind::Choice(_) => self.form_vals[i] = v,
+                        _ => self.form_inputs[i].update(cx, |s, cx| s.set_value(v, window, cx)),
+                    }
+                }
+            }
+            Err(_) => self.settings_raw = true,
+        }
+        self.settings_input.update(cx, |s, cx| s.set_value(toml.clone(), window, cx));
+        self.settings_src = toml;
+    }
+
+    /// 今の画面の内容から作った bot.toml
+    fn settings_toml(&self, cx: &App) -> Result<String, String> {
+        if self.settings_raw {
+            return Ok(self.settings_input.read(cx).value().to_string());
+        }
+        let values: Vec<(&'static settings::Field, String)> = settings::fields()
+            .enumerate()
+            .map(|(i, f)| {
+                let v = match f.kind {
+                    settings::Kind::Bool | settings::Kind::Choice(_) => self.form_vals[i].clone(),
+                    _ => self.form_inputs[i].read(cx).value().to_string(),
+                };
+                (f, v)
+            })
+            .collect();
+        settings::apply(&self.settings_src, &values)
+    }
+
+    fn toggle_settings_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings_toml(cx) {
+            Ok(toml) if self.settings_raw => {
+                if let Err(e) = toml.parse::<toml_edit::DocumentMut>() {
+                    self.model.set_status(format!("Fix the TOML before going back to the form: {e}"));
+                } else {
+                    self.settings_raw = false;
+                    self.fill_settings(toml, window, cx);
+                }
+            }
+            Ok(toml) => {
+                self.settings_input.update(cx, |s, cx| s.set_value(toml.clone(), window, cx));
+                self.settings_src = toml;
+                self.settings_raw = true;
+            }
+            Err(e) => self.model.set_status(e),
+        }
         cx.notify();
     }
 
     fn save_settings(&mut self, cx: &mut Context<Self>) {
         let Some(bot) = self.settings.clone() else { return };
-        let toml = self.settings_input.read(cx).value().to_string();
-        self.send(TuiToDaemon::SaveBotConfig { bot_id: bot, toml });
-        self.saving = true;
+        match self.settings_toml(cx) {
+            Ok(toml) => {
+                self.send(TuiToDaemon::SaveBotConfig { bot_id: bot, toml });
+                self.saving = true;
+            }
+            Err(e) => self.model.set_status(e),
+        }
         cx.notify();
     }
 
-    /// bot.toml をそのまま編集する。保存すると daemon が読み直し、読めなければ元に戻す
+    fn render_form(&self, cx: &mut Context<Self>) -> Div {
+        let mut i = 0;
+        let mut col = v_flex().gap_6().pb_6();
+        for (title, fields) in settings::SECTIONS {
+            let mut sec = v_flex().gap_3().child(div().text_xs().text_color(c(pal::FAINT)).child(*title));
+            for f in fields.iter() {
+                let ix = i;
+                i += 1;
+                let control: AnyElement = match f.kind {
+                    settings::Kind::Bool => Switch::new(("form-switch", ix))
+                        .checked(self.form_vals[ix] == "true")
+                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                            this.form_vals[ix] = on.to_string();
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                    settings::Kind::Choice(opts) => h_flex()
+                        .gap_1()
+                        .children(opts.iter().enumerate().map(|(oi, o)| {
+                            let on = self.form_vals[ix] == *o;
+                            let o = o.to_string();
+                            button(SharedString::from(format!("form-choice-{ix}-{oi}")), o.clone(), Kind::Quiet)
+                                .when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.form_vals[ix] = o.clone();
+                                    cx.notify();
+                                }))
+                        }))
+                        .into_any_element(),
+                    _ => Input::new(&self.form_inputs[ix]).into_any_element(),
+                };
+                sec = sec.child(
+                    h_flex()
+                        .gap_6()
+                        .items_start()
+                        .child(
+                            v_flex()
+                                .w(px(220.))
+                                .flex_none()
+                                .gap_0p5()
+                                .child(div().text_sm().child(f.label))
+                                .when(matches!(f.kind, settings::Kind::Bool | settings::Kind::Choice(_)), |d| {
+                                    d.child(div().text_xs().text_color(c(pal::FAINT)).child(f.hint))
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().child(control)),
+                );
+            }
+            col = col.child(sec);
+        }
+        col.child(div().text_xs().text_color(c(pal::FAINT)).child("Scheduled prompts ([[routines.cron]]) and anything not shown here: use Edit as TOML."))
+    }
+
+    /// bot.toml をフォームか TOML のまま編集する。保存すると daemon が読み直し、読めなければ元に戻す
     fn render_settings(&self, bot: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
+        let body: AnyElement = if self.settings_raw {
+            div().size_full().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()).into_any_element()
+        } else {
+            div().size_full().child(self.render_form(cx).overflow_y_scrollbar()).into_any_element()
+        };
         v_flex()
             .size_full()
             .child(
@@ -943,12 +1076,23 @@ impl BotnessApp {
                         cx.notify();
                     }))),
             )
-            .child(div().flex_1().min_h_0().px_8().pb_4().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()))
+            .child(div().flex_1().min_h_0().px_8().pb_4().child(body))
             .child(
-                h_flex().px_8().py_4().gap_3().justify_end().border_t_1().border_color(c(pal::LINE)).child(
-                    button("save-settings", if self.saving { "Saving…" } else { "Save and reload" }, Kind::Primary)
-                        .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
-                ),
+                h_flex()
+                    .px_8()
+                    .py_4()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(c(pal::LINE))
+                    .child(
+                        button("settings-mode", if self.settings_raw { "Back to the form" } else { "Edit as TOML" }, Kind::Quiet)
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings_raw(window, cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("save-settings", if self.saving { "Saving…" } else { "Save and reload" }, Kind::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                    ),
             )
     }
 

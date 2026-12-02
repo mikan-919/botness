@@ -33,7 +33,7 @@
         # nix develop .#windows: cargo xwin build --release -p botness-desktop --target x86_64-pc-windows-msvc
         windows = pkgs.mkShell {
           packages = [
-            toolchain pkgs.cargo-xwin pkgs.llvmPackages.clang-unwrapped pkgs.llvmPackages.bintools-unwrapped pkgs.llvmPackages.llvm
+            toolchain pkgs.cargo-xwin pkgs.watchexec pkgs.llvmPackages.clang-unwrapped pkgs.llvmPackages.bintools-unwrapped pkgs.llvmPackages.llvm
           ];
         };
       };
