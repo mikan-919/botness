@@ -1,0 +1,890 @@
+//! SQLite 永続化（仕様 8 章）。WAL + synchronous=FULL + FTS5。すべて bot_id ベース。
+
+use anyhow::{Context, Result};
+use botness_protocol::{BotItemSummary, BotStatus, EntryLifecycle, ResourceKey, SharedTaskSummary, TimelineEntry};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS bots (
+    bot_id          TEXT PRIMARY KEY,
+    name            TEXT NOT NULL UNIQUE,
+    status          TEXT NOT NULL,
+    model_provider  TEXT NOT NULL,
+    model_id        TEXT NOT NULL,
+    context_window  INTEGER NOT NULL,
+    container_id    TEXT,
+    turn_count      INTEGER NOT NULL DEFAULT 0,
+    shared_seen_id  INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS context_entries (
+    bot_id            TEXT NOT NULL REFERENCES bots(bot_id),
+    seq               INTEGER NOT NULL,
+    turn              INTEGER NOT NULL,
+    role              TEXT NOT NULL,
+    request_id        TEXT,
+    payload_json      TEXT NOT NULL,
+    resource_key_json TEXT,
+    sha256            TEXT,
+    ttl_turns         INTEGER,
+    lifecycle_json    TEXT NOT NULL,
+    created_at        INTEGER NOT NULL,
+    PRIMARY KEY (bot_id, seq),
+    UNIQUE (bot_id, request_id)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS context_entries_fts USING fts5(
+    bot_id UNINDEXED,
+    seq UNINDEXED,
+    content_text
+);
+CREATE TABLE IF NOT EXISTS pending_messages (
+    msg_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id          TEXT NOT NULL REFERENCES bots(bot_id),
+    request_id      TEXT NOT NULL,
+    source          TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    UNIQUE (bot_id, request_id)
+);
+CREATE TABLE IF NOT EXISTS subagent_runs (
+    run_id          TEXT PRIMARY KEY,
+    parent_bot_id   TEXT NOT NULL REFERENCES bots(bot_id),
+    owner_task_id   TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    transcript_json TEXT NOT NULL,
+    summary         TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_items (
+    item_id          TEXT PRIMARY KEY,
+    bot_id           TEXT NOT NULL REFERENCES bots(bot_id),
+    shared_task_id   TEXT,
+    entry_seq        INTEGER,
+    tool_call_id     TEXT,
+    blocks_bot       INTEGER NOT NULL DEFAULT 1,
+    kind             TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    payload_json     TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    response_json    TEXT,
+    created_at       INTEGER NOT NULL,
+    resolved_at      INTEGER
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id         TEXT PRIMARY KEY,
+    bot_id          TEXT NOT NULL REFERENCES bots(bot_id),
+    entry_seq       INTEGER NOT NULL,
+    tool_call_id    TEXT,
+    runner_exec_id  INTEGER,
+    kind            TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    replay_policy   TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    partial_output  TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedules (
+    schedule_id     TEXT PRIMARY KEY,
+    bot_id          TEXT NOT NULL REFERENCES bots(bot_id),
+    kind            TEXT NOT NULL,
+    cron_expr       TEXT NOT NULL,
+    prompt          TEXT NOT NULL,
+    next_run_at     INTEGER NOT NULL,
+    enabled         INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS shared_tasks (
+    task_id         TEXT PRIMARY KEY,
+    target_bot      TEXT NOT NULL,
+    claimed_by      TEXT,
+    attempt_id      INTEGER NOT NULL DEFAULT 0,
+    depends_on_json TEXT,
+    scope           TEXT NOT NULL,
+    prompt          TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    liveness_at     INTEGER,
+    created_at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shared_context (
+    entry_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    author_bot      TEXT NOT NULL,
+    task_id         TEXT REFERENCES shared_tasks(task_id),
+    kind            TEXT NOT NULL,
+    content         TEXT NOT NULL,
+    artifact_path   TEXT,
+    created_at      INTEGER NOT NULL
+);
+"#;
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+/// 衝突しにくい ID（時刻 + 乱数）
+pub fn new_id(prefix: &str) -> String {
+    let mut b = [0u8; 6];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    let r: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{prefix}{:x}{r}", now_ms())
+}
+
+#[derive(Clone)]
+pub struct Store {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub seq: u64,
+    pub turn: u64,
+    pub role: String,
+    pub request_id: Option<String>,
+    pub payload: Value,
+    pub resource_key: Option<ResourceKey>,
+    pub sha256: Option<String>,
+    pub ttl_turns: Option<u64>,
+    pub lifecycle: EntryLifecycle,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewEntry {
+    pub turn: u64,
+    pub role: &'static str,
+    pub request_id: Option<String>,
+    pub payload: Value,
+    pub resource_key: Option<ResourceKey>,
+    pub sha256: Option<String>,
+    pub ttl_turns: Option<u64>,
+    pub lifecycle: EntryLifecycle,
+}
+
+impl NewEntry {
+    pub fn new(turn: u64, role: &'static str, payload: Value) -> NewEntry {
+        NewEntry { turn, role, request_id: None, payload, resource_key: None, sha256: None, ttl_turns: None, lifecycle: EntryLifecycle::Active }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BotRow {
+    pub bot_id: String,
+    pub name: String,
+    pub status: BotStatus,
+    pub model_id: String,
+    pub context_window: u64,
+    pub container_id: Option<String>,
+    pub turn_count: u64,
+    pub shared_seen_id: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub item_id: String,
+    pub bot_id: String,
+    pub shared_task_id: Option<String>,
+    pub entry_seq: Option<u64>,
+    pub tool_call_id: Option<String>,
+    pub blocks_bot: bool,
+    pub kind: String,
+    pub title: String,
+    pub payload: Value,
+    pub status: String,
+    pub response: Option<Value>,
+    pub created_at: i64,
+}
+
+impl Item {
+    pub fn summary(&self) -> BotItemSummary {
+        BotItemSummary {
+            item_id: self.item_id.clone(),
+            bot_id: self.bot_id.clone(),
+            kind: self.kind.clone(),
+            blocks_bot: self.blocks_bot,
+            title: self.title.clone(),
+            payload_json: self.payload.clone(),
+            status: self.status.clone(),
+            created_at: self.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskRow {
+    pub task_id: String,
+    pub tool_call_id: Option<String>,
+    pub runner_exec_id: Option<u64>,
+    pub kind: String,
+    pub replay_policy: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub msg_id: i64,
+    pub request_id: String,
+    pub source: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Schedule {
+    pub schedule_id: String,
+    pub bot_id: String,
+    pub kind: String,
+    pub cron_expr: String,
+    pub prompt: String,
+    pub next_run_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedTask {
+    pub task_id: String,
+    pub target_bot: String,
+    pub claimed_by: Option<String>,
+    pub attempt_id: i64,
+    pub depends_on: Vec<String>,
+    pub scope: String,
+    pub prompt: String,
+    pub status: String,
+    pub liveness_at: Option<i64>,
+}
+
+impl SharedTask {
+    pub fn summary(&self) -> SharedTaskSummary {
+        SharedTaskSummary {
+            task_id: self.task_id.clone(),
+            target_bot: self.target_bot.clone(),
+            claimed_by: self.claimed_by.clone(),
+            status: self.status.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedContextEntry {
+    pub entry_id: i64,
+    pub author_bot: String,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub content: String,
+    pub artifact_path: Option<String>,
+}
+
+/// エントリ本文から FTS 用のテキストを取り出す
+pub fn entry_text(role: &str, payload: &Value) -> String {
+    match role {
+        "assistant" => {
+            let mut s = payload["text"].as_str().unwrap_or("").to_string();
+            for c in payload["tool_calls"].as_array().into_iter().flatten() {
+                s.push_str(&format!("\n{} {}", c["name"].as_str().unwrap_or(""), c["arguments"]));
+            }
+            s
+        }
+        "tool_result" => payload["content"].as_str().unwrap_or("").to_string(),
+        _ => payload["text"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+fn row_entry(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
+    let payload: String = r.get(4)?;
+    let rk: Option<String> = r.get(5)?;
+    let lc: String = r.get(8)?;
+    Ok(Entry {
+        seq: r.get::<_, i64>(0)? as u64,
+        turn: r.get::<_, i64>(1)? as u64,
+        role: r.get(2)?,
+        request_id: r.get(3)?,
+        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+        resource_key: rk.and_then(|s| serde_json::from_str(&s).ok()),
+        sha256: r.get(6)?,
+        ttl_turns: r.get::<_, Option<i64>>(7)?.map(|t| t as u64),
+        lifecycle: serde_json::from_str(&lc).unwrap_or(EntryLifecycle::Active),
+        created_at: r.get(9)?,
+    })
+}
+
+const ENTRY_COLS: &str = "seq, turn, role, request_id, payload_json, resource_key_json, sha256, ttl_turns, lifecycle_json, created_at";
+
+fn row_item(r: &rusqlite::Row) -> rusqlite::Result<Item> {
+    let payload: String = r.get(8)?;
+    let resp: Option<String> = r.get(10)?;
+    Ok(Item {
+        item_id: r.get(0)?,
+        bot_id: r.get(1)?,
+        shared_task_id: r.get(2)?,
+        entry_seq: r.get::<_, Option<i64>>(3)?.map(|s| s as u64),
+        tool_call_id: r.get(4)?,
+        blocks_bot: r.get::<_, i64>(5)? != 0,
+        kind: r.get(6)?,
+        title: r.get(7)?,
+        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+        status: r.get(9)?,
+        response: resp.and_then(|s| serde_json::from_str(&s).ok()),
+        created_at: r.get(11)?,
+    })
+}
+
+const ITEM_COLS: &str =
+    "item_id, bot_id, shared_task_id, entry_seq, tool_call_id, blocks_bot, kind, title, payload_json, status, response_json, created_at";
+
+fn row_shared_task(r: &rusqlite::Row) -> rusqlite::Result<SharedTask> {
+    let deps: Option<String> = r.get(4)?;
+    Ok(SharedTask {
+        task_id: r.get(0)?,
+        target_bot: r.get(1)?,
+        claimed_by: r.get(2)?,
+        attempt_id: r.get(3)?,
+        depends_on: deps.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default(),
+        scope: r.get(5)?,
+        prompt: r.get(6)?,
+        status: r.get(7)?,
+        liveness_at: r.get(8)?,
+    })
+}
+
+const SHARED_TASK_COLS: &str = "task_id, target_bot, claimed_by, attempt_id, depends_on_json, scope, prompt, status, liveness_at";
+
+/// 1 本のコネクション上の操作。Store::with / Store::tx から使う
+pub struct Db<'a>(pub &'a Connection);
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Store> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Store> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Store { conn: Arc::new(Mutex::new(conn)) })
+    }
+
+    pub fn with<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        let c = self.conn.lock().unwrap();
+        f(&Db(&c))
+    }
+
+    pub fn tx<T>(&self, f: impl FnOnce(&Db) -> Result<T>) -> Result<T> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let r = f(&Db(&tx))?;
+        tx.commit()?;
+        Ok(r)
+    }
+}
+
+impl Db<'_> {
+    // ----- bots -----
+
+    pub fn upsert_bot(&self, bot_id: &str, name: &str, provider: &str, model_id: &str, context_window: u64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO bots (bot_id, name, status, model_provider, model_id, context_window, updated_at)
+             VALUES (?1, ?2, 'stopped', ?3, ?4, ?5, ?6)
+             ON CONFLICT(bot_id) DO UPDATE SET name = ?2, model_provider = ?3, model_id = ?4, context_window = ?5, updated_at = ?6",
+            params![bot_id, name, provider, model_id, context_window as i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn bot(&self, bot_id: &str) -> Result<Option<BotRow>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT bot_id, name, status, model_id, context_window, container_id, turn_count, shared_seen_id FROM bots WHERE bot_id = ?1",
+                [bot_id],
+                |r| {
+                    Ok(BotRow {
+                        bot_id: r.get(0)?,
+                        name: r.get(1)?,
+                        status: BotStatus::parse(&r.get::<_, String>(2)?),
+                        model_id: r.get(3)?,
+                        context_window: r.get::<_, i64>(4)? as u64,
+                        container_id: r.get(5)?,
+                        turn_count: r.get::<_, i64>(6)? as u64,
+                        shared_seen_id: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn bot_ids(&self) -> Result<Vec<String>> {
+        let mut st = self.0.prepare("SELECT bot_id FROM bots ORDER BY bot_id")?;
+        let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(v)
+    }
+
+    pub fn set_status(&self, bot_id: &str, s: BotStatus) -> Result<()> {
+        self.0.execute("UPDATE bots SET status = ?2, updated_at = ?3 WHERE bot_id = ?1", params![bot_id, s.as_str(), now_ms()])?;
+        Ok(())
+    }
+
+    pub fn set_container(&self, bot_id: &str, id: Option<&str>) -> Result<()> {
+        self.0.execute("UPDATE bots SET container_id = ?2 WHERE bot_id = ?1", params![bot_id, id])?;
+        Ok(())
+    }
+
+    /// turn_count を 1 進めて新しい値を返す
+    pub fn next_turn(&self, bot_id: &str) -> Result<u64> {
+        Ok(self.0.query_row(
+            "UPDATE bots SET turn_count = turn_count + 1, updated_at = ?2 WHERE bot_id = ?1 RETURNING turn_count",
+            params![bot_id, now_ms()],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    pub fn set_shared_seen(&self, bot_id: &str, id: i64) -> Result<()> {
+        self.0.execute("UPDATE bots SET shared_seen_id = MAX(shared_seen_id, ?2) WHERE bot_id = ?1", params![bot_id, id])?;
+        Ok(())
+    }
+
+    // ----- context_entries -----
+
+    /// 挿入して seq を返す。request_id が重複したら None
+    pub fn insert_entry(&self, bot_id: &str, e: &NewEntry) -> Result<Option<u64>> {
+        let seq: i64 = self.0.query_row("SELECT COALESCE(MAX(seq), 0) + 1 FROM context_entries WHERE bot_id = ?1", [bot_id], |r| r.get(0))?;
+        let n = self.0.execute(
+            "INSERT OR IGNORE INTO context_entries (bot_id, seq, turn, role, request_id, payload_json, resource_key_json, sha256, ttl_turns, lifecycle_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                bot_id,
+                seq,
+                e.turn as i64,
+                e.role,
+                e.request_id,
+                e.payload.to_string(),
+                e.resource_key.as_ref().map(|k| serde_json::to_string(k).unwrap()),
+                e.sha256,
+                e.ttl_turns.map(|t| t as i64),
+                serde_json::to_string(&e.lifecycle)?,
+                now_ms()
+            ],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        self.0.execute(
+            "INSERT INTO context_entries_fts (bot_id, seq, content_text) VALUES (?1, ?2, ?3)",
+            params![bot_id, seq, entry_text(e.role, &e.payload)],
+        )?;
+        Ok(Some(seq as u64))
+    }
+
+    pub fn entries(&self, bot_id: &str) -> Result<Vec<Entry>> {
+        let mut st = self.0.prepare(&format!("SELECT {ENTRY_COLS} FROM context_entries WHERE bot_id = ?1 ORDER BY seq"))?;
+        let v = st.query_map([bot_id], row_entry)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn entry(&self, bot_id: &str, seq: u64) -> Result<Option<Entry>> {
+        Ok(self
+            .0
+            .query_row(&format!("SELECT {ENTRY_COLS} FROM context_entries WHERE bot_id = ?1 AND seq = ?2"), params![bot_id, seq as i64], row_entry)
+            .optional()?)
+    }
+
+    pub fn set_lifecycle(&self, bot_id: &str, seq: u64, lc: &EntryLifecycle) -> Result<()> {
+        self.0.execute(
+            "UPDATE context_entries SET lifecycle_json = ?3 WHERE bot_id = ?1 AND seq = ?2",
+            params![bot_id, seq as i64, serde_json::to_string(lc)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn timeline(&self, bot_id: &str, before_seq: Option<u64>, limit: usize, include_superseded: bool) -> Result<Vec<TimelineEntry>> {
+        let mut st = self.0.prepare(&format!(
+            "SELECT {ENTRY_COLS} FROM context_entries WHERE bot_id = ?1 AND seq < ?2 ORDER BY seq DESC"
+        ))?;
+        let mut v = Vec::new();
+        for e in st.query_map(params![bot_id, before_seq.map_or(i64::MAX, |s| s as i64)], row_entry)? {
+            let e = e?;
+            if !include_superseded && matches!(e.lifecycle, EntryLifecycle::Superseded { .. }) {
+                continue;
+            }
+            v.push(TimelineEntry {
+                seq: e.seq,
+                turn: e.turn,
+                role: e.role,
+                payload: e.payload,
+                lifecycle: serde_json::to_value(&e.lifecycle)?,
+                created_at: e.created_at,
+            });
+            if v.len() >= limit {
+                break;
+            }
+        }
+        v.reverse();
+        Ok(v)
+    }
+
+    /// FTS5 検索。クエリは語ごとに引用して構文エラーを避ける
+    pub fn search(&self, bot_id: &str, query: &str, limit: usize) -> Result<Vec<(u64, String)>> {
+        let q: Vec<String> = query.split_whitespace().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut st = self.0.prepare(
+            "SELECT seq, snippet(context_entries_fts, 2, '[', ']', '…', 24) FROM context_entries_fts
+             WHERE context_entries_fts MATCH ?2 AND bot_id = ?1 ORDER BY rank LIMIT ?3",
+        )?;
+        let v = st
+            .query_map(params![bot_id, q.join(" "), limit as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn entries_since(&self, bot_id: &str, since_ms: i64) -> Result<u64> {
+        Ok(self.0.query_row(
+            "SELECT COUNT(*) FROM context_entries WHERE bot_id = ?1 AND created_at >= ?2",
+            params![bot_id, since_ms],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    // ----- pending_messages -----
+
+    pub fn push_pending(&self, bot_id: &str, request_id: &str, source: &str, content: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "INSERT OR IGNORE INTO pending_messages (bot_id, request_id, source, content, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![bot_id, request_id, source, content, now_ms()],
+        )? > 0)
+    }
+
+    pub fn pending(&self, bot_id: &str) -> Result<Vec<Pending>> {
+        let mut st = self.0.prepare("SELECT msg_id, request_id, source, content FROM pending_messages WHERE bot_id = ?1 ORDER BY msg_id")?;
+        let v = st
+            .query_map([bot_id], |r| Ok(Pending { msg_id: r.get(0)?, request_id: r.get(1)?, source: r.get(2)?, content: r.get(3)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn delete_pending(&self, msg_id: i64) -> Result<()> {
+        self.0.execute("DELETE FROM pending_messages WHERE msg_id = ?1", [msg_id])?;
+        Ok(())
+    }
+
+    // ----- bot_items -----
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_item(
+        &self,
+        bot_id: &str,
+        kind: &str,
+        blocks_bot: bool,
+        title: &str,
+        payload: &Value,
+        entry_seq: Option<u64>,
+        tool_call_id: Option<&str>,
+        shared_task_id: Option<&str>,
+    ) -> Result<Item> {
+        let id = new_id("item-");
+        self.0.execute(
+            "INSERT INTO bot_items (item_id, bot_id, shared_task_id, entry_seq, tool_call_id, blocks_bot, kind, title, payload_json, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10)",
+            params![id, bot_id, shared_task_id, entry_seq.map(|s| s as i64), tool_call_id, blocks_bot as i64, kind, title, payload.to_string(), now_ms()],
+        )?;
+        Ok(self.item(&id)?.unwrap())
+    }
+
+    pub fn item(&self, item_id: &str) -> Result<Option<Item>> {
+        Ok(self.0.query_row(&format!("SELECT {ITEM_COLS} FROM bot_items WHERE item_id = ?1"), [item_id], row_item).optional()?)
+    }
+
+    pub fn item_for_call(&self, bot_id: &str, tool_call_id: &str) -> Result<Option<Item>> {
+        Ok(self
+            .0
+            .query_row(
+                &format!("SELECT {ITEM_COLS} FROM bot_items WHERE bot_id = ?1 AND tool_call_id = ?2 ORDER BY created_at DESC LIMIT 1"),
+                params![bot_id, tool_call_id],
+                row_item,
+            )
+            .optional()?)
+    }
+
+    pub fn open_items(&self, bot_id: Option<&str>) -> Result<Vec<Item>> {
+        let mut st = self.0.prepare(&format!(
+            "SELECT {ITEM_COLS} FROM bot_items WHERE status = 'open' AND (?1 IS NULL OR bot_id = ?1) ORDER BY created_at"
+        ))?;
+        let v = st.query_map([bot_id], row_item)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn open_blocking(&self, bot_id: &str) -> Result<usize> {
+        Ok(self.0.query_row(
+            "SELECT COUNT(*) FROM bot_items WHERE bot_id = ?1 AND status = 'open' AND blocks_bot = 1",
+            [bot_id],
+            |r| r.get::<_, i64>(0),
+        )? as usize)
+    }
+
+    pub fn resolve_item(&self, item_id: &str, status: &str, response: Option<&Value>) -> Result<()> {
+        self.0.execute(
+            "UPDATE bot_items SET status = ?2, response_json = ?3, resolved_at = ?4 WHERE item_id = ?1",
+            params![item_id, status, response.map(|r| r.to_string()), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    // ----- tasks -----
+
+    /// 実行前の事前コミット。既存なら running に戻す
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_task(
+        &self,
+        key: &str,
+        bot_id: &str,
+        entry_seq: u64,
+        tool_call_id: Option<&str>,
+        runner_exec_id: Option<u64>,
+        kind: &str,
+        replay_policy: &str,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO tasks (task_id, bot_id, entry_seq, tool_call_id, runner_exec_id, kind, idempotency_key, replay_policy, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?1, ?7, 'running', ?8, ?8)
+             ON CONFLICT(idempotency_key) DO UPDATE SET status = 'running', runner_exec_id = ?5, partial_output = NULL, updated_at = ?8",
+            params![key, bot_id, entry_seq as i64, tool_call_id, runner_exec_id.map(|i| i as i64), kind, replay_policy, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_task_status(&self, key: &str, status: &str, partial_output: Option<&str>) -> Result<()> {
+        self.0.execute(
+            "UPDATE tasks SET status = ?2, partial_output = COALESCE(?3, partial_output), updated_at = ?4 WHERE task_id = ?1",
+            params![key, status, partial_output, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn task(&self, key: &str) -> Result<Option<TaskRow>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT task_id, tool_call_id, runner_exec_id, kind, replay_policy, status FROM tasks WHERE task_id = ?1",
+                [key],
+                |r| {
+                    Ok(TaskRow {
+                        task_id: r.get(0)?,
+                        tool_call_id: r.get(1)?,
+                        runner_exec_id: r.get::<_, Option<i64>>(2)?.map(|i| i as u64),
+                        kind: r.get(3)?,
+                        replay_policy: r.get(4)?,
+                        status: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// 起動時: 前回プロセスで running のまま残ったタスクを interrupted にする
+    pub fn interrupt_running_tasks(&self, bot_id: &str) -> Result<usize> {
+        Ok(self.0.execute("UPDATE tasks SET status = 'interrupted', updated_at = ?2 WHERE bot_id = ?1 AND status = 'running'", params![bot_id, now_ms()])?)
+    }
+
+    // ----- subagent_runs -----
+
+    pub fn subagent_run(&self, owner_task_id: &str) -> Result<Option<(String, String, Option<String>)>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT run_id, status, summary FROM subagent_runs WHERE owner_task_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                [owner_task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn save_subagent_run(&self, run_id: &str, parent: &str, owner: &str, status: &str, transcript: &Value, summary: Option<&str>) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO subagent_runs (run_id, parent_bot_id, owner_task_id, status, transcript_json, summary, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(run_id) DO UPDATE SET status = ?4, transcript_json = ?5, summary = ?6, updated_at = ?7",
+            params![run_id, parent, owner, status, transcript.to_string(), summary, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    // ----- schedules -----
+
+    pub fn replace_schedules(&self, bot_id: &str, rows: &[Schedule]) -> Result<()> {
+        self.0.execute("DELETE FROM schedules WHERE bot_id = ?1", [bot_id])?;
+        for s in rows {
+            self.0.execute(
+                "INSERT INTO schedules (schedule_id, bot_id, kind, cron_expr, prompt, next_run_at, enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                params![s.schedule_id, s.bot_id, s.kind, s.cron_expr, s.prompt, s.next_run_at],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn due_schedules(&self, now: i64) -> Result<Vec<Schedule>> {
+        let mut st = self.0.prepare(
+            "SELECT schedule_id, bot_id, kind, cron_expr, prompt, next_run_at FROM schedules WHERE enabled = 1 AND next_run_at <= ?1",
+        )?;
+        let v = st
+            .query_map([now], |r| {
+                Ok(Schedule { schedule_id: r.get(0)?, bot_id: r.get(1)?, kind: r.get(2)?, cron_expr: r.get(3)?, prompt: r.get(4)?, next_run_at: r.get(5)? })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn schedule(&self, schedule_id: &str) -> Result<Option<Schedule>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT schedule_id, bot_id, kind, cron_expr, prompt, next_run_at FROM schedules WHERE schedule_id = ?1",
+                [schedule_id],
+                |r| Ok(Schedule { schedule_id: r.get(0)?, bot_id: r.get(1)?, kind: r.get(2)?, cron_expr: r.get(3)?, prompt: r.get(4)?, next_run_at: r.get(5)? }),
+            )
+            .optional()?)
+    }
+
+    pub fn set_next_run(&self, schedule_id: &str, next: i64) -> Result<()> {
+        self.0.execute("UPDATE schedules SET next_run_at = ?2 WHERE schedule_id = ?1", params![schedule_id, next])?;
+        Ok(())
+    }
+
+    // ----- shared_tasks -----
+
+    pub fn create_shared_task(&self, target_bot: &str, scope: &str, prompt: &str, depends_on: &[String]) -> Result<String> {
+        let id = new_id("t-");
+        self.0.execute(
+            "INSERT INTO shared_tasks (task_id, target_bot, depends_on_json, scope, prompt, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'open', ?6)",
+            params![id, target_bot, serde_json::to_string(depends_on)?, scope, prompt, now_ms()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn shared_tasks(&self, status: Option<&str>) -> Result<Vec<SharedTask>> {
+        let mut st = self.0.prepare(&format!(
+            "SELECT {SHARED_TASK_COLS} FROM shared_tasks WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at"
+        ))?;
+        let v = st.query_map([status], row_shared_task)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn shared_task(&self, task_id: &str) -> Result<Option<SharedTask>> {
+        Ok(self.0.query_row(&format!("SELECT {SHARED_TASK_COLS} FROM shared_tasks WHERE task_id = ?1"), [task_id], row_shared_task).optional()?)
+    }
+
+    /// open → claimed。attempt_id を 1 進めて返す。取り合いに負けたら None
+    pub fn claim_shared_task(&self, task_id: &str, by: &str, lease_ms: i64) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row(
+                "UPDATE shared_tasks SET status = 'claimed', claimed_by = ?2, attempt_id = attempt_id + 1, liveness_at = ?3
+                 WHERE task_id = ?1 AND status = 'open' RETURNING attempt_id",
+                params![task_id, by, now_ms() + lease_ms],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn heartbeat_shared_task(&self, task_id: &str, attempt_id: i64, lease_ms: i64) -> Result<bool> {
+        Ok(self.0.execute(
+            "UPDATE shared_tasks SET liveness_at = ?3 WHERE task_id = ?1 AND attempt_id = ?2 AND status = 'claimed'",
+            params![task_id, attempt_id, now_ms() + lease_ms],
+        )? > 0)
+    }
+
+    /// attempt_id による fencing 付きで done / failed にする
+    pub fn finish_shared_task(&self, task_id: &str, attempt_id: i64, status: &str) -> Result<bool> {
+        Ok(self.0.execute(
+            "UPDATE shared_tasks SET status = ?3 WHERE task_id = ?1 AND attempt_id = ?2 AND status = 'claimed'",
+            params![task_id, attempt_id, status],
+        )? > 0)
+    }
+
+    /// リース切れの claimed を open に戻し、戻した件数を返す
+    pub fn expire_leases(&self, now: i64) -> Result<usize> {
+        Ok(self.0.execute(
+            "UPDATE shared_tasks SET status = 'open', claimed_by = NULL WHERE status = 'claimed' AND liveness_at < ?1",
+            [now],
+        )?)
+    }
+
+    // ----- shared_context -----
+
+    pub fn append_shared_context(&self, author: &str, task_id: Option<&str>, kind: &str, content: &str, artifact_path: Option<&str>) -> Result<i64> {
+        self.0.execute(
+            "INSERT INTO shared_context (author_bot, task_id, kind, content, artifact_path, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![author, task_id, kind, content, artifact_path, now_ms()],
+        )?;
+        Ok(self.0.last_insert_rowid())
+    }
+
+    pub fn shared_context_since(&self, after_id: i64) -> Result<Vec<SharedContextEntry>> {
+        let mut st = self
+            .0
+            .prepare("SELECT entry_id, author_bot, task_id, kind, content, artifact_path FROM shared_context WHERE entry_id > ?1 ORDER BY entry_id")?;
+        let v = st
+            .query_map([after_id], |r| {
+                Ok(SharedContextEntry {
+                    entry_id: r.get(0)?,
+                    author_bot: r.get(1)?,
+                    task_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    content: r.get(4)?,
+                    artifact_path: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn entries_fts_items_and_fencing() {
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            db.upsert_bot("a", "a", "p", "m", 1000)?;
+            let mut e = NewEntry::new(1, "user", json!({"text": "please fix the frobnicator"}));
+            e.request_id = Some("r1".into());
+            assert_eq!(db.insert_entry("a", &e)?, Some(1));
+            assert_eq!(db.insert_entry("a", &e)?, None, "request_id dedupe");
+            db.insert_entry("a", &NewEntry::new(1, "tool_result", json!({"content": "frobnicator.rs ok"})))?;
+            assert_eq!(db.search("a", "frobnicator", 10)?.len(), 2);
+            assert_eq!(db.search("a", "please", 10)?[0].0, 1);
+            assert_eq!(db.search("a", "\"; DROP", 10)?.len(), 0);
+            assert_eq!(db.next_turn("a")?, 1);
+            assert_eq!(db.timeline("a", None, 1, true)?[0].seq, 2);
+
+            let it = db.create_item("a", "approval", true, "t", &json!({}), Some(1), Some("c1"), None)?;
+            assert_eq!(db.open_blocking("a")?, 1);
+            db.resolve_item(&it.item_id, "approved", None)?;
+            assert_eq!(db.open_blocking("a")?, 0);
+            assert_eq!(db.item_for_call("a", "c1")?.unwrap().status, "approved");
+
+            let t = db.create_shared_task("a", "s", "p", &[])?;
+            let att = db.claim_shared_task(&t, "a", 120_000)?.unwrap();
+            assert_eq!(db.claim_shared_task(&t, "a", 120_000)?, None);
+            assert_eq!(db.expire_leases(now_ms() + 200_000)?, 1);
+            let att2 = db.claim_shared_task(&t, "a", 120_000)?.unwrap();
+            assert!(!db.finish_shared_task(&t, att, "done")?, "stale attempt must be fenced");
+            assert!(db.finish_shared_task(&t, att2, "done")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

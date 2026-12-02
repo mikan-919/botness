@@ -1,0 +1,11 @@
+[package]
+name = "botness-runner"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+botness-protocol = { path = "../botness-protocol" }
+serde_json = "1"
+blake3 = "1"
+sha2 = "0.10"
+libc = "0.2"

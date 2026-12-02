@@ -1,0 +1,305 @@
+//! 共有型と RPC メッセージ（仕様 4・5・9 章）。serde のみに依存する。
+
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------------------
+// botnessd <-> botness-runner（Unix Domain Socket + NDJSON）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineAnchor {
+    pub line: usize,  // 1-indexed
+    pub hash: String, // BLAKE3 4-char lowercase hex
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum EditOp {
+    Replace { content: String },
+    InsertBefore { content: String },
+    InsertAfter { content: String },
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorEdit {
+    pub start: LineAnchor,
+    /// 省略時は start 単一行対象（Insert 系では None 必須）
+    #[serde(default)]
+    pub end: Option<LineAnchor>,
+    pub edit: EditOp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    NotFound,
+    PermissionDenied,
+    BinaryFile,
+    AnchorMismatch,
+    OverlappingEdits,
+    Sha256Mismatch,
+    ExecNotFound,
+    Timeout,
+    Internal,
+}
+
+/// ホスト (botnessd) → コンテナ (botness-runner)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostToRunner {
+    Ping { id: u64 },
+    ExecStart { id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: bool },
+    ExecCancel { id: u64 },
+    ExecFetch { id: u64 },
+    FsRead { id: u64, path: String, offset: Option<usize>, limit: Option<usize> },
+    FsEdit { id: u64, path: String, edits: Vec<AnchorEdit>, expected_sha256: Option<String> },
+    FsWrite { id: u64, path: String, content: String, expected_sha256: Option<String> },
+}
+
+/// コンテナ (botness-runner) → ホスト (botnessd)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RunnerToHost {
+    Pong { id: u64, active_execs: Vec<u64>, completed_execs: Vec<u64> },
+    ExecOutput { id: u64, stream: StreamKind, chunk: String },
+    ExecExit { id: u64, exit_code: Option<i32>, timed_out: bool },
+    ExecSnapshot { id: u64, stdout: String, stderr: String, truncated: bool, exit_code: Option<i32>, timed_out: bool },
+    FsReadOk { id: u64, anchored_content: String, sha256: String, total_lines: usize },
+    FsWriteOk { id: u64, sha256: String },
+    Error { id: u64, code: ErrorCode, message: String },
+}
+
+impl RunnerToHost {
+    pub fn id(&self) -> u64 {
+        match self {
+            RunnerToHost::Pong { id, .. }
+            | RunnerToHost::ExecOutput { id, .. }
+            | RunnerToHost::ExecExit { id, .. }
+            | RunnerToHost::ExecSnapshot { id, .. }
+            | RunnerToHost::FsReadOk { id, .. }
+            | RunnerToHost::FsWriteOk { id, .. }
+            | RunnerToHost::Error { id, .. } => *id,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ContextEngine（仕様 5 章）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceKey {
+    File { path: String, start_line: usize, end_line: usize },
+    McpResource { server_id: String, uri: String },
+    Skill { name: String },
+    SharedArtifact { artifact_id: String },
+    EphemeralCmd { tag: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupersedeReason {
+    ReRead,
+    Mutated,
+    TtlExpired,
+    TaskCompleted,
+    Compacted,
+}
+
+impl SupersedeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SupersedeReason::ReRead => "re_read",
+            SupersedeReason::Mutated => "mutated",
+            SupersedeReason::TtlExpired => "ttl_expired",
+            SupersedeReason::TaskCompleted => "task_completed",
+            SupersedeReason::Compacted => "compacted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EntryLifecycle {
+    Active,
+    Superseded { by_seq: u64, reason: SupersedeReason, stub: String },
+    Pinned,
+}
+
+// ---------------------------------------------------------------------------
+// botnessd <-> botness（TUI / CLI）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotStatus {
+    Stopped,
+    Idle,
+    Running,
+    WaitingItem,
+    Error,
+}
+
+impl BotStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BotStatus::Stopped => "stopped",
+            BotStatus::Idle => "idle",
+            BotStatus::Running => "running",
+            BotStatus::WaitingItem => "waiting_item",
+            BotStatus::Error => "error",
+        }
+    }
+    pub fn parse(s: &str) -> BotStatus {
+        match s {
+            "idle" => BotStatus::Idle,
+            "running" => BotStatus::Running,
+            "waiting_item" => BotStatus::WaitingItem,
+            "error" => BotStatus::Error,
+            _ => BotStatus::Stopped,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    Text,
+    Thinking,
+    ToolCall,
+    ToolOutput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLineComment {
+    pub path: String,
+    pub line: usize,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotSummary {
+    pub bot_id: String,
+    pub name: String,
+    pub status: BotStatus,
+    pub model_id: String,
+    pub open_blocking_items: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    pub seq: u64,
+    pub turn: u64,
+    pub role: String,
+    pub payload: serde_json::Value,
+    pub lifecycle: serde_json::Value,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotItemSummary {
+    pub item_id: String,
+    pub bot_id: String,
+    pub kind: String,
+    pub blocks_bot: bool,
+    pub title: String,
+    pub payload_json: serde_json::Value,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedTaskSummary {
+    pub task_id: String,
+    pub target_bot: String,
+    pub claimed_by: Option<String>,
+    pub status: String,
+    pub scope: String,
+}
+
+/// TUI → Daemon
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TuiToDaemon {
+    Subscribe { bot_id: Option<String> },
+    GetBotTimeline { bot_id: String, before_seq: Option<u64>, limit: usize, include_superseded: bool },
+    SendPrompt { bot_id: String, request_id: String, content: String },
+    PostGroupMessage { request_id: String, content: String },
+    ResolveItem { item_id: String, decision: ItemDecision },
+    CancelBot { bot_id: String },
+    StartBot { bot_id: String },
+    StopBot { bot_id: String },
+    ReloadBot { bot_id: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum ItemDecision {
+    Approve,
+    EditAndApprove { args_json: serde_json::Value },
+    Reply { message: String },
+    RequestChanges { line_comments: Vec<DiffLineComment>, summary: Option<String> },
+    Deny { reason: Option<String> },
+    Dismiss,
+}
+
+/// Daemon → TUI
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonToTui {
+    Snapshot { bots: Vec<BotSummary>, open_items: Vec<BotItemSummary>, shared_tasks: Vec<SharedTaskSummary> },
+    BotTimeline { bot_id: String, entries: Vec<TimelineEntry> },
+    BotStatusChanged { bot_id: String, status: BotStatus },
+    StreamDelta { bot_id: String, kind: DeltaKind, chunk: String },
+    ItemCreated { item: BotItemSummary },
+    ItemResolved { item_id: String, status: String },
+    ContextSuperseded { bot_id: String, target_seq: u64, by_seq: u64, reason: String },
+    SharedContextAppended { entry_id: u64, author_bot: String, kind: String, content: String },
+    Error { code: String, message: String },
+}
+
+impl DaemonToTui {
+    /// Subscribe { bot_id } の絞り込みに使う。None は全購読者向け。
+    pub fn bot_id(&self) -> Option<&str> {
+        match self {
+            DaemonToTui::BotTimeline { bot_id, .. }
+            | DaemonToTui::BotStatusChanged { bot_id, .. }
+            | DaemonToTui::StreamDelta { bot_id, .. }
+            | DaemonToTui::ContextSuperseded { bot_id, .. } => Some(bot_id),
+            DaemonToTui::ItemCreated { item } => Some(&item.bot_id),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_format_is_snake_case_tagged() {
+        let m = HostToRunner::FsEdit {
+            id: 1,
+            path: "a".into(),
+            edits: vec![AnchorEdit {
+                start: LineAnchor { line: 2, hash: "abcd".into() },
+                end: None,
+                edit: EditOp::InsertAfter { content: "x".into() },
+            }],
+            expected_sha256: None,
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains(r#""type":"fs_edit""#) && s.contains(r#""op":"insert_after""#), "{s}");
+        let d: ItemDecision = serde_json::from_str(r#"{"action":"reply","message":"hi"}"#).unwrap();
+        assert!(matches!(d, ItemDecision::Reply { .. }));
+        let r: RunnerToHost = serde_json::from_str(r#"{"type":"exec_exit","id":7,"exit_code":0,"timed_out":false}"#).unwrap();
+        assert_eq!(r.id(), 7);
+    }
+}

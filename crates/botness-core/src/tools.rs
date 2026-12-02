@@ -1,0 +1,590 @@
+//! 組み込みツールの定義・承認ポリシー・実行（仕様 6 章）。
+//! DB への tool_result 保存と Supersede は engine が行い、ここは実行結果だけを返す。
+
+use crate::channel::Host;
+use crate::config::{BotConfig, Home};
+use crate::context::{DEFAULT_TTL_TURNS, LONG_OUTPUT_BYTES, LONG_OUTPUT_LINES};
+use crate::engine::BotRt;
+use crate::llm::ToolDef;
+use crate::runner::{next_id, RunnerError};
+use crate::store::Store;
+use anyhow::{anyhow, bail, Result};
+use botness_protocol::{AnchorEdit, DaemonToTui, DeltaKind, EditOp, LineAnchor, ResourceKey};
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+pub const READ_LIMIT: usize = 2000;
+/// fs_edit / fs_write 後にこの行数以下ならアンカー付き全文を返して再読込を省かせる
+pub const ECHO_LINES: usize = 200;
+const OUTPUT_CAP: usize = 32 * 1024;
+const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// 使えるツールの組
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    Normal,
+    LookAround,
+    MemoryUpkeep,
+    SubReadOnly,
+    SubFull,
+}
+
+impl ToolMode {
+    pub fn read_only_bash(self) -> bool {
+        matches!(self, ToolMode::LookAround | ToolMode::MemoryUpkeep | ToolMode::SubReadOnly)
+    }
+}
+
+fn def(name: &str, description: &str, schema: Value) -> ToolDef {
+    ToolDef { name: name.into(), description: description.into(), schema }
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": props, "required": required})
+}
+
+fn builtin(name: &str) -> Option<ToolDef> {
+    let s = json!({"type": "string"});
+    let i = json!({"type": "integer"});
+    Some(match name {
+        "fs_read" => def(
+            "fs_read",
+            "Read a text file. Returns `LINE:HASH| content` lines. offset is the 1-indexed first line (default 1), limit the line count (default 2000). Relative paths are under /workspace.",
+            obj(json!({"path": s, "offset": i, "limit": i}), &["path"]),
+        ),
+        "fs_edit" => def(
+            "fs_edit",
+            "Edit a file by LINE:HASH anchors from fs_read. All anchors refer to the file before this call. op: replace (start..end inclusive), delete (start..end), insert_before / insert_after (start only, no end). content may span several lines.",
+            obj(
+                json!({"path": s, "edits": {"type": "array", "items": obj(json!({
+                    "start": {"type": "string", "description": "LINE:HASH"},
+                    "end": {"type": "string", "description": "LINE:HASH (inclusive, optional)"},
+                    "op": {"type": "string", "enum": ["replace", "delete", "insert_before", "insert_after"]},
+                    "content": s
+                }), &["start", "op"])}}),
+                &["path", "edits"],
+            ),
+        ),
+        "fs_write" => def("fs_write", "Create a file or overwrite a whole file.", obj(json!({"path": s, "content": s}), &["path", "content"])),
+        "bash" => def(
+            "bash",
+            "Run a shell command in your container (cwd defaults to /workspace). Background processes are killed when the command ends.",
+            obj(json!({"cmd": s, "cwd": s, "timeout_ms": i}), &["cmd"]),
+        ),
+        "load_skill" => def("load_skill", "Load the full text of a skill from the catalog in your system prompt.", obj(json!({"name": s}), &["name"])),
+        "search_history" => def("search_history", "Full-text search over your whole timeline, including superseded and compacted entries.", obj(json!({"query": s, "limit": i}), &["query"])),
+        "read_history" => def("read_history", "Read the original content of timeline entry `seq` (e.g. one replaced by a superseded stub).", obj(json!({"seq": i}), &["seq"])),
+        "read_memory" => def("read_memory", "Read your MEMORY.md.", obj(json!({}), &[])),
+        "update_memory" => def("update_memory", "Replace MEMORY.md with new content. The old version is snapshotted.", obj(json!({"content": s}), &["content"])),
+        "propose_soul_edit" => def("propose_soul_edit", "Propose new content for SOUL.md (your role). A human must approve it.", obj(json!({"content": s, "reason": s}), &["content", "reason"])),
+        "ask_user" => def("ask_user", "Ask the human a question and wait for the answer.", obj(json!({"title": s, "question": s}), &["title", "question"])),
+        "submit_deliverable" => def(
+            "submit_deliverable",
+            "Hand a finished result to the human for review (branch name, diff, artifact path). Does not merge anything.",
+            obj(json!({"title": s, "branch": s, "diff": s, "artifact_path": s, "summary": s}), &["title", "summary"]),
+        ),
+        "subagent" => def(
+            "subagent",
+            "Run a disposable subagent in your container for a focused sub-task; only its final summary comes back. mode read_only (default) or full.",
+            obj(json!({"prompt": s, "mode": {"type": "string", "enum": ["read_only", "full"]}, "model_id": s, "max_steps": i}), &["prompt"]),
+        ),
+        "publish_fact" => def("publish_fact", "Post a verified fact to the shared context board that every bot sees.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
+        "publish_correction" => def("publish_correction", "Post a correction of an earlier shared fact.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
+        "create_shared_task" => def(
+            "create_shared_task",
+            "Queue a task for another bot. It starts when all depends_on tasks are done and the target bot is idle. Put hand-off files in /artifacts/<task_id>/.",
+            obj(json!({"target_bot": s, "scope": s, "prompt": s, "depends_on": {"type": "array", "items": s}}), &["target_bot", "scope", "prompt"]),
+        ),
+        "expand" => def("expand", "Load files from /artifacts/<task_id>/ (all small files, or one rel_path) into your context.", obj(json!({"task_id": s, "rel_path": s}), &["task_id"])),
+        "apply" => def("apply", "Copy /artifacts/<task_id>/<rel_path> to /workspace/<dest_path>.", obj(json!({"task_id": s, "rel_path": s, "dest_path": s}), &["task_id", "rel_path", "dest_path"])),
+        "suggest" => def("suggest", "Record a suggestion for the human (look-around only).", obj(json!({"title": s, "body": s}), &["title", "body"])),
+        _ => return None,
+    })
+}
+
+pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
+    match mode {
+        ToolMode::Normal => &[
+            "fs_read", "fs_edit", "fs_write", "bash", "load_skill", "search_history", "read_history", "read_memory", "update_memory",
+            "propose_soul_edit", "ask_user", "submit_deliverable", "subagent", "publish_fact", "publish_correction", "create_shared_task",
+            "expand", "apply",
+        ],
+        ToolMode::LookAround => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "suggest"],
+        ToolMode::MemoryUpkeep => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "update_memory"],
+        ToolMode::SubReadOnly => &["fs_read", "bash", "load_skill", "search_history", "read_history"],
+        ToolMode::SubFull => &["fs_read", "fs_edit", "fs_write", "bash", "load_skill", "search_history", "read_history"],
+    }
+}
+
+/// MCP ツールは通常モードのみ公開する
+pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
+    let mut v: Vec<ToolDef> = tool_names(mode).iter().filter_map(|n| builtin(n)).collect();
+    if mode == ToolMode::Normal {
+        v.extend(bot.mcp.tool_defs());
+    }
+    v
+}
+
+pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
+    tool_names(mode).contains(&name) || (mode == ToolMode::Normal && bot.mcp.has(name))
+}
+
+pub fn replay_policy(name: &str) -> &'static str {
+    match name {
+        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "ask_user" | "subagent" | "expand" => "safe",
+        _ => "unsafe",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// `*` だけを使うワイルドカード
+pub fn glob(pat: &str, s: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return pat == s;
+    }
+    let mut rest = s;
+    for (i, p) in parts.iter().enumerate() {
+        if i == 0 {
+            match rest.strip_prefix(p) {
+                Some(r) => rest = r,
+                None => return false,
+            }
+        } else if i == parts.len() - 1 {
+            return rest.ends_with(p);
+        } else {
+            match rest.find(p) {
+                Some(j) => rest = &rest[j + p.len()..],
+                None => return false,
+            }
+        }
+    }
+    true
+}
+
+pub fn policy(cfg: &BotConfig, name: &str) -> Policy {
+    let a = &cfg.approval;
+    if a.deny.iter().any(|p| glob(p, name)) {
+        return Policy::Deny;
+    }
+    if name == "propose_soul_edit" || name == "ask_user" {
+        return Policy::Ask;
+    }
+    if !name.starts_with("mcp__") {
+        return Policy::Allow;
+    }
+    if a.allow.iter().any(|p| glob(p, name)) {
+        return Policy::Allow;
+    }
+    match a.mcp_default.as_str() {
+        "allow" => Policy::Allow,
+        "deny" => Policy::Deny,
+        _ => Policy::Ask,
+    }
+}
+
+pub struct ToolCtx<'a> {
+    pub home: &'a Home,
+    pub store: &'a Store,
+    pub host: &'a dyn Host,
+    pub bot: &'a BotRt,
+    pub mode: ToolMode,
+    /// bash の ExecStart に使う id（engine が tasks.runner_exec_id に事前コミット済み）
+    pub exec_id: u64,
+    pub expected_sha: Option<String>,
+    pub cancel: &'a CancellationToken,
+    pub call_id: &'a str,
+    pub entry_seq: u64,
+    /// サブエージェントの中では DB やイベントを使わない
+    pub nested: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+    pub resource_key: Option<ResourceKey>,
+    pub sha256: Option<String>,
+    pub ttl_turns: Option<u64>,
+    /// true なら resource_key の path への書込として Mutated を発火する
+    pub is_write: bool,
+    pub edit_failed: bool,
+}
+
+impl ToolOutput {
+    pub fn text(s: impl Into<String>) -> ToolOutput {
+        ToolOutput { content: s.into(), ..Default::default() }
+    }
+    pub fn error(s: impl Into<String>) -> ToolOutput {
+        ToolOutput { content: format!("error: {}", s.into()), is_error: true, ..Default::default() }
+    }
+}
+
+/// `..` と `.` を字面で畳む。相対パスは /workspace 起点
+pub fn norm_path(p: &str) -> String {
+    let full = if p.starts_with('/') { p.to_string() } else { format!("/workspace/{p}") };
+    let mut parts: Vec<&str> = Vec::new();
+    for c in full.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn safe_rel(p: &str) -> Result<&str> {
+    if p.is_empty() || p.starts_with('/') || p.split('/').any(|c| c == "..") {
+        bail!("`{p}` must be a relative path without `..`");
+    }
+    Ok(p)
+}
+
+fn safe_id(id: &str) -> Result<&str> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        bail!("bad task_id `{id}`");
+    }
+    Ok(id)
+}
+
+/// 先頭 head + 末尾 tail を残して中を詰める
+pub fn clip(s: &str, head: usize, tail: usize) -> String {
+    if s.len() <= head + tail {
+        return s.to_string();
+    }
+    let h = (0..=head).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+    let t = (s.len() - tail..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+    format!("{}\n[... {} bytes omitted ...]\n{}", &s[..h], t - h, &s[t..])
+}
+
+fn str_arg<'a>(a: &'a Value, k: &str) -> Result<&'a str> {
+    a[k].as_str().ok_or_else(|| anyhow!("missing string argument `{k}`"))
+}
+
+fn parse_anchor(s: &str) -> Result<LineAnchor> {
+    let (l, h) = s.trim().split_once(':').ok_or_else(|| anyhow!("bad anchor `{s}`, want LINE:HASH"))?;
+    let h = h.split('|').next().unwrap_or("").trim();
+    Ok(LineAnchor { line: l.trim().parse().map_err(|_| anyhow!("bad line number in `{s}`"))?, hash: h.to_string() })
+}
+
+pub fn parse_edits(v: &Value) -> Result<Vec<AnchorEdit>> {
+    let arr = v.as_array().ok_or_else(|| anyhow!("`edits` must be an array"))?;
+    arr.iter()
+        .map(|e| {
+            let content = e["content"].as_str().unwrap_or("").to_string();
+            let edit = match e["op"].as_str().unwrap_or("") {
+                "replace" => EditOp::Replace { content },
+                "delete" => EditOp::Delete,
+                "insert_before" => EditOp::InsertBefore { content },
+                "insert_after" => EditOp::InsertAfter { content },
+                o => bail!("unknown op `{o}`"),
+            };
+            Ok(AnchorEdit {
+                start: parse_anchor(str_arg(e, "start")?)?,
+                end: e["end"].as_str().filter(|s| !s.is_empty()).map(parse_anchor).transpose()?,
+                edit,
+            })
+        })
+        .collect()
+}
+
+pub async fn execute(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput {
+    if !args.is_object() {
+        return ToolOutput::error("arguments must be a JSON object");
+    }
+    if !allowed(ctx.mode, ctx.bot, name) {
+        return ToolOutput::error(format!("tool `{name}` is not available here"));
+    }
+    match run(ctx, name, args).await {
+        Ok(o) => o,
+        Err(e) => {
+            let mut o = ToolOutput::error(format!("{e:#}"));
+            o.edit_failed = name == "fs_edit";
+            o
+        }
+    }
+}
+
+async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
+    let bot_id = ctx.bot.cfg.bot_id.as_str();
+    match name {
+        "fs_read" => {
+            let path = norm_path(str_arg(a, "path")?);
+            let offset = a["offset"].as_u64().unwrap_or(1).max(1) as usize;
+            let limit = a["limit"].as_u64().map_or(READ_LIMIT, |l| l as usize);
+            let (body, sha, total) = ctx.bot.runner.fs_read(&path, Some(offset), Some(limit)).await?;
+            let end = (offset + limit - 1).min(total);
+            Ok(ToolOutput {
+                content: format!("{path} lines {offset}-{end} of {total}\n{body}"),
+                resource_key: Some(ResourceKey::File { path, start_line: offset, end_line: end }),
+                sha256: Some(sha),
+                ..Default::default()
+            })
+        }
+        "fs_edit" | "fs_write" => {
+            let path = norm_path(str_arg(a, "path")?);
+            let sha = if name == "fs_edit" {
+                let edits = parse_edits(&a["edits"])?;
+                ctx.bot.runner.fs_edit(&path, edits, ctx.expected_sha.clone()).await?
+            } else {
+                ctx.bot.runner.fs_write(&path, str_arg(a, "content")?, ctx.expected_sha.clone()).await?
+            };
+            let (body, _, total) = ctx.bot.runner.fs_read(&path, Some(1), Some(ECHO_LINES + 1)).await?;
+            let mut o = ToolOutput { sha256: Some(sha.clone()), is_write: true, ..Default::default() };
+            if total <= ECHO_LINES {
+                o.content = format!("ok: {path} now has {total} lines (sha256 {}). New anchors:\n{body}", &sha[..12]);
+                o.resource_key = Some(ResourceKey::File { path, start_line: 1, end_line: total });
+            } else {
+                o.content = format!("ok: {path} now has {total} lines (sha256 {}). Anchors changed; fs_read the part you need before editing again.", &sha[..12]);
+                o.resource_key = Some(ResourceKey::File { path, start_line: 0, end_line: 0 });
+            }
+            Ok(o)
+        }
+        "bash" => {
+            let cmd = str_arg(a, "cmd")?;
+            let timeout = a["timeout_ms"].as_u64().unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1000, 3_600_000);
+            let ro = ctx.mode.read_only_bash();
+            let host = ctx.host;
+            let nested = ctx.nested;
+            let r = ctx
+                .bot
+                .runner
+                .exec(
+                    ctx.exec_id,
+                    cmd,
+                    a["cwd"].as_str(),
+                    timeout,
+                    ro,
+                    |_, chunk| {
+                        if !nested {
+                            host.event(DaemonToTui::StreamDelta { bot_id: bot_id.into(), kind: DeltaKind::ToolOutput, chunk: chunk.into() })
+                        }
+                    },
+                    ctx.cancel,
+                )
+                .await?;
+            Ok(bash_output(&r, ro, ctx.cancel.is_cancelled()))
+        }
+        "load_skill" => {
+            let n = str_arg(a, "name")?;
+            let body = crate::prefix::load_skill(ctx.home, bot_id, n)?;
+            Ok(ToolOutput { content: body, resource_key: Some(ResourceKey::Skill { name: n.into() }), ..Default::default() })
+        }
+        "search_history" => {
+            let limit = a["limit"].as_u64().unwrap_or(10).min(50) as usize;
+            let hits = ctx.store.with(|db| db.search(bot_id, str_arg(a, "query")?, limit))?;
+            if hits.is_empty() {
+                return Ok(ToolOutput::text("no matches"));
+            }
+            Ok(ToolOutput::text(hits.into_iter().map(|(seq, snip)| format!("seq={seq}: {}", snip.replace('\n', " "))).collect::<Vec<_>>().join("\n")))
+        }
+        "read_history" => {
+            let seq = a["seq"].as_u64().ok_or_else(|| anyhow!("missing integer `seq`"))?;
+            let e = ctx.store.with(|db| db.entry(bot_id, seq))?.ok_or_else(|| anyhow!("no entry seq={seq}"))?;
+            let body = match e.role.as_str() {
+                "tool_result" => e.payload["content"].as_str().unwrap_or("").to_string(),
+                "assistant" => format!("{}\n{}", e.payload["text"].as_str().unwrap_or(""), e.payload["tool_calls"]),
+                _ => e.payload["text"].as_str().unwrap_or("").to_string(),
+            };
+            Ok(ToolOutput::text(format!("seq={} turn={} role={}\n{}", e.seq, e.turn, e.role, clip(&body, 48 * 1024, 48 * 1024))))
+        }
+        "read_memory" => {
+            let m = std::fs::read_to_string(ctx.home.bot_dir(bot_id).join("MEMORY.md")).unwrap_or_default();
+            Ok(ToolOutput::text(if m.trim().is_empty() { "(MEMORY.md is empty)".into() } else { m }))
+        }
+        "update_memory" => update_memory(ctx, str_arg(a, "content")?),
+        "propose_soul_edit" => {
+            // engine が承認後にだけ呼ぶ
+            std::fs::write(ctx.home.bot_dir(bot_id).join("SOUL.md"), str_arg(a, "content")?)?;
+            Ok(ToolOutput::text("SOUL.md updated (approved by the human)."))
+        }
+        "submit_deliverable" => {
+            let task = ctx.bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
+            let item = ctx.store.with(|db| {
+                db.create_item(bot_id, "deliverable", false, str_arg(a, "title")?, a, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref())
+            })?;
+            ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
+            Ok(ToolOutput::text(format!("submitted as {} for human review", item.item_id)))
+        }
+        "suggest" => {
+            let item = ctx.store.with(|db| {
+                db.create_item(bot_id, "suggestion", false, str_arg(a, "title")?, &json!({"body": a["body"]}), Some(ctx.entry_seq), Some(ctx.call_id), None)
+            })?;
+            ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
+            Ok(ToolOutput::text(format!("recorded suggestion {}", item.item_id)))
+        }
+        "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
+        "publish_fact" | "publish_correction" => {
+            let kind = if name == "publish_fact" { "fact" } else { "correction" };
+            let content = str_arg(a, "content")?;
+            let task_id = a["task_id"].as_str().filter(|s| !s.is_empty());
+            if let Some(t) = task_id {
+                if ctx.store.with(|db| db.shared_task(t))?.is_none() {
+                    bail!("unknown task_id `{t}`");
+                }
+            }
+            let id = ctx.store.with(|db| db.append_shared_context(bot_id, task_id, kind, content, a["artifact_path"].as_str()))?;
+            ctx.host.event(DaemonToTui::SharedContextAppended { entry_id: id as u64, author_bot: bot_id.into(), kind: kind.into(), content: content.into() });
+            Ok(ToolOutput::text(format!("published shared_context #{id}")))
+        }
+        "create_shared_task" => {
+            let target = str_arg(a, "target_bot")?;
+            let deps: Vec<String> = a["depends_on"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+            let id = ctx.store.tx(|db| {
+                if db.bot(target)?.is_none() {
+                    bail!("unknown target_bot `{target}`");
+                }
+                for d in &deps {
+                    if db.shared_task(d)?.is_none() {
+                        bail!("unknown depends_on task `{d}`");
+                    }
+                }
+                db.create_shared_task(target, str_arg(a, "scope")?, str_arg(a, "prompt")?, &deps)
+            })?;
+            ctx.host.shared_tasks_changed();
+            Ok(ToolOutput::text(format!("created shared task {id} for @{target}; hand-off files go in /artifacts/{id}/")))
+        }
+        "expand" => {
+            let task = safe_id(str_arg(a, "task_id")?)?;
+            match a["rel_path"].as_str().filter(|s| !s.is_empty()) {
+                Some(rel) => {
+                    let rel = safe_rel(rel)?;
+                    let (body, _, total) = ctx.bot.runner.fs_read(&format!("/artifacts/{task}/{rel}"), None, Some(READ_LIMIT)).await?;
+                    Ok(ToolOutput {
+                        content: format!("/artifacts/{task}/{rel} ({total} lines)\n{body}"),
+                        resource_key: Some(ResourceKey::SharedArtifact { artifact_id: format!("{task}/{rel}") }),
+                        ..Default::default()
+                    })
+                }
+                None => {
+                    let cmd = format!(
+                        "cd /artifacts/{task} && find . -type f | sort | head -100 | while IFS= read -r f; do echo \"=== $f\"; if [ $(stat -c %s \"$f\") -le 65536 ] && grep -Iq . \"$f\"; then cat \"$f\"; else echo '(large or binary; use rel_path)'; fi; done"
+                    );
+                    let r = ctx.bot.runner.exec(next_id(), &cmd, None, 30_000, true, |_, _| {}, ctx.cancel).await?;
+                    if r.exit_code != Some(0) {
+                        bail!("cannot read /artifacts/{task}: {}", r.stderr.trim());
+                    }
+                    Ok(ToolOutput {
+                        content: clip(&r.stdout, 48 * 1024, 16 * 1024),
+                        resource_key: Some(ResourceKey::SharedArtifact { artifact_id: task.into() }),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+        "apply" => {
+            let task = safe_id(str_arg(a, "task_id")?)?;
+            let src = format!("/artifacts/{task}/{}", safe_rel(str_arg(a, "rel_path")?)?);
+            let dest = format!("/workspace/{}", safe_rel(str_arg(a, "dest_path")?)?);
+            let cmd = format!("mkdir -p \"$(dirname {d})\" && cp -r -- {s} {d}", s = sh_quote(&src), d = sh_quote(&dest));
+            let r = ctx.bot.runner.exec(next_id(), &cmd, None, 60_000, false, |_, _| {}, ctx.cancel).await?;
+            if r.exit_code != Some(0) {
+                bail!("copy failed: {}", r.stderr.trim());
+            }
+            Ok(ToolOutput {
+                content: format!("copied {src} to {dest}"),
+                resource_key: Some(ResourceKey::File { path: dest, start_line: 0, end_line: 0 }),
+                is_write: true,
+                ..Default::default()
+            })
+        }
+        n if n.starts_with("mcp__") => {
+            let (text, is_error) = ctx.bot.mcp.call(n, a).await?;
+            Ok(ToolOutput { content: clip(&text, 48 * 1024, 16 * 1024), is_error, ..Default::default() })
+        }
+        // ask_user は engine が bot_items の返答から結果を作る
+        n => bail!("tool `{n}` cannot be executed directly"),
+    }
+}
+
+pub fn bash_output(r: &crate::runner::ExecResult, read_only: bool, cancelled: bool) -> ToolOutput {
+    let mut out = format!("exit_code={}", r.exit_code.map_or("none".into(), |c| c.to_string()));
+    if r.timed_out {
+        out.push_str(" timed_out=true");
+    }
+    if cancelled {
+        out.push_str(" cancelled=true");
+    }
+    if read_only {
+        out.push_str(" (read-only)");
+    }
+    for (label, s) in [("stdout", &r.stdout), ("stderr", &r.stderr)] {
+        if !s.is_empty() {
+            out.push_str(&format!("\n--- {label} ---\n{}", clip(s, OUTPUT_CAP / 4, OUTPUT_CAP * 3 / 4)));
+        }
+    }
+    let long = out.len() > LONG_OUTPUT_BYTES || out.lines().count() > LONG_OUTPUT_LINES;
+    ToolOutput {
+        is_error: r.exit_code != Some(0),
+        resource_key: long.then(|| ResourceKey::EphemeralCmd { tag: "bash".into() }),
+        ttl_turns: long.then_some(DEFAULT_TTL_TURNS),
+        content: out,
+        ..Default::default()
+    }
+}
+
+fn update_memory(ctx: &ToolCtx<'_>, content: &str) -> Result<ToolOutput> {
+    let dir = ctx.home.bot_dir(&ctx.bot.cfg.bot_id);
+    let path = dir.join("MEMORY.md");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let snaps = dir.join("memory_snapshots");
+    std::fs::create_dir_all(&snaps)?;
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+    if !old.is_empty() {
+        std::fs::write(snaps.join(format!("{ts}.md")), &old)?;
+    }
+    // 夜間整理での極端な削減は自動ロールバックする（試みた内容も Undo 用に残す）
+    if ctx.mode == ToolMode::MemoryUpkeep && old.chars().count() >= 200 && content.chars().count() * 2 < old.chars().count() {
+        std::fs::write(snaps.join(format!("{ts}-rejected.md")), content)?;
+        return Ok(ToolOutput::error(format!(
+            "rolled back: the new MEMORY.md ({} chars) would remove more than 50% of the current {} chars. Keep more of the existing memory.",
+            content.chars().count(),
+            old.chars().count()
+        )));
+    }
+    std::fs::write(&path, content)?;
+    Ok(ToolOutput::text(format!("MEMORY.md updated ({} chars; previous version saved in memory_snapshots/{ts}.md)", content.chars().count())))
+}
+
+/// RunnerError のコード（AnchorMismatch など）を持つか
+pub fn runner_code(e: &anyhow::Error) -> Option<botness_protocol::ErrorCode> {
+    e.downcast_ref::<RunnerError>().map(|r| r.code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_and_paths() {
+        assert!(glob("mcp__github__get_*", "mcp__github__get_issue"));
+        assert!(!glob("mcp__github__get_*", "mcp__github__create_issue"));
+        assert!(glob("*", "x") && glob("a*c*e", "abcde") && !glob("a*c", "abd"));
+        assert_eq!(norm_path("src/../a/./b.rs"), "/workspace/a/b.rs");
+        assert_eq!(norm_path("/shared/x"), "/shared/x");
+        assert_eq!(sh_quote("a'b"), r"'a'\''b'");
+        assert!(safe_rel("../x").is_err() && safe_rel("/x").is_err() && safe_rel("a/b").is_ok());
+    }
+
+    #[test]
+    fn edits_parse_llm_format() {
+        let e = parse_edits(&json!([{"start": "3:abcd| fn x()", "end": "5:0123", "op": "replace", "content": "y"}, {"start": "1:ffff", "op": "delete"}])).unwrap();
+        assert_eq!(e[0].start, LineAnchor { line: 3, hash: "abcd".into() });
+        assert_eq!(e[0].end.as_ref().unwrap().line, 5);
+        assert_eq!(e[1].edit, EditOp::Delete);
+        assert!(parse_edits(&json!([{"start": "x", "op": "delete"}])).is_err());
+    }
+}

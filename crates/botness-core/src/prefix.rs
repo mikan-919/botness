@@ -1,0 +1,137 @@
+//! Prefix Zone（仕様 3・5 章）: AGENTS.md / SOUL.md / MEMORY.md / Skill カタログをシステムプロンプトに固定する。
+
+use crate::config::Home;
+use anyhow::{anyhow, Result};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    LookAround,
+    MemoryUpkeep,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Normal => "normal",
+            Mode::LookAround => "look_around",
+            Mode::MemoryUpkeep => "memory_upkeep",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub path: PathBuf,
+}
+
+const BASE: &str = "You are a long-lived autonomous bot managed by botness. You have a single continuous timeline; there are no sessions.
+You work inside your own persistent Linux container:
+- /workspace is your private working directory (it persists). Clone repositories, build and test there.
+- /shared is shared with every other bot. /artifacts/<task_id>/ holds hand-off files for shared tasks.
+Tools:
+- fs_read returns lines as `LINE:HASH| content`. fs_edit addresses lines by `LINE:HASH` anchors taken from the file as it was before the edit; several edits in one call all use those pre-edit anchors. After a successful edit the old anchors of that file are invalid; use the new anchors returned by fs_edit or fs_read again.
+- Old tool output may be replaced by a stub like `[superseded seq=N reason=... ref=read_history(N) ...]`. Call read_history(N) if you need the original. search_history finds older events.
+- Mention another bot with @bot_id in your reply to send it a message.
+When the current request is done, reply with a short summary and no tool calls.";
+
+fn read(path: PathBuf) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+/// skills/<name>/SKILL.md または skills/<name>.md。frontmatter の name / description を使う
+pub fn skills(home: &Home, bot_id: &str) -> Vec<Skill> {
+    let dir = home.bot_dir(bot_id).join("skills");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let (file, fallback) = if p.is_dir() {
+            (p.join("SKILL.md"), e.file_name().to_string_lossy().to_string())
+        } else if p.extension().is_some_and(|x| x == "md") {
+            (p.clone(), p.file_stem().unwrap().to_string_lossy().to_string())
+        } else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let (mut name, mut desc) = (fallback, String::new());
+        if let Some(fm) = text.strip_prefix("---\n").and_then(|r| r.split_once("\n---")).map(|(f, _)| f) {
+            for line in fm.lines() {
+                if let Some(v) = line.strip_prefix("name:") {
+                    name = v.trim().trim_matches('"').to_string();
+                } else if let Some(v) = line.strip_prefix("description:") {
+                    desc = v.trim().trim_matches('"').to_string();
+                }
+            }
+        }
+        if desc.is_empty() {
+            desc = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#') && *l != "---").unwrap_or("").to_string();
+        }
+        out.push(Skill { name, description: desc, path: file });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+pub fn load_skill(home: &Home, bot_id: &str, name: &str) -> Result<String> {
+    let s = skills(home, bot_id).into_iter().find(|s| s.name == name).ok_or_else(|| anyhow!("unknown skill `{name}`"))?;
+    Ok(std::fs::read_to_string(&s.path)?)
+}
+
+fn mode_note(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Normal => "",
+        Mode::LookAround => "\n\n# Current wake: scheduled look-around\nThis is a routine patrol. Only read-only tools are available and bash runs read-only. Inspect /workspace (git status, recent changes, failing builds or tests, TODOs). For each concrete improvement worth a human's attention, call `suggest` once. Do not try to modify anything. Finish with a one-line summary.",
+        Mode::MemoryUpkeep => "\n\n# Current wake: nightly memory upkeep\nReview today's timeline with search_history / read_history, check facts against files and `git log` (read-only bash), then rewrite MEMORY.md with update_memory: keep durable, verified facts (project layout, conventions, decisions, open threads), drop stale or wrong ones, merge duplicates. Never delete more than half of the existing text. Finish with a one-line summary of what changed.",
+    }
+}
+
+/// システムプロンプト（Prefix Zone）。MEMORY.md / SOUL.md の更新は次の呼び出しから反映される
+pub fn system_prompt(home: &Home, bot_id: &str, name: &str, mode: Mode) -> String {
+    let dir = home.bot_dir(bot_id);
+    let mut s = format!("{BASE}\n\nYour bot_id is `{bot_id}` (name: {name}).");
+    for (title, file, note) in [
+        ("AGENTS.md (absolute rules from the human; you cannot edit this)", "AGENTS.md", ""),
+        ("SOUL.md (your role and collaboration style; change it only via propose_soul_edit)", "SOUL.md", ""),
+        ("MEMORY.md (your long-term memory; read_memory / update_memory)", "MEMORY.md", "(empty)"),
+    ] {
+        let body = read(dir.join(file));
+        let body = body.trim();
+        if body.is_empty() && note.is_empty() {
+            continue;
+        }
+        s.push_str(&format!("\n\n# {title}\n{}", if body.is_empty() { note } else { body }));
+    }
+    let skills = skills(home, bot_id);
+    if !skills.is_empty() {
+        s.push_str("\n\n# Skills (call load_skill(name) to read one when it is relevant)");
+        for k in skills {
+            s.push_str(&format!("\n- {}: {}", k.name, k.description));
+        }
+    }
+    s.push_str(mode_note(mode));
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_from_frontmatter_and_plain_md() {
+        let home = Home::new(std::env::temp_dir().join(format!("botness-prefix-{}", std::process::id())));
+        let sk = home.bot_dir("b").join("skills");
+        std::fs::create_dir_all(sk.join("deploy")).unwrap();
+        std::fs::write(sk.join("deploy/SKILL.md"), "---\nname: deploy\ndescription: ship it\n---\nbody").unwrap();
+        std::fs::write(sk.join("review.md"), "# Review\nCheck diffs carefully.\n").unwrap();
+        std::fs::write(home.bot_dir("b").join("AGENTS.md"), "never push to main").unwrap();
+        let s = system_prompt(&home, "b", "b", Mode::LookAround);
+        assert!(s.contains("- deploy: ship it") && s.contains("- review: Check diffs carefully."));
+        assert!(s.contains("never push to main") && s.contains("MEMORY.md") && s.contains("look-around"));
+        assert!(!s.contains("SOUL.md (your role"), "empty SOUL.md is omitted");
+        assert_eq!(load_skill(&home, "b", "deploy").unwrap(), "---\nname: deploy\ndescription: ship it\n---\nbody");
+        std::fs::remove_dir_all(&home.root).unwrap();
+    }
+}

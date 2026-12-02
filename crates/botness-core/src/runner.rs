@@ -1,0 +1,354 @@
+//! botness-runner へのクライアントと、Bot コンテナの起動（仕様 4 章）。
+
+use anyhow::{anyhow, bail, Context, Result};
+use botness_protocol::{AnchorEdit, ErrorCode, HostToRunner, RunnerToHost, StreamKind};
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::unix::OwnedWriteHalf;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+type Routes = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<RunnerToHost>>>>;
+
+/// 1 本の UDS 接続。応答は id で呼び出し元へ振り分ける
+#[derive(Clone)]
+pub struct RunnerClient {
+    writer: Arc<tokio::sync::Mutex<OwnedWriteHalf>>,
+    routes: Routes,
+    closed: CancellationToken,
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// プロセスをまたいでも衝突しにくい要求 ID（ExecStart の id は tasks.runner_exec_id に残る）
+pub fn next_id() -> u64 {
+    let _ = NEXT_ID.compare_exchange(0, (crate::store::now_ms() as u64) << 12, Ordering::SeqCst, Ordering::SeqCst);
+    NEXT_ID.fetch_add(1, Ordering::SeqCst)
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunnerError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl std::fmt::Display for RunnerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let code = serde_json::to_value(self.code).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        write!(f, "{code}: {}", self.message)
+    }
+}
+impl std::error::Error for RunnerError {}
+
+impl RunnerClient {
+    pub async fn connect(sock: &Path) -> Result<RunnerClient> {
+        let s = UnixStream::connect(sock).await.with_context(|| format!("connect {}", sock.display()))?;
+        let (r, w) = s.into_split();
+        let routes: Routes = Arc::default();
+        let closed = CancellationToken::new();
+        {
+            let (routes, closed) = (routes.clone(), closed.clone());
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(msg) = serde_json::from_str::<RunnerToHost>(&line) else { continue };
+                    let tx = routes.lock().unwrap().get(&msg.id()).cloned();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(msg);
+                    }
+                }
+                closed.cancel();
+                routes.lock().unwrap().clear();
+            });
+        }
+        Ok(RunnerClient { writer: Arc::new(tokio::sync::Mutex::new(w)), routes, closed })
+    }
+
+    /// 接続できるまで待つ（コンテナ起動直後用）
+    pub async fn connect_retry(sock: &Path, timeout: Duration) -> Result<RunnerClient> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match Self::connect(sock).await {
+                Ok(c) => match c.ping().await {
+                    Ok(_) => return Ok(c),
+                    Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
+                    Err(_) => {}
+                },
+                Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
+    async fn send(&self, msg: &HostToRunner) -> Result<()> {
+        let mut line = serde_json::to_vec(msg)?;
+        line.push(b'\n');
+        self.writer.lock().await.write_all(&line).await.context("runner connection lost")?;
+        Ok(())
+    }
+
+    async fn request(&self, id: u64, msg: HostToRunner) -> Result<mpsc::UnboundedReceiver<RunnerToHost>> {
+        if self.is_closed() {
+            bail!("runner connection closed");
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.routes.lock().unwrap().insert(id, tx);
+        if let Err(e) = self.send(&msg).await {
+            self.routes.lock().unwrap().remove(&id);
+            return Err(e);
+        }
+        Ok(rx)
+    }
+
+    async fn one(&self, id: u64, msg: HostToRunner) -> Result<RunnerToHost> {
+        let mut rx = self.request(id, msg).await?;
+        let r = rx.recv().await.ok_or_else(|| anyhow!("runner connection closed"));
+        self.routes.lock().unwrap().remove(&id);
+        match r? {
+            RunnerToHost::Error { code, message, .. } => Err(RunnerError { code, message }.into()),
+            m => Ok(m),
+        }
+    }
+
+    /// (active_execs, completed_execs)
+    pub async fn ping(&self) -> Result<(Vec<u64>, Vec<u64>)> {
+        let id = next_id();
+        match tokio::time::timeout(Duration::from_secs(5), self.one(id, HostToRunner::Ping { id })).await?? {
+            RunnerToHost::Pong { active_execs, completed_execs, .. } => Ok((active_execs, completed_execs)),
+            m => bail!("unexpected {m:?}"),
+        }
+    }
+
+    /// (anchored_content, sha256, total_lines)
+    pub async fn fs_read(&self, path: &str, offset: Option<usize>, limit: Option<usize>) -> Result<(String, String, usize)> {
+        let id = next_id();
+        match self.one(id, HostToRunner::FsRead { id, path: path.into(), offset, limit }).await? {
+            RunnerToHost::FsReadOk { anchored_content, sha256, total_lines, .. } => Ok((anchored_content, sha256, total_lines)),
+            m => bail!("unexpected {m:?}"),
+        }
+    }
+
+    pub async fn fs_edit(&self, path: &str, edits: Vec<AnchorEdit>, expected_sha256: Option<String>) -> Result<String> {
+        let id = next_id();
+        match self.one(id, HostToRunner::FsEdit { id, path: path.into(), edits, expected_sha256 }).await? {
+            RunnerToHost::FsWriteOk { sha256, .. } => Ok(sha256),
+            m => bail!("unexpected {m:?}"),
+        }
+    }
+
+    pub async fn fs_write(&self, path: &str, content: &str, expected_sha256: Option<String>) -> Result<String> {
+        let id = next_id();
+        match self.one(id, HostToRunner::FsWrite { id, path: path.into(), content: content.into(), expected_sha256 }).await? {
+            RunnerToHost::FsWriteOk { sha256, .. } => Ok(sha256),
+            m => bail!("unexpected {m:?}"),
+        }
+    }
+
+    /// 完了済みの実行結果をリングバッファから回収する。未完了・不明なら None
+    pub async fn exec_fetch(&self, id: u64) -> Result<Option<ExecResult>> {
+        match self.one(id, HostToRunner::ExecFetch { id }).await {
+            Ok(RunnerToHost::ExecSnapshot { stdout, stderr, truncated, exit_code, timed_out, .. }) => {
+                Ok(Some(ExecResult { stdout, stderr, exit_code, timed_out, truncated }))
+            }
+            Ok(m) => bail!("unexpected {m:?}"),
+            Err(e) if e.downcast_ref::<RunnerError>().is_some_and(|r| r.code == ErrorCode::ExecNotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// ExecStart。出力は on_output に流し、cancel されたら ExecCancel を送って終了を待つ
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec(
+        &self,
+        id: u64,
+        cmd: &str,
+        cwd: Option<&str>,
+        timeout_ms: u64,
+        read_only: bool,
+        mut on_output: impl FnMut(StreamKind, &str),
+        cancel: &CancellationToken,
+    ) -> Result<ExecResult> {
+        let mut rx = self
+            .request(id, HostToRunner::ExecStart { id, cmd: cmd.into(), cwd: cwd.map(Into::into), timeout_ms, read_only })
+            .await?;
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        let mut cancel_sent = false;
+        let r = loop {
+            let msg = tokio::select! {
+                m = rx.recv() => m,
+                _ = cancel.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    let _ = self.send(&HostToRunner::ExecCancel { id }).await;
+                    continue;
+                }
+            };
+            match msg {
+                Some(RunnerToHost::ExecOutput { stream, chunk, .. }) => {
+                    on_output(stream, &chunk);
+                    match stream {
+                        StreamKind::Stdout => stdout.push_str(&chunk),
+                        StreamKind::Stderr => stderr.push_str(&chunk),
+                    }
+                }
+                Some(RunnerToHost::ExecExit { exit_code, timed_out, .. }) => {
+                    break Ok(ExecResult { stdout, stderr, exit_code, timed_out, truncated: false })
+                }
+                Some(RunnerToHost::Error { code, message, .. }) => break Err(RunnerError { code, message }.into()),
+                Some(_) => {}
+                None => break Err(anyhow!("runner connection closed during exec {id}")),
+            }
+        };
+        self.routes.lock().unwrap().remove(&id);
+        r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Docker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ContainerSpec {
+    pub name: String,
+    pub image: String,
+    pub run_dir: PathBuf,
+    pub workspace: PathBuf,
+    pub shared: PathBuf,
+    pub artifacts: PathBuf,
+    pub runner_path: PathBuf,
+    /// true なら --rm 付きの使い捨て
+    pub ephemeral: bool,
+}
+
+impl ContainerSpec {
+    pub fn socket(&self) -> PathBuf {
+        self.run_dir.join("runner.sock")
+    }
+}
+
+async fn docker(args: &[&str]) -> Result<String> {
+    let out = tokio::process::Command::new("docker").args(args).output().await.context("run docker")?;
+    if !out.status.success() {
+        bail!("docker {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn host_ids() -> (u32, u32) {
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
+/// botness-runner の場所: 設定 > BOTNESS_RUNNER > 実行ファイルの隣 > ビルドディレクトリの musl 版
+pub fn find_runner(configured: Option<&Path>) -> Result<PathBuf> {
+    let mut cands: Vec<PathBuf> = configured.map(Path::to_path_buf).into_iter().collect();
+    if let Some(p) = std::env::var_os("BOTNESS_RUNNER") {
+        cands.push(p.into());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            cands.push(dir.join("botness-runner"));
+            // target/debug/botness → target/x86_64-unknown-linux-musl/release/botness-runner
+            if let Some(target) = dir.parent() {
+                for profile in ["release", "debug"] {
+                    cands.push(target.join("x86_64-unknown-linux-musl").join(profile).join("botness-runner"));
+                }
+            }
+        }
+    }
+    for c in &cands {
+        // 動的リンクの gnu 版はコンテナで動かないので、musl 版が置かれていることを前提にする
+        if c.is_file() {
+            return Ok(c.canonicalize()?);
+        }
+    }
+    bail!("botness-runner not found (tried {cands:?}); build it with `cargo build --release -p botness-runner --target x86_64-unknown-linux-musl`")
+}
+
+fn prepare_dirs(spec: &ContainerSpec) -> Result<()> {
+    std::fs::create_dir_all(&spec.run_dir)?;
+    std::fs::set_permissions(&spec.run_dir, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::create_dir_all(&spec.workspace)?;
+    for d in [&spec.shared, &spec.artifacts] {
+        std::fs::create_dir_all(d)?;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o2775))?;
+    }
+    Ok(())
+}
+
+/// コンテナを起動（既存なら start）して runner に接続する。戻り値は (container_id, client)
+pub async fn ensure_container(spec: &ContainerSpec) -> Result<(String, RunnerClient)> {
+    prepare_dirs(spec)?;
+    let state = docker(&["inspect", "-f", "{{.Id}} {{.State.Running}}", &spec.name]).await.ok();
+    let id = match state.as_deref().and_then(|s| s.split_once(' ')) {
+        Some((id, "true")) => id.to_string(),
+        Some((id, _)) => {
+            docker(&["start", &spec.name]).await?;
+            id.to_string()
+        }
+        None => {
+            let (uid, gid) = host_ids();
+            let mount = |h: &Path, c: &str| format!("{}:{c}", h.display());
+            let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--name".into(), spec.name.clone()];
+            if spec.ephemeral {
+                args.push("--rm".into());
+            }
+            args.extend(
+                [
+                    "--init", "--user", "0:0", "--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN",
+                    "--cap-add=DAC_OVERRIDE", "--cap-add=KILL", "--label", "botness=1", "--entrypoint", "/usr/local/bin/botness-runner",
+                ]
+                .map(String::from),
+            );
+            for (k, v) in [("BOTNESS_HOST_UID", uid), ("BOTNESS_HOST_GID", gid)] {
+                args.push("-e".into());
+                args.push(format!("{k}={v}"));
+            }
+            for (h, c) in [
+                (spec.run_dir.as_path(), "/run/botness"),
+                (spec.workspace.as_path(), "/workspace"),
+                (spec.shared.as_path(), "/shared"),
+                (spec.artifacts.as_path(), "/artifacts"),
+            ] {
+                args.push("-v".into());
+                args.push(mount(&h.canonicalize()?, c));
+            }
+            args.push("-v".into());
+            args.push(format!("{}:/usr/local/bin/botness-runner:ro", spec.runner_path.display()));
+            args.push(spec.image.clone());
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            docker(&refs).await?
+        }
+    };
+    let client = RunnerClient::connect_retry(&spec.socket(), Duration::from_secs(30))
+        .await
+        .with_context(|| format!("runner in container {} did not come up (docker logs {})", spec.name, spec.name))?;
+    Ok((id, client))
+}
+
+pub async fn stop_container(name: &str) -> Result<()> {
+    docker(&["stop", "-t", "5", name]).await.map(|_| ())
+}
+
+pub async fn remove_container(name: &str) -> Result<()> {
+    docker(&["rm", "-f", name]).await.map(|_| ())
+}

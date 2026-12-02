@@ -1,63 +1,659 @@
-//! OpenAI 互換 Chat Completions（非ストリーミング）。
-// ponytail: SSE 未対応のため TTFT は計測できず、latency_ms は応答全体の時間。TTFT が必要になったら SSE パーサを足す。
+//! 薄層自作 LLM 層（仕様 10 章）。reqwest + 自前 SSE パーサで OpenAI 互換 / Anthropic Messages / Gemini を扱う。
 
+use crate::config::Provider;
+use anyhow::{anyhow, bail, Result};
+use botness_protocol::DeltaKind;
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
-pub struct Llm {
-    pub base_url: String,
-    pub api_key: Option<String>,
-    pub model: String,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+    /// プロバイダ固有の付帯情報（Gemini の thought_signature など）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Value>,
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+/// プロバイダ非依存のメッセージ
+#[derive(Debug, Clone, PartialEq)]
+pub enum Msg {
+    User(String),
+    Assistant { text: String, calls: Vec<ToolCall> },
+    Tool { call_id: String, name: String, content: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+}
+
+pub struct LlmRequest<'a> {
+    pub model: &'a str,
+    pub system: &'a str,
+    pub messages: &'a [Msg],
+    pub tools: &'a [ToolDef],
+    /// messages[..prefix_cache_until] を Prefix Zone としてキャッシュ指定する（対応プロバイダのみ）
+    pub prefix_cache_until: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct Usage {
+    /// キャッシュ分も含めた入力トークン総数
     pub input_tokens: u64,
     pub output_tokens: u64,
-    pub cached_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
 }
 
-pub struct Reply {
-    pub message: Value,
+#[derive(Debug, Clone, Default)]
+pub struct LlmResponse {
+    pub text: String,
+    pub thinking: String,
+    pub calls: Vec<ToolCall>,
     pub usage: Usage,
-    pub latency_ms: u128,
+    pub ttft_ms: Option<u64>,
+    pub latency_ms: u64,
 }
+
+/// キャンセルで中断したことを示すエラー
+#[derive(Debug)]
+pub struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+pub fn is_cancelled(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Cancelled>().is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    OpenAi,
+    Anthropic,
+    Gemini,
+}
+
+#[derive(Clone)]
+pub struct Llm {
+    pub kind: Kind,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    http: reqwest::Client,
+}
+
+pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 
 impl Llm {
-    pub fn chat(&self, messages: &[Value], tools: &Value) -> Result<Reply, String> {
-        let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
-        let body = json!({ "model": self.model, "messages": messages, "tools": tools });
-        let started = Instant::now();
-        let mut wait = Duration::from_secs(2);
-        let resp: Value = loop {
-            let mut req = ureq::post(&url).timeout(Duration::from_secs(600));
-            if let Some(k) = &self.api_key {
-                req = req.set("Authorization", &format!("Bearer {k}"));
-            }
-            match req.send_json(&body) {
-                Ok(r) => break r.into_json().map_err(|e| format!("llm: bad json: {e}"))?,
-                Err(ureq::Error::Status(code, r)) if (code == 429 || code >= 500) && wait < Duration::from_secs(60) => {
-                    eprintln!("llm: HTTP {code}, retrying in {wait:?}: {}", r.into_string().unwrap_or_default());
-                    std::thread::sleep(wait);
-                    wait *= 2;
-                }
-                Err(ureq::Error::Status(code, r)) => {
-                    return Err(format!("llm: HTTP {code}: {}", r.into_string().unwrap_or_default()))
-                }
-                Err(e) => return Err(format!("llm: {e}")),
-            }
+    pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, http }
+    }
+
+    pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
+        let kind = match p.kind.as_str() {
+            "anthropic" => Kind::Anthropic,
+            "gemini" => Kind::Gemini,
+            _ => Kind::OpenAi,
         };
-        let latency_ms = started.elapsed().as_millis();
-        let message = resp["choices"][0]["message"].clone();
-        if message.is_null() {
-            return Err(format!("llm: no choices in response: {resp}"));
+        let default_url = match kind {
+            Kind::OpenAi => "https://api.openai.com/v1",
+            Kind::Anthropic => "https://api.anthropic.com/v1",
+            Kind::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+        };
+        let key_env = p.api_key_env.clone().unwrap_or_else(|| {
+            match kind {
+                Kind::OpenAi => "OPENAI_API_KEY",
+                Kind::Anthropic => "ANTHROPIC_API_KEY",
+                Kind::Gemini => "GEMINI_API_KEY",
+            }
+            .into()
+        });
+        Llm::new(kind, p.base_url.clone().unwrap_or_else(|| default_url.into()), env.get(&key_env).cloned())
+    }
+
+    fn build(&self, req: &LlmRequest) -> reqwest::RequestBuilder {
+        let (url, body) = match self.kind {
+            Kind::OpenAi => (format!("{}/chat/completions", self.base_url), openai_body(req)),
+            Kind::Anthropic => (format!("{}/messages", self.base_url), anthropic_body(req)),
+            Kind::Gemini => (format!("{}/models/{}:streamGenerateContent?alt=sse", self.base_url, req.model), gemini_body(req)),
+        };
+        let mut rb = self.http.post(url).json(&body);
+        if let Some(k) = &self.api_key {
+            rb = match self.kind {
+                Kind::OpenAi => rb.bearer_auth(k),
+                Kind::Anthropic => rb.header("x-api-key", k),
+                Kind::Gemini => rb.header("x-goog-api-key", k),
+            };
         }
-        let u = &resp["usage"];
-        let usage = Usage {
-            input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
-            output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
-            cached_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+        if self.kind == Kind::Anthropic {
+            rb = rb.header("anthropic-version", "2023-06-01");
+        }
+        rb
+    }
+
+    /// ストリーミングで 1 回呼び出す。429 / 5xx / 接続エラーは指数バックオフで再試行し、その間も cancel を監視する
+    pub async fn complete(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<LlmResponse> {
+        let started = Instant::now();
+        let mut wait = Duration::from_secs(1);
+        let mut attempt = 0;
+        let resp = loop {
+            attempt += 1;
+            let sent = tokio::select! {
+                r = self.build(req).send() => r,
+                _ = cancel.cancelled() => return Err(Cancelled.into()),
+            };
+            let retryable = match sent {
+                Ok(r) if r.status().is_success() => break r,
+                Ok(r) => {
+                    let st = r.status();
+                    let body = r.text().await.unwrap_or_default();
+                    if st.as_u16() != 429 && !st.is_server_error() {
+                        bail!("LLM HTTP {st}: {body}");
+                    }
+                    format!("HTTP {st}: {body}")
+                }
+                Err(e) => format!("{e}"),
+            };
+            if attempt >= 6 {
+                bail!("LLM request failed after {attempt} attempts: {retryable}");
+            }
+            tracing_warn(&format!("LLM request failed ({retryable}); retrying in {wait:?}"));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = cancel.cancelled() => return Err(Cancelled.into()),
+            }
+            wait = (wait * 2).min(Duration::from_secs(60));
         };
-        Ok(Reply { message, usage, latency_ms })
+
+        let mut acc = Acc::default();
+        let mut sse = Sse::default();
+        let mut stream = resp.bytes_stream();
+        let mut ttft = None;
+        loop {
+            let chunk = tokio::select! {
+                c = stream.next() => c,
+                _ = cancel.cancelled() => return Err(Cancelled.into()),
+            };
+            let Some(chunk) = chunk else { break };
+            let chunk = chunk.map_err(|e| anyhow!("LLM stream: {e}"))?;
+            for (event, data) in sse.push(&chunk) {
+                if data == "[DONE]" {
+                    continue;
+                }
+                let v: Value = match serde_json::from_str(&data) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let mut emit = |k: DeltaKind, s: &str| {
+                    if ttft.is_none() {
+                        ttft = Some(started.elapsed().as_millis() as u64);
+                    }
+                    on_delta(k, s);
+                };
+                match self.kind {
+                    Kind::OpenAi => acc.openai(&v, &mut emit)?,
+                    Kind::Anthropic => acc.anthropic(&event, &v, &mut emit)?,
+                    Kind::Gemini => acc.gemini(&v, &mut emit)?,
+                }
+            }
+        }
+        let mut r = acc.finish();
+        r.ttft_ms = ttft;
+        r.latency_ms = started.elapsed().as_millis() as u64;
+        Ok(r)
+    }
+}
+
+fn tracing_warn(s: &str) {
+    eprintln!("botness: {s}");
+}
+
+// ---------------------------------------------------------------------------
+// SSE（バイト単位。UTF-8 の分断はイベント単位で復元する）
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct Sse {
+    buf: Vec<u8>,
+}
+
+impl Sse {
+    /// 完成したイベントを (event, data) で返す
+    pub fn push(&mut self, bytes: &[u8]) -> Vec<(String, String)> {
+        self.buf.extend(bytes.iter().filter(|&&b| b != b'\r'));
+        let mut out = Vec::new();
+        while let Some(pos) = self.buf.windows(2).position(|w| w == b"\n\n") {
+            let raw: Vec<u8> = self.buf.drain(..pos + 2).collect();
+            let text = String::from_utf8_lossy(&raw[..pos]);
+            let (mut event, mut data) = (String::new(), Vec::new());
+            for line in text.split('\n') {
+                if let Some(v) = line.strip_prefix("data:") {
+                    data.push(v.strip_prefix(' ').unwrap_or(v).to_string());
+                } else if let Some(v) = line.strip_prefix("event:") {
+                    event = v.trim().to_string();
+                }
+            }
+            if !data.is_empty() {
+                out.push((event, data.join("\n")));
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 応答の組み立て
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PartialCall {
+    id: String,
+    name: String,
+    args: String,
+    extra: Option<Value>,
+    /// Gemini は args が JSON オブジェクトで一度に届く
+    args_value: Option<Value>,
+}
+
+#[derive(Default)]
+struct Acc {
+    text: String,
+    thinking: String,
+    calls: Vec<PartialCall>,
+    /// OpenAI の tool_calls[].index / Anthropic の content block index → calls の位置
+    index: HashMap<u64, usize>,
+    usage: Usage,
+}
+
+impl Acc {
+    fn finish(self) -> LlmResponse {
+        let calls = self
+            .calls
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| ToolCall {
+                id: if c.id.is_empty() { format!("call_{}_{i}", crate::store::now_ms()) } else { c.id },
+                name: c.name,
+                arguments: c.args_value.unwrap_or_else(|| {
+                    if c.args.trim().is_empty() {
+                        json!({})
+                    } else {
+                        serde_json::from_str(&c.args).unwrap_or(Value::String(c.args))
+                    }
+                }),
+                extra: c.extra,
+            })
+            .collect();
+        LlmResponse { text: self.text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0 }
+    }
+
+    fn openai(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
+        if let Some(e) = v.get("error") {
+            bail!("LLM error: {e}");
+        }
+        let d = &v["choices"][0]["delta"];
+        if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
+            self.text.push_str(t);
+            emit(DeltaKind::Text, t);
+        }
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(t) = d[key].as_str().filter(|t| !t.is_empty()) {
+                self.thinking.push_str(t);
+                emit(DeltaKind::Thinking, t);
+            }
+        }
+        for tc in d["tool_calls"].as_array().into_iter().flatten() {
+            let idx = tc["index"].as_u64().unwrap_or(self.calls.len() as u64);
+            let pos = *self.index.entry(idx).or_insert_with(|| {
+                self.calls.push(PartialCall::default());
+                self.calls.len() - 1
+            });
+            let c = &mut self.calls[pos];
+            if let Some(id) = tc["id"].as_str() {
+                c.id = id.to_string();
+            }
+            if let Some(n) = tc["function"]["name"].as_str() {
+                c.name.push_str(n);
+                emit(DeltaKind::ToolCall, n);
+            }
+            if let Some(a) = tc["function"]["arguments"].as_str() {
+                c.args.push_str(a);
+                emit(DeltaKind::ToolCall, a);
+            }
+        }
+        let u = &v["usage"];
+        if u.is_object() {
+            self.usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(0);
+            self.usage.output_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
+            self.usage.cache_read_tokens = u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    fn anthropic(&mut self, _event: &str, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
+        match v["type"].as_str().unwrap_or("") {
+            "error" => bail!("LLM error: {}", v["error"]),
+            "message_start" => {
+                let u = &v["message"]["usage"];
+                self.usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                self.usage.cache_write_tokens = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                self.usage.input_tokens =
+                    u["input_tokens"].as_u64().unwrap_or(0) + self.usage.cache_read_tokens + self.usage.cache_write_tokens;
+                self.usage.output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+            }
+            "content_block_start" => {
+                let b = &v["content_block"];
+                if b["type"] == "tool_use" {
+                    self.calls.push(PartialCall { id: b["id"].as_str().unwrap_or("").into(), name: b["name"].as_str().unwrap_or("").into(), ..Default::default() });
+                    self.index.insert(v["index"].as_u64().unwrap_or(0), self.calls.len() - 1);
+                    emit(DeltaKind::ToolCall, b["name"].as_str().unwrap_or(""));
+                }
+            }
+            "content_block_delta" => {
+                let d = &v["delta"];
+                match d["type"].as_str().unwrap_or("") {
+                    "text_delta" => {
+                        let t = d["text"].as_str().unwrap_or("");
+                        self.text.push_str(t);
+                        emit(DeltaKind::Text, t);
+                    }
+                    "thinking_delta" => {
+                        let t = d["thinking"].as_str().unwrap_or("");
+                        self.thinking.push_str(t);
+                        emit(DeltaKind::Thinking, t);
+                    }
+                    "input_json_delta" => {
+                        let t = d["partial_json"].as_str().unwrap_or("");
+                        if let Some(&pos) = self.index.get(&v["index"].as_u64().unwrap_or(0)) {
+                            self.calls[pos].args.push_str(t);
+                        }
+                        emit(DeltaKind::ToolCall, t);
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                if let Some(o) = v["usage"]["output_tokens"].as_u64() {
+                    self.usage.output_tokens = o;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn gemini(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
+        if let Some(e) = v.get("error") {
+            bail!("LLM error: {e}");
+        }
+        for p in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
+            if let Some(fc) = p.get("functionCall") {
+                let name = fc["name"].as_str().unwrap_or("").to_string();
+                emit(DeltaKind::ToolCall, &name);
+                self.calls.push(PartialCall {
+                    id: fc["id"].as_str().unwrap_or("").into(),
+                    name,
+                    args_value: Some(if fc["args"].is_object() { fc["args"].clone() } else { json!({}) }),
+                    extra: p.get("thoughtSignature").map(|s| json!({ "thought_signature": s })),
+                    ..Default::default()
+                });
+            } else if let Some(t) = p["text"].as_str() {
+                if p["thought"].as_bool() == Some(true) {
+                    self.thinking.push_str(t);
+                    emit(DeltaKind::Thinking, t);
+                } else {
+                    self.text.push_str(t);
+                    emit(DeltaKind::Text, t);
+                }
+            }
+        }
+        let u = &v["usageMetadata"];
+        if u.is_object() {
+            self.usage.input_tokens = u["promptTokenCount"].as_u64().unwrap_or(0);
+            self.usage.output_tokens = u["candidatesTokenCount"].as_u64().unwrap_or(0) + u["thoughtsTokenCount"].as_u64().unwrap_or(0);
+            self.usage.cache_read_tokens = u["cachedContentTokenCount"].as_u64().unwrap_or(0);
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// リクエスト本文
+// ---------------------------------------------------------------------------
+
+fn args_object(a: &Value) -> Value {
+    if a.is_object() { a.clone() } else { json!({}) }
+}
+
+fn openai_body(req: &LlmRequest) -> Value {
+    let mut msgs = vec![json!({"role": "system", "content": req.system})];
+    for m in req.messages {
+        msgs.push(match m {
+            Msg::User(t) => json!({"role": "user", "content": t}),
+            Msg::Assistant { text, calls } => {
+                let mut a = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+                if !calls.is_empty() {
+                    a["tool_calls"] = calls
+                        .iter()
+                        .map(|c| {
+                            let args = match &c.arguments {
+                                Value::String(s) => s.clone(),
+                                v => v.to_string(),
+                            };
+                            json!({"id": c.id, "type": "function", "function": {"name": c.name, "arguments": args}})
+                        })
+                        .collect();
+                }
+                a
+            }
+            Msg::Tool { call_id, content, .. } => json!({"role": "tool", "tool_call_id": call_id, "content": content}),
+        });
+    }
+    let mut body = json!({"model": req.model, "messages": msgs, "stream": true, "stream_options": {"include_usage": true}});
+    if !req.tools.is_empty() {
+        body["tools"] = req
+            .tools
+            .iter()
+            .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))
+            .collect();
+    }
+    body
+}
+
+/// 同じ role が連続したらブロックを結合する（Anthropic / Gemini は交互であることを要求する）
+fn push_merged(out: &mut Vec<(String, Vec<Value>)>, role: &str, blocks: Vec<Value>) {
+    match out.last_mut() {
+        Some((r, b)) if r == role => b.extend(blocks),
+        _ => out.push((role.to_string(), blocks)),
+    }
+}
+
+fn anthropic_body(req: &LlmRequest) -> Value {
+    let mut msgs: Vec<(String, Vec<Value>)> = Vec::new();
+    // Prefix Zone の末尾にあたる結合後メッセージの位置
+    let mut prefix_end: Option<(usize, usize)> = None;
+    for (i, m) in req.messages.iter().enumerate() {
+        match m {
+            Msg::User(t) => push_merged(&mut msgs, "user", vec![json!({"type": "text", "text": t})]),
+            Msg::Assistant { text, calls } => {
+                let mut b = Vec::new();
+                if !text.is_empty() || calls.is_empty() {
+                    b.push(json!({"type": "text", "text": if text.is_empty() { "(no output)" } else { text }}));
+                }
+                for c in calls {
+                    b.push(json!({"type": "tool_use", "id": c.id, "name": c.name, "input": args_object(&c.arguments)}));
+                }
+                push_merged(&mut msgs, "assistant", b);
+            }
+            Msg::Tool { call_id, content, .. } => {
+                push_merged(&mut msgs, "user", vec![json!({"type": "tool_result", "tool_use_id": call_id, "content": content})])
+            }
+        }
+        if i + 1 == req.prefix_cache_until {
+            let (_, b) = msgs.last().unwrap();
+            prefix_end = Some((msgs.len() - 1, b.len() - 1));
+        }
+    }
+    let mark = |msgs: &mut Vec<(String, Vec<Value>)>, i: usize, j: Option<usize>| {
+        if let Some(b) = msgs.get_mut(i).and_then(|(_, b)| match j { Some(j) => b.get_mut(j), None => b.last_mut() }) {
+            b["cache_control"] = json!({"type": "ephemeral"});
+        }
+    };
+    if let Some((i, j)) = prefix_end {
+        mark(&mut msgs, i, Some(j));
+    }
+    if !msgs.is_empty() {
+        let last = msgs.len() - 1;
+        mark(&mut msgs, last, None);
+    }
+    let messages: Vec<Value> = msgs.into_iter().map(|(role, content)| json!({"role": role, "content": content})).collect();
+    let mut body = json!({
+        "model": req.model,
+        "max_tokens": 16000,
+        "stream": true,
+        "system": [{"type": "text", "text": req.system, "cache_control": {"type": "ephemeral"}}],
+        "messages": messages,
+    });
+    if !req.tools.is_empty() {
+        body["tools"] = req.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect();
+    }
+    body
+}
+
+fn gemini_body(req: &LlmRequest) -> Value {
+    let mut msgs: Vec<(String, Vec<Value>)> = Vec::new();
+    for m in req.messages {
+        match m {
+            Msg::User(t) => push_merged(&mut msgs, "user", vec![json!({"text": t})]),
+            Msg::Assistant { text, calls } => {
+                let mut b = Vec::new();
+                if !text.is_empty() || calls.is_empty() {
+                    b.push(json!({"text": if text.is_empty() { "(no output)" } else { text }}));
+                }
+                for c in calls {
+                    let mut fc = json!({"name": c.name, "args": args_object(&c.arguments)});
+                    if !c.id.starts_with("call_") {
+                        fc["id"] = json!(c.id);
+                    }
+                    let mut part = json!({"functionCall": fc});
+                    if let Some(sig) = c.extra.as_ref().and_then(|e| e.get("thought_signature")) {
+                        part["thoughtSignature"] = sig.clone();
+                    }
+                    b.push(part);
+                }
+                push_merged(&mut msgs, "model", b);
+            }
+            Msg::Tool { call_id, name, content } => {
+                let mut fr = json!({"name": name, "response": {"result": content}});
+                if !call_id.starts_with("call_") {
+                    fr["id"] = json!(call_id);
+                }
+                push_merged(&mut msgs, "user", vec![json!({"functionResponse": fr})])
+            }
+        }
+    }
+    let contents: Vec<Value> = msgs.into_iter().map(|(role, parts)| json!({"role": role, "parts": parts})).collect();
+    let mut body = json!({"systemInstruction": {"parts": [{"text": req.system}]}, "contents": contents});
+    if !req.tools.is_empty() {
+        body["tools"] = json!([{"functionDeclarations": req.tools.iter().map(|t| json!({
+            "name": t.name, "description": t.description, "parametersJsonSchema": t.schema
+        })).collect::<Vec<_>>()}]);
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(kind: Kind, sse: &str) -> LlmResponse {
+        let mut acc = Acc::default();
+        let mut p = Sse::default();
+        let mut deltas = String::new();
+        // 1 バイトずつ流して分断に強いことを確認する
+        for b in sse.as_bytes() {
+            for (ev, data) in p.push(&[*b]) {
+                if data == "[DONE]" {
+                    continue;
+                }
+                let v: Value = serde_json::from_str(&data).unwrap();
+                let mut emit = |_: DeltaKind, s: &str| deltas.push_str(s);
+                match kind {
+                    Kind::OpenAi => acc.openai(&v, &mut emit).unwrap(),
+                    Kind::Anthropic => acc.anthropic(&ev, &v, &mut emit).unwrap(),
+                    Kind::Gemini => acc.gemini(&v, &mut emit).unwrap(),
+                }
+            }
+        }
+        acc.finish()
+    }
+
+    #[test]
+    fn openai_stream_with_split_tool_args_and_utf8() {
+        let s = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"考\"}}]}\r\n\r\n\
+                 data: {\"choices\":[{\"delta\":{\"content\":\"あい\"}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n\
+                 data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n\
+                 data: [DONE]\n\n";
+        let r = run(Kind::OpenAi, s);
+        assert_eq!((r.text.as_str(), r.thinking.as_str()), ("あい", "考"));
+        assert_eq!(r.calls, vec![ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({"cmd": "ls"}), extra: None }]);
+        assert_eq!((r.usage.input_tokens, r.usage.cache_read_tokens), (10, 4));
+    }
+
+    #[test]
+    fn anthropic_stream() {
+        let s = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n\
+                 event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+                 event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n\
+                 event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"fs_read\",\"input\":{}}}\n\n\
+                 event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}}\n\n\
+                 event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n";
+        let r = run(Kind::Anthropic, s);
+        assert_eq!(r.text, "hi");
+        assert_eq!(r.calls[0].arguments, json!({"path": "a"}));
+        assert_eq!((r.usage.input_tokens, r.usage.cache_read_tokens, r.usage.output_tokens), (105, 100, 7));
+    }
+
+    #[test]
+    fn gemini_stream_keeps_thought_signature() {
+        let s = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"plan\",\"thought\":true},{\"text\":\"ok\"}]}}]}\n\n\
+                 data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"cmd\":\"ls\"}},\"thoughtSignature\":\"SIG\"}]}}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":2}}\n\n";
+        let r = run(Kind::Gemini, s);
+        assert_eq!((r.text.as_str(), r.thinking.as_str()), ("ok", "plan"));
+        assert_eq!(r.calls[0].extra, Some(json!({"thought_signature": "SIG"})));
+        let msgs = [Msg::User("q".into()), Msg::Assistant { text: String::new(), calls: r.calls.clone() }];
+        let body = gemini_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0 });
+        assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], "SIG");
+    }
+
+    #[test]
+    fn anthropic_body_merges_tool_results_and_marks_cache() {
+        let call = ToolCall { id: "a".into(), name: "bash".into(), arguments: json!({}), extra: None };
+        let msgs = [
+            Msg::User("pinned".into()),
+            Msg::User("q".into()),
+            Msg::Assistant { text: String::new(), calls: vec![call.clone(), ToolCall { id: "b".into(), ..call }] },
+            Msg::Tool { call_id: "a".into(), name: "bash".into(), content: "1".into() },
+            Msg::Tool { call_id: "b".into(), name: "bash".into(), content: "2".into() },
+        ];
+        let b = anthropic_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 1 });
+        let m = b["messages"].as_array().unwrap();
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[2]["content"].as_array().unwrap().len(), 2);
+        assert!(m[0]["content"][0].get("cache_control").is_some(), "prefix mark");
+        assert!(m[2]["content"][1].get("cache_control").is_some(), "rolling mark");
     }
 }

@@ -1,55 +1,172 @@
-//! `~/.botness/config.toml` と `bots/<bot_id>/bot.toml` の読込（仕様 3 章）。bot.toml の値が config.toml の [defaults] に優先する。
-// ponytail: .env の読込は未実装。API キーはプロセスの環境変数から取る。
+//! `~/.botness/` 配下の設定（仕様 3 章）。config.toml / bots/<bot_id>/bot.toml / mcp.json / .env。
 
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Clone, Deserialize)]
-pub struct Settings {
-    pub model_provider: Option<String>,
-    pub model_id: Option<String>,
-    pub docker_image: Option<String>,
-    pub max_steps_per_wake: Option<usize>,
+/// `~/.botness/` のレイアウト
+#[derive(Debug, Clone)]
+pub struct Home {
+    pub root: PathBuf,
 }
 
-impl Settings {
-    fn or(self, base: Settings) -> Settings {
-        Settings {
-            model_provider: self.model_provider.or(base.model_provider),
-            model_id: self.model_id.or(base.model_id),
-            docker_image: self.docker_image.or(base.docker_image),
-            max_steps_per_wake: self.max_steps_per_wake.or(base.max_steps_per_wake),
+impl Home {
+    pub fn new(root: impl Into<PathBuf>) -> Home {
+        Home { root: root.into() }
+    }
+    /// BOTNESS_HOME、なければ ~/.botness
+    pub fn default_location() -> Home {
+        match std::env::var_os("BOTNESS_HOME") {
+            Some(h) => Home::new(h),
+            None => Home::new(PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".botness")),
         }
     }
+    pub fn config_toml(&self) -> PathBuf {
+        self.root.join("config.toml")
+    }
+    pub fn env_file(&self) -> PathBuf {
+        self.root.join(".env")
+    }
+    pub fn daemon_sock(&self) -> PathBuf {
+        self.root.join("daemon.sock")
+    }
+    pub fn db(&self) -> PathBuf {
+        self.root.join("botness.db")
+    }
+    pub fn run_dir(&self, bot: &str) -> PathBuf {
+        self.root.join("run").join(bot)
+    }
+    pub fn workspace(&self, bot: &str) -> PathBuf {
+        self.root.join("workspaces").join(bot)
+    }
+    pub fn shared(&self) -> PathBuf {
+        self.root.join("shared")
+    }
+    pub fn artifacts(&self) -> PathBuf {
+        self.root.join("artifacts")
+    }
+    pub fn traces(&self) -> PathBuf {
+        self.root.join("traces")
+    }
+    pub fn bots_dir(&self) -> PathBuf {
+        self.root.join("bots")
+    }
+    pub fn bot_dir(&self, bot: &str) -> PathBuf {
+        self.bots_dir().join(bot)
+    }
+
+    /// bots/ 以下のディレクトリ名（= bot_id）一覧
+    pub fn list_bots(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.bots_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().join("bot.toml").is_file())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| valid_bot_id(id))
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+pub fn valid_bot_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Provider {
+    /// "openai_compat" | "anthropic" | "gemini"
     pub kind: String,
-    pub base_url: String,
+    pub base_url: Option<String>,
     pub api_key_env: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct Global {
-    #[serde(default)]
-    defaults: Settings,
-    #[serde(default)]
-    providers: HashMap<String, Provider>,
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct Defaults {
+    pub model_provider: Option<String>,
+    pub model_id: Option<String>,
+    pub context_window: Option<u64>,
+    pub docker_image: Option<String>,
+    pub max_steps_per_wake: Option<usize>,
 }
 
-#[derive(Debug)]
-pub struct Resolved {
-    pub settings: Settings,
-    pub provider: Option<(String, Provider)>,
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct GlobalConfig {
+    #[serde(default)]
+    pub defaults: Defaults,
+    #[serde(default)]
+    pub providers: HashMap<String, Provider>,
+    /// botness-runner（musl 静的バイナリ）の場所。省略時は実行ファイルと同じディレクトリ
+    pub runner_path: Option<PathBuf>,
 }
 
-pub fn home() -> PathBuf {
-    match std::env::var_os("BOTNESS_HOME") {
-        Some(h) => h.into(),
-        None => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".botness"),
+#[derive(Debug, Clone, Deserialize)]
+pub struct CronRoutine {
+    pub cron: String,
+    pub prompt: String,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct Routines {
+    #[serde(default)]
+    pub look_around_enabled: bool,
+    pub look_around_cron: Option<String>,
+    #[serde(default)]
+    pub memory_upkeep_enabled: bool,
+    pub memory_upkeep_cron: Option<String>,
+    /// 任意プロンプトの定期実行（schedules.kind = 'cron'）
+    #[serde(default)]
+    pub cron: Vec<CronRoutine>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Approval {
+    #[serde(default = "ask")]
+    pub mcp_default: String,
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+fn ask() -> String {
+    "ask".into()
+}
+
+impl Default for Approval {
+    fn default() -> Self {
+        Approval { mcp_default: ask(), allow: vec![], deny: vec![] }
     }
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct BotToml {
+    pub name: Option<String>,
+    pub model_provider: Option<String>,
+    pub model_id: Option<String>,
+    pub context_window: Option<u64>,
+    pub docker_image: Option<String>,
+    pub max_steps_per_wake: Option<usize>,
+    #[serde(default)]
+    pub routines: Routines,
+    #[serde(default)]
+    pub approval: Approval,
+}
+
+/// config.toml と bot.toml を重ねた結果
+#[derive(Debug, Clone)]
+pub struct BotConfig {
+    pub bot_id: String,
+    pub name: String,
+    pub provider_name: String,
+    pub provider: Provider,
+    pub model_id: String,
+    pub context_window: u64,
+    pub docker_image: String,
+    pub max_steps_per_wake: usize,
+    pub routines: Routines,
+    pub approval: Approval,
 }
 
 fn read_toml<T: for<'de> Deserialize<'de> + Default>(path: &Path, required: bool) -> Result<T, String> {
@@ -60,27 +177,114 @@ fn read_toml<T: for<'de> Deserialize<'de> + Default>(path: &Path, required: bool
     }
 }
 
-pub fn load(home: &Path, bot_id: Option<&str>) -> Result<Resolved, String> {
-    let global: Global = read_toml(&home.join("config.toml"), false)?;
-    let mut settings = global.defaults;
-    if let Some(id) = bot_id {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
-            return Err(format!("bad bot_id `{id}`: only [a-z0-9_-] allowed"));
-        }
-        let bot: Settings = read_toml(&home.join("bots").join(id).join("bot.toml"), true)?;
-        settings = bot.or(settings);
-    }
-    let provider = match &settings.model_provider {
-        Some(name) => {
-            let p = global.providers.get(name).ok_or_else(|| format!("provider `{name}` not defined in config.toml"))?;
-            if p.kind != "openai_compat" {
-                return Err(format!("provider kind `{}` is not supported yet (only openai_compat)", p.kind));
+pub fn load_global(home: &Home) -> Result<GlobalConfig, String> {
+    read_toml(&home.config_toml(), false)
+}
+
+/// bot_id が None なら bot.toml を使わずに config.toml だけで組み立てる（ヘッドレス実行用）
+pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> {
+    let g = load_global(home)?;
+    let bot: BotToml = match bot_id {
+        Some(id) => {
+            if !valid_bot_id(id) {
+                return Err(format!("bad bot_id `{id}`: only [a-z0-9_-] allowed"));
             }
-            Some((name.clone(), p.clone()))
+            read_toml(&home.bot_dir(id).join("bot.toml"), true)?
         }
-        None => None,
+        None => BotToml::default(),
     };
-    Ok(Resolved { settings, provider })
+    let d = &g.defaults;
+    let provider_name = bot.model_provider.or(d.model_provider.clone());
+    let provider = match &provider_name {
+        Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
+        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None },
+    };
+    if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
+        return Err(format!("unknown provider kind `{}`", provider.kind));
+    }
+    let id = bot_id.unwrap_or("headless").to_string();
+    Ok(BotConfig {
+        name: bot.name.unwrap_or_else(|| id.clone()),
+        bot_id: id,
+        provider_name: provider_name.unwrap_or_else(|| "default".into()),
+        provider,
+        model_id: bot.model_id.or(d.model_id.clone()).unwrap_or_else(|| "gpt-5".into()),
+        context_window: bot.context_window.or(d.context_window).unwrap_or(200_000),
+        docker_image: bot.docker_image.or(d.docker_image.clone()).unwrap_or_else(|| "ubuntu:24.04".into()),
+        max_steps_per_wake: bot.max_steps_per_wake.or(d.max_steps_per_wake).unwrap_or(150),
+        routines: bot.routines,
+        approval: bot.approval,
+    })
+}
+
+/// `.env`（KEY=VALUE 行）とプロセス環境変数。プロセス側が優先
+pub fn load_env(home: &Home) -> HashMap<String, String> {
+    let mut m: HashMap<String, String> = HashMap::new();
+    if let Ok(s) = std::fs::read_to_string(home.env_file()) {
+        for line in s.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            if let Some((k, v)) = line.split_once('=') {
+                let v = v.trim();
+                let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+                m.insert(k.trim().to_string(), v.to_string());
+            }
+        }
+    }
+    m.extend(std::env::vars());
+    m
+}
+
+/// `${VAR}` を展開する。未定義はエラー
+pub fn expand_env(s: &str, env: &HashMap<String, String>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("${") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let j = after.find('}').ok_or_else(|| format!("unterminated ${{ in `{s}`"))?;
+        let name = &after[..j];
+        out.push_str(env.get(name).ok_or_else(|| format!("environment variable `{name}` is not set"))?);
+        rest = &after[j + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct McpServerConfig {
+    #[serde(default = "stdio")]
+    pub transport: String,
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+}
+
+fn stdio() -> String {
+    "stdio".into()
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct McpJson {
+    #[serde(default, rename = "mcpServers")]
+    pub mcp_servers: HashMap<String, McpServerConfig>,
+}
+
+pub fn load_mcp(home: &Home, bot_id: &str) -> Result<McpJson, String> {
+    let p = home.bot_dir(bot_id).join("mcp.json");
+    match std::fs::read_to_string(&p) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpJson::default()),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
 }
 
 #[cfg(test)]
@@ -88,25 +292,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bot_overrides_defaults() {
-        let home = std::env::temp_dir().join(format!("botness-cfg-test-{}", std::process::id()));
-        std::fs::create_dir_all(home.join("bots/coder")).unwrap();
+    fn bot_overrides_defaults_and_env_expands() {
+        let home = Home::new(std::env::temp_dir().join(format!("botness-cfg-test-{}", std::process::id())));
+        std::fs::create_dir_all(home.bot_dir("coder")).unwrap();
         std::fs::write(
-            home.join("config.toml"),
+            home.config_toml(),
             "[defaults]\nmodel_provider = \"a\"\nmodel_id = \"m1\"\ndocker_image = \"img\"\n\
              [providers.a]\nkind = \"openai_compat\"\nbase_url = \"http://a/v1\"\n\
-             [providers.b]\nkind = \"openai_compat\"\nbase_url = \"http://b/v1\"\napi_key_env = \"K\"\n",
+             [providers.b]\nkind = \"anthropic\"\napi_key_env = \"K\"\n",
         )
         .unwrap();
-        std::fs::write(home.join("bots/coder/bot.toml"), "name = \"coder\"\nmodel_provider = \"b\"\nmodel_id = \"m2\"\n[routines]\nlook_around_enabled = true\n").unwrap();
+        std::fs::write(
+            home.bot_dir("coder").join("bot.toml"),
+            "name = \"coder\"\nmodel_provider = \"b\"\nmodel_id = \"m2\"\n[routines]\nlook_around_enabled = true\n[approval]\nallow = [\"mcp__x__*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(home.env_file(), "# c\nFOO_TEST_VAR=\"bar\"\n").unwrap();
 
-        let r = load(&home, Some("coder")).unwrap();
-        assert_eq!(r.settings.model_id.as_deref(), Some("m2"));
-        assert_eq!(r.settings.docker_image.as_deref(), Some("img"));
-        assert_eq!(r.provider.unwrap().1.base_url, "http://b/v1");
-        assert_eq!(load(&home, None).unwrap().settings.model_id.as_deref(), Some("m1"));
-        assert!(load(&home, Some("missing")).is_err());
-        assert!(load(&home, Some("Bad/id")).is_err());
-        std::fs::remove_dir_all(&home).unwrap();
+        let c = load_bot(&home, Some("coder")).unwrap();
+        assert_eq!((c.model_id.as_str(), c.docker_image.as_str(), c.provider.kind.as_str()), ("m2", "img", "anthropic"));
+        assert!(c.routines.look_around_enabled);
+        assert_eq!(c.approval.mcp_default, "ask");
+        assert_eq!(load_bot(&home, None).unwrap().model_id, "m1");
+        assert!(load_bot(&home, Some("missing")).is_err());
+        assert!(load_bot(&home, Some("Bad/id")).is_err());
+        assert_eq!(home.list_bots(), vec!["coder"]);
+        let env = load_env(&home);
+        assert_eq!(expand_env("Bearer ${FOO_TEST_VAR}!", &env).unwrap(), "Bearer bar!");
+        assert!(expand_env("${NOPE_NOT_SET_X}", &env).is_err());
+        std::fs::remove_dir_all(&home.root).unwrap();
     }
 }

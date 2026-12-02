@@ -1,0 +1,661 @@
+//! Durable なエージェントループ（仕様 5・8 章）。
+//! LLM 呼び出しとツール実行は tasks に事前コミットし、結果は tool_result と同じトランザクションで確定する。
+//! 承認・質問は bot_items に積んで wake を終える（tokio タスクは残さない）。
+
+use crate::channel::Host;
+use crate::config::{BotConfig, Home};
+use crate::context::{self, is_compacted, CHARS_PER_TOKEN, COMPACT_RATIO};
+use crate::delm;
+use crate::llm::{self, Llm, LlmRequest, Msg, ToolCall, Usage};
+use crate::mcp::McpHub;
+use crate::prefix::{self, Mode};
+use crate::runner::{next_id, RunnerClient};
+use crate::store::{Entry, Item, NewEntry, Store};
+use crate::tools::{self, Policy, ToolCtx, ToolMode, ToolOutput};
+use crate::trace::{TurnStats, Tracer};
+use anyhow::{bail, Result};
+use botness_protocol::{BotStatus, DaemonToTui, EntryLifecycle, ItemDecision, SupersedeReason, TimelineEntry};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+/// 稼働中 Bot の実行資源
+pub struct BotRt {
+    pub cfg: BotConfig,
+    pub runner: RunnerClient,
+    pub mcp: Arc<McpHub>,
+    pub llm: Llm,
+    /// 実行中の shared task (task_id, attempt_id)
+    pub shared_task: Mutex<Option<(String, i64)>>,
+}
+
+/// 承認・質問が発生したときの振る舞い
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnWait {
+    /// bot_items に積んで待つ（daemon）
+    Block,
+    AutoApprove,
+    Deny,
+    /// 待ちが発生したら止める（ヘッドレス --on-wait fail）
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WakeEnd {
+    Done(String),
+    Waiting,
+    WaitFail,
+    Fuse,
+    Cancelled,
+}
+
+enum CallEnd {
+    Done,
+    Waiting,
+    WaitFail,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    pub home: Home,
+    pub store: Store,
+    pub host: Arc<dyn Host>,
+    pub tracer: Option<Arc<Tracer>>,
+}
+
+fn timeline_entry(e: &Entry) -> TimelineEntry {
+    TimelineEntry {
+        seq: e.seq,
+        turn: e.turn,
+        role: e.role.clone(),
+        payload: e.payload.clone(),
+        lifecycle: serde_json::to_value(&e.lifecycle).unwrap_or(Value::Null),
+        created_at: e.created_at,
+    }
+}
+
+fn tool_mode(m: Mode) -> ToolMode {
+    match m {
+        Mode::Normal => ToolMode::Normal,
+        Mode::LookAround => ToolMode::LookAround,
+        Mode::MemoryUpkeep => ToolMode::MemoryUpkeep,
+    }
+}
+
+/// 最新の assistant エントリと、その未回答の tool_call
+fn unanswered(entries: &[Entry]) -> Option<(Entry, Vec<ToolCall>)> {
+    let a = entries.iter().rev().find(|e| e.role == "assistant" && !is_compacted(e))?;
+    let answered: std::collections::HashSet<&str> = entries
+        .iter()
+        .filter(|e| e.seq > a.seq && e.role == "tool_result")
+        .filter_map(|e| e.payload["tool_call_id"].as_str())
+        .collect();
+    let calls: Vec<ToolCall> = context::calls_of(a).into_iter().filter(|c| !answered.contains(c.id.as_str())).collect();
+    (!calls.is_empty()).then(|| (a.clone(), calls))
+}
+
+/// LLM を呼ぶ必要があるか（最後のエントリが user / tool_result）
+pub fn needs_llm(entries: &[Entry]) -> bool {
+    entries.iter().filter(|e| !is_compacted(e)).max_by_key(|e| e.seq).is_some_and(|e| e.role != "assistant")
+}
+
+/// 何か処理すべき状態か（未回答の tool_call があるか、LLM 呼び出しが要る）
+pub fn has_work(entries: &[Entry]) -> bool {
+    unanswered(entries).is_some() || needs_llm(entries)
+}
+
+impl Engine {
+    fn emit(&self, ev: DaemonToTui) {
+        self.host.event(ev);
+    }
+
+    pub fn set_status(&self, bot_id: &str, s: BotStatus) -> Result<()> {
+        self.store.with(|db| db.set_status(bot_id, s))?;
+        self.emit(DaemonToTui::BotStatusChanged { bot_id: bot_id.into(), status: s });
+        Ok(())
+    }
+
+    fn insert(&self, bot_id: &str, e: &NewEntry) -> Result<Option<u64>> {
+        let seq = self.store.with(|db| db.insert_entry(bot_id, e))?;
+        if let Some(s) = seq {
+            self.emit_entry(bot_id, s);
+        }
+        Ok(seq)
+    }
+
+    fn emit_entry(&self, bot_id: &str, seq: u64) {
+        if let Ok(Some(e)) = self.store.with(|db| db.entry(bot_id, seq)) {
+            self.emit(DaemonToTui::BotTimeline { bot_id: bot_id.into(), entries: vec![timeline_entry(&e)] });
+        }
+    }
+
+    /// user メッセージを積む。未読の shared_context（他の Bot の投稿）を先頭に添える
+    pub fn ingest(&self, bot_id: &str, request_id: &str, source: &str, content: &str) -> Result<Option<u64>> {
+        let seq = self.store.tx(|db| {
+            let bot = db.bot(bot_id)?.ok_or_else(|| anyhow::anyhow!("unknown bot `{bot_id}`"))?;
+            let unseen: Vec<_> = db.shared_context_since(bot.shared_seen_id)?;
+            let mut text = String::new();
+            let others: Vec<_> = unseen.iter().filter(|c| c.author_bot != bot_id && c.kind != "mention").collect();
+            if !others.is_empty() {
+                text.push_str("[shared_context updates]\n");
+                for c in &others {
+                    let task = c.task_id.as_deref().map(|t| format!(" task={t}")).unwrap_or_default();
+                    let art = c.artifact_path.as_deref().map(|p| format!(" artifact={p}")).unwrap_or_default();
+                    text.push_str(&format!("#{} @{} {}{task}{art}: {}\n", c.entry_id, c.author_bot, c.kind, c.content));
+                }
+                text.push('\n');
+            }
+            if let Some(last) = unseen.last() {
+                db.set_shared_seen(bot_id, last.entry_id)?;
+            }
+            text.push_str(content);
+            let mut e = NewEntry::new(bot.turn_count + 1, "user", json!({"text": text, "source": source}));
+            e.request_id = Some(request_id.into());
+            db.insert_entry(bot_id, &e)
+        })?;
+        if let Some(s) = seq {
+            self.emit_entry(bot_id, s);
+        }
+        Ok(seq)
+    }
+
+    /// 1 回の wake。待ち・完了・ヒューズ・キャンセルのいずれかで返る
+    pub async fn wake(&self, bot: &BotRt, mode: Mode, on_wait: OnWait, cancel: &CancellationToken) -> Result<WakeEnd> {
+        let id = bot.cfg.bot_id.clone();
+        self.set_status(&id, BotStatus::Running)?;
+        let mut stats: Option<TurnStats> = None;
+        let r = self.wake_inner(bot, mode, on_wait, cancel, &mut stats).await;
+        if let (Some(t), Some(s)) = (&self.tracer, stats.take()) {
+            t.write(&id, mode, s);
+        }
+        let status = match &r {
+            Ok(WakeEnd::Waiting) | Ok(WakeEnd::Fuse) => BotStatus::WaitingItem,
+            Ok(_) => BotStatus::Idle,
+            Err(e) if llm::is_cancelled(e) => BotStatus::Idle,
+            Err(_) => BotStatus::Error,
+        };
+        if matches!(&r, Ok(WakeEnd::Cancelled)) || matches!(&r, Err(e) if llm::is_cancelled(e)) {
+            self.close_cancelled(&id)?;
+            self.set_status(&id, status)?;
+            return Ok(WakeEnd::Cancelled);
+        }
+        self.set_status(&id, status)?;
+        r
+    }
+
+    async fn wake_inner(&self, bot: &BotRt, mode: Mode, on_wait: OnWait, cancel: &CancellationToken, stats: &mut Option<TurnStats>) -> Result<WakeEnd> {
+        let id = bot.cfg.bot_id.as_str();
+        let mut steps = 0usize;
+        let mut last_usage: Option<(u64, usize)> = None;
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(WakeEnd::Cancelled);
+            }
+            let entries = self.store.with(|db| db.entries(id))?;
+            if let Some((a, calls)) = unanswered(&entries) {
+                for call in calls {
+                    if cancel.is_cancelled() {
+                        return Ok(WakeEnd::Cancelled);
+                    }
+                    match self.run_call(bot, &a, &call, mode, on_wait, cancel, stats).await? {
+                        CallEnd::Done => {}
+                        CallEnd::Waiting => return Ok(WakeEnd::Waiting),
+                        CallEnd::WaitFail => return Ok(WakeEnd::WaitFail),
+                    }
+                }
+                continue;
+            }
+            if !needs_llm(&entries) {
+                self.finish_wake(id, &entries)?;
+                let text = entries.iter().rev().find(|e| e.role == "assistant").and_then(|e| e.payload["text"].as_str()).unwrap_or("");
+                return Ok(WakeEnd::Done(text.to_string()));
+            }
+            if steps >= bot.cfg.max_steps_per_wake {
+                let item = self.store.with(|db| {
+                    db.create_item(
+                        id,
+                        "ask",
+                        true,
+                        "max_steps_per_wake reached",
+                        &json!({"question": format!("{id} ran {steps} steps in one wake and was paused. Approve to continue, reply to give new instructions, or deny to stop.")}),
+                        None,
+                        None,
+                        None,
+                    )
+                })?;
+                self.emit(DaemonToTui::ItemCreated { item: item.summary() });
+                return Ok(WakeEnd::Fuse);
+            }
+            let turn = self.store.with(|db| Ok(db.bot(id)?.map_or(0, |b| b.turn_count)))? + 1;
+            self.expire_ttl(id, &entries, turn)?;
+            self.maybe_compact(bot, turn, last_usage, cancel).await?;
+            if let (Some(t), Some(s)) = (&self.tracer, stats.take()) {
+                t.write(id, mode, s);
+            }
+            let (usage, chars, s) = self.llm_call(bot, mode, turn, cancel).await?;
+            *stats = Some(s);
+            last_usage = Some((usage.input_tokens, chars));
+            steps += 1;
+        }
+    }
+
+    /// wake 完了: 読み込んだ Skill / 共有成果物を TaskCompleted で抜く
+    fn finish_wake(&self, bot_id: &str, entries: &[Entry]) -> Result<()> {
+        let targets: Vec<(u64, SupersedeReason)> = context::task_completed_targets(entries).into_iter().map(|s| (s, SupersedeReason::TaskCompleted)).collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let by = entries.last().map_or(0, |e| e.seq);
+        let done = self.store.tx(|db| apply_supersede(db, bot_id, &targets, by))?;
+        self.emit_superseded(bot_id, &done, by);
+        Ok(())
+    }
+
+    /// キャンセル時: 未回答の tool_call を埋め、assistant の締めを入れて待ち状態を残さない
+    fn close_cancelled(&self, bot_id: &str) -> Result<()> {
+        let entries = self.store.with(|db| db.entries(bot_id))?;
+        if let Some((a, calls)) = unanswered(&entries) {
+            for c in calls {
+                self.insert(
+                    bot_id,
+                    &NewEntry::new(a.turn, "tool_result", json!({"tool_call_id": c.id, "name": c.name, "content": "cancelled by the human", "is_error": true})),
+                )?;
+            }
+        }
+        let entries = self.store.with(|db| db.entries(bot_id))?;
+        if needs_llm(&entries) {
+            let turn = entries.last().map_or(0, |e| e.turn);
+            self.insert(bot_id, &NewEntry::new(turn, "assistant", json!({"text": "[cancelled by the human]", "tool_calls": []})))?;
+        }
+        Ok(())
+    }
+
+    fn emit_superseded(&self, bot_id: &str, done: &[(u64, SupersedeReason, usize)], by: u64) {
+        for (seq, reason, _) in done {
+            self.emit(DaemonToTui::ContextSuperseded { bot_id: bot_id.into(), target_seq: *seq, by_seq: by, reason: reason.as_str().into() });
+        }
+    }
+
+    fn expire_ttl(&self, bot_id: &str, entries: &[Entry], turn: u64) -> Result<()> {
+        let targets: Vec<(u64, SupersedeReason)> = context::ttl_targets(entries, turn).into_iter().map(|s| (s, SupersedeReason::TtlExpired)).collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let by = entries.last().map_or(0, |e| e.seq);
+        let done = self.store.tx(|db| apply_supersede(db, bot_id, &targets, by))?;
+        self.emit_superseded(bot_id, &done, by);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_call(
+        &self,
+        bot: &BotRt,
+        a: &Entry,
+        call: &ToolCall,
+        mode: Mode,
+        on_wait: OnWait,
+        cancel: &CancellationToken,
+        stats: &mut Option<TurnStats>,
+    ) -> Result<CallEnd> {
+        let id = bot.cfg.bot_id.as_str();
+        let key = format!("{id}:{}", call.id);
+        let name = call.name.as_str();
+        let mut args = call.arguments.clone();
+        let started = Instant::now();
+
+        // クラッシュからの再開
+        if let Some(t) = self.store.with(|db| db.task(&key))? {
+            if t.status != "completed" {
+                if let Some(out) = self.recover(bot, &t, name, cancel).await? {
+                    self.commit_result(bot, a, call, &key, out, started, stats)?;
+                    return Ok(CallEnd::Done);
+                }
+            }
+        }
+
+        let mut decided: Option<ToolOutput> = None;
+        match tools::policy(&bot.cfg, name) {
+            Policy::Deny => decided = Some(ToolOutput::error(format!("`{name}` is denied by the approval policy of this bot"))),
+            Policy::Allow => {}
+            Policy::Ask => {
+                let item = match self.store.with(|db| db.item_for_call(id, &call.id))? {
+                    Some(i) => i,
+                    None => {
+                        let item = self.create_wait_item(bot, a, call)?;
+                        match on_wait {
+                            OnWait::Block => {
+                                self.emit(DaemonToTui::ItemCreated { item: item.summary() });
+                                return Ok(CallEnd::Waiting);
+                            }
+                            OnWait::Fail => {
+                                self.emit(DaemonToTui::ItemCreated { item: item.summary() });
+                                return Ok(CallEnd::WaitFail);
+                            }
+                            OnWait::AutoApprove if name == "ask_user" => self.resolve_item(
+                                &item.item_id,
+                                ItemDecision::Reply { message: "No human is available right now. Proceed with your best judgment and state your assumptions.".into() },
+                            )?,
+                            OnWait::AutoApprove => self.resolve_item(&item.item_id, ItemDecision::Approve)?,
+                            OnWait::Deny => self.resolve_item(&item.item_id, ItemDecision::Deny { reason: Some("automatic denial (--on-wait deny)".into()) })?,
+                        }
+                    }
+                };
+                let resp = item.response.clone().unwrap_or(Value::Null);
+                let note = |k: &str| resp[k].as_str().map(|s| format!(": {s}")).unwrap_or_default();
+                match item.status.as_str() {
+                    "open" => return Ok(CallEnd::Waiting),
+                    "approved" if name == "ask_user" => decided = Some(ToolOutput::text("The human acknowledged without a comment.")),
+                    "approved" => {
+                        if resp["args_json"].is_object() {
+                            args = resp["args_json"].clone();
+                        }
+                    }
+                    "commented" if name == "ask_user" => decided = Some(ToolOutput::text(format!("The human replied: {}", resp["message"].as_str().unwrap_or("")))),
+                    "commented" => decided = Some(ToolOutput::error(format!("not approved; the human commented{}", note("message")))),
+                    "denied" => decided = Some(ToolOutput::error(format!("denied by the human{}", note("reason")))),
+                    _ => decided = Some(ToolOutput::error("dismissed by the human without approval")),
+                }
+            }
+        }
+
+        let out = match decided {
+            Some(o) => o,
+            None => {
+                let exec_id = next_id();
+                let entries = self.store.with(|db| db.entries(id))?;
+                let expected_sha = match name {
+                    "fs_edit" | "fs_write" => args["path"].as_str().and_then(|p| context::latest_sha(&entries, &tools::norm_path(p))),
+                    _ => None,
+                };
+                self.store.with(|db| {
+                    db.begin_task(&key, id, a.seq, Some(&call.id), (name == "bash").then_some(exec_id), "tool_exec", tools::replay_policy(name))
+                })?;
+                let ctx = ToolCtx {
+                    home: &self.home,
+                    store: &self.store,
+                    host: self.host.as_ref(),
+                    bot,
+                    mode: tool_mode(mode),
+                    exec_id,
+                    expected_sha,
+                    cancel,
+                    call_id: &call.id,
+                    entry_seq: a.seq,
+                    nested: false,
+                };
+                tools::execute(&ctx, name, &args).await
+            }
+        };
+        self.commit_result(bot, a, call, &key, out, started, stats)?;
+        Ok(CallEnd::Done)
+    }
+
+    fn create_wait_item(&self, bot: &BotRt, a: &Entry, call: &ToolCall) -> Result<Item> {
+        let id = bot.cfg.bot_id.as_str();
+        let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
+        let (kind, title, payload) = if call.name == "ask_user" {
+            ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name}))
+        } else if call.name == "propose_soul_edit" {
+            ("approval", "SOUL.md edit".to_string(), json!({"tool_name": call.name, "args": call.arguments}))
+        } else {
+            ("approval", format!("run {}", call.name), json!({"tool_name": call.name, "args": call.arguments}))
+        };
+        let item = self.store.tx(|db| {
+            let item = db.create_item(id, kind, true, &title, &payload, Some(a.seq), Some(&call.id), task.as_deref())?;
+            Ok(item)
+        })?;
+        Ok(item)
+    }
+
+    /// 中断されたツール実行の後始末。None なら再実行してよい
+    async fn recover(&self, bot: &BotRt, t: &crate::store::TaskRow, name: &str, cancel: &CancellationToken) -> Result<Option<ToolOutput>> {
+        if let (true, Some(eid)) = (name == "bash", t.runner_exec_id) {
+            loop {
+                let Ok((active, completed)) = bot.runner.ping().await else { break };
+                if completed.contains(&eid) {
+                    if let Some(r) = bot.runner.exec_fetch(eid).await? {
+                        let mut o = tools::bash_output(&r, false, false);
+                        o.content = format!("(recovered after restart)\n{}", o.content);
+                        return Ok(Some(o));
+                    }
+                    break;
+                }
+                if !active.contains(&eid) {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = cancel.cancelled() => return Ok(Some(ToolOutput::error("cancelled while waiting for the interrupted command"))),
+                }
+            }
+        }
+        if t.replay_policy == "safe" {
+            return Ok(None);
+        }
+        Ok(Some(ToolOutput::error(
+            "interrupted: botness stopped while this tool was running, so it may or may not have taken effect. Check the current state before retrying.",
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_result(&self, bot: &BotRt, a: &Entry, call: &ToolCall, key: &str, out: ToolOutput, started: Instant, stats: &mut Option<TurnStats>) -> Result<()> {
+        let id = bot.cfg.bot_id.as_str();
+        let mut e = NewEntry::new(
+            a.turn,
+            "tool_result",
+            json!({"tool_call_id": call.id, "name": call.name, "content": out.content, "is_error": out.is_error}),
+        );
+        e.resource_key = out.resource_key.clone();
+        e.sha256 = out.sha256.clone();
+        e.ttl_turns = out.ttl_turns;
+        let (seq, done) = self.store.tx(|db| {
+            let seq = db.insert_entry(id, &e)?.ok_or_else(|| anyhow::anyhow!("duplicate tool_result"))?;
+            let mut done = vec![];
+            if let Some(k) = &out.resource_key {
+                let entries = db.entries(id)?;
+                let targets = context::supersede_targets(&entries, seq, k, out.is_write);
+                done = apply_supersede(db, id, &targets, seq)?;
+            }
+            if db.task(key)?.is_some() {
+                db.set_task_status(key, "completed", None)?;
+            }
+            Ok((seq, done))
+        })?;
+        self.emit_entry(id, seq);
+        self.emit_superseded(id, &done, seq);
+        if let Some(s) = stats.as_mut() {
+            s.tools.push(json!({"name": call.name, "ms": started.elapsed().as_millis() as u64, "ok": !out.is_error}));
+            s.tool_ms += started.elapsed().as_millis() as u64;
+            s.superseded_bytes += done.iter().map(|d| d.2).sum::<usize>();
+            s.edit_retries += out.edit_failed as u64;
+            s.ok &= !out.is_error;
+        }
+        Ok(())
+    }
+
+    async fn llm_call(&self, bot: &BotRt, mode: Mode, turn: u64, cancel: &CancellationToken) -> Result<(Usage, usize, TurnStats)> {
+        let id = bot.cfg.bot_id.as_str();
+        let entries = self.store.with(|db| db.entries(id))?;
+        let proj = context::project(&entries);
+        let key = format!("{id}:llm:{turn}");
+        self.store.with(|db| db.begin_task(&key, id, entries.last().map_or(0, |e| e.seq), None, None, "llm_call", "safe"))?;
+        let system = prefix::system_prompt(&self.home, id, &bot.cfg.name, mode);
+        let defs = tools::defs(tool_mode(mode), bot);
+        let req = LlmRequest { model: &bot.cfg.model_id, system: &system, messages: &proj.messages, tools: &defs, prefix_cache_until: proj.pinned };
+        let host = self.host.clone();
+        let bot_id = id.to_string();
+        let mut on_delta = move |kind, chunk: &str| host.event(DaemonToTui::StreamDelta { bot_id: bot_id.clone(), kind, chunk: chunk.into() });
+        let r = match bot.llm.complete(&req, &mut on_delta, cancel).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.store.with(|db| db.set_task_status(&key, "interrupted", None))?;
+                return Err(e);
+            }
+        };
+        let payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls});
+        let seq = self.store.tx(|db| {
+            let seq = db.insert_entry(id, &NewEntry::new(turn, "assistant", payload))?.unwrap_or(0);
+            db.next_turn(id)?;
+            db.set_task_status(&key, "completed", None)?;
+            Ok(seq)
+        })?;
+        self.emit_entry(id, seq);
+        if !r.text.is_empty() {
+            delm::deliver_mentions(&self.store, self.host.as_ref(), id, seq, &r.text)?;
+        }
+        let stats = TurnStats {
+            turn,
+            usage: r.usage,
+            ttft_ms: r.ttft_ms,
+            latency_ms: r.latency_ms,
+            tools: vec![],
+            tool_ms: 0,
+            superseded_bytes: 0,
+            edit_retries: 0,
+            ok: true,
+            model: bot.cfg.model_id.clone(),
+        };
+        Ok((r.usage, proj.chars, stats))
+    }
+
+    /// 直近の usage.input_tokens + 未送信分（文字数 / 3.5）が context_window の 75% に達したら Compaction する
+    async fn maybe_compact(&self, bot: &BotRt, turn: u64, last: Option<(u64, usize)>, cancel: &CancellationToken) -> Result<bool> {
+        let id = bot.cfg.bot_id.as_str();
+        let entries = self.store.with(|db| db.entries(id))?;
+        let chars = context::project(&entries).chars;
+        let est = match last {
+            Some((input, prev_chars)) => input as f64 + chars.saturating_sub(prev_chars) as f64 / CHARS_PER_TOKEN,
+            None => chars as f64 / CHARS_PER_TOKEN,
+        };
+        if est < bot.cfg.context_window as f64 * COMPACT_RATIO {
+            return Ok(false);
+        }
+        self.compact(bot, turn - 1, cancel).await
+    }
+
+    /// 直近 6 ターンを残して要約に置き換える。戻り値は実施したか
+    pub async fn compact(&self, bot: &BotRt, current_turn: u64, cancel: &CancellationToken) -> Result<bool> {
+        let id = bot.cfg.bot_id.as_str();
+        let entries = self.store.with(|db| db.entries(id))?;
+        let range = context::compaction_range(&entries, current_turn);
+        if range.is_empty() {
+            return Ok(false);
+        }
+        let key = format!("{id}:compaction:{current_turn}:{}", range.last().unwrap().seq);
+        self.store.with(|db| db.begin_task(&key, id, range.last().unwrap().seq, None, None, "compaction", "safe"))?;
+        let mut text = context::transcript(&range);
+        let cap = (bot.cfg.context_window as f64 * CHARS_PER_TOKEN * 0.5) as usize;
+        if text.len() > cap {
+            text = tools::clip(&text, cap / 3, cap * 2 / 3);
+        }
+        let system = "You compress the older part of an autonomous coding agent's timeline so it can continue working. Write a dense summary: the user's goals and instructions (verbatim when short), decisions, facts learned about the code and environment, files changed and why, commands that worked or failed, open problems and next steps. Mention seq numbers for details the agent may want to look up with read_history. Do not invent anything.";
+        let msgs = [Msg::User(format!("Summarize this timeline segment:\n\n{text}"))];
+        let req = LlmRequest { model: &bot.cfg.model_id, system, messages: &msgs, tools: &[], prefix_cache_until: 0 };
+        let r = bot.llm.complete(&req, &mut |_, _| {}, cancel).await?;
+        let payload = context::summary_payload(&range, r.text.trim());
+        let turn = range.iter().map(|e| e.turn).max().unwrap_or(0);
+        let seqs: Vec<u64> = range.iter().map(|e| e.seq).collect();
+        let seq = self.store.tx(|db| {
+            let seq = db.insert_entry(id, &NewEntry::new(turn, "user", payload))?.unwrap_or(0);
+            for s in &seqs {
+                db.set_lifecycle(id, *s, &EntryLifecycle::Superseded { by_seq: seq, reason: SupersedeReason::Compacted, stub: String::new() })?;
+            }
+            db.set_task_status(&key, "completed", None)?;
+            Ok(seq)
+        })?;
+        self.emit_entry(id, seq);
+        let done: Vec<_> = seqs.iter().map(|s| (*s, SupersedeReason::Compacted, 0)).collect();
+        self.emit_superseded(id, &done, seq);
+        Ok(true)
+    }
+
+    /// 人間の判断を記録する（仕様 8 章 3・4）。再開すべきかは呼び出し側が open_blocking で判断する
+    pub fn resolve_item(&self, item_id: &str, decision: ItemDecision) -> Result<Item> {
+        let item = self.store.with(|db| db.item(item_id))?.ok_or_else(|| anyhow::anyhow!("unknown item `{item_id}`"))?;
+        if item.status != "open" {
+            bail!("item {item_id} is already {}", item.status);
+        }
+        let is_fuse = item.kind == "ask" && item.tool_call_id.is_none();
+        let (status, response) = match &decision {
+            ItemDecision::Approve => ("approved", None),
+            ItemDecision::EditAndApprove { args_json } => {
+                if item.kind != "approval" {
+                    bail!("edit_and_approve only applies to approval items");
+                }
+                ("approved", Some(json!({"args_json": args_json})))
+            }
+            ItemDecision::Reply { message } => ("commented", Some(json!({"message": message}))),
+            ItemDecision::RequestChanges { line_comments, summary } => {
+                ("commented", Some(json!({"line_comments": line_comments, "summary": summary})))
+            }
+            ItemDecision::Deny { reason } => ("denied", Some(json!({"reason": reason}))),
+            ItemDecision::Dismiss => ("dismissed", None),
+        };
+        let bot_id = item.bot_id.clone();
+        self.store.tx(|db| {
+            db.resolve_item(item_id, status, response.as_ref())?;
+            match &decision {
+                ItemDecision::RequestChanges { line_comments, summary } => {
+                    let mut msg = format!("The human requested changes on your deliverable \"{}\" ({item_id}).", item.title);
+                    if let Some(s) = summary {
+                        msg.push_str(&format!("\nSummary: {s}"));
+                    }
+                    for c in line_comments {
+                        msg.push_str(&format!("\n- {}:{}: {}", c.path, c.line, c.comment));
+                    }
+                    db.push_pending(&bot_id, &format!("changes:{item_id}"), "deliverable_changes", &msg)?;
+                }
+                ItemDecision::Reply { message } if is_fuse || item.kind == "suggestion" || item.kind == "deliverable" => {
+                    db.push_pending(&bot_id, &format!("reply:{item_id}"), "user", message)?;
+                }
+                ItemDecision::Deny { .. } | ItemDecision::Dismiss if is_fuse => {
+                    let turn = db.bot(&bot_id)?.map_or(0, |b| b.turn_count);
+                    let entries = db.entries(&bot_id)?;
+                    if needs_llm(&entries) {
+                        db.insert_entry(&bot_id, &NewEntry::new(turn, "assistant", json!({"text": "[paused after max_steps_per_wake; the human chose not to continue]", "tool_calls": []})))?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        self.emit(DaemonToTui::ItemResolved { item_id: item_id.into(), status: status.into() });
+        self.host.mail(&bot_id);
+        Ok(self.store.with(|db| db.item(item_id))?.unwrap())
+    }
+}
+
+/// Supersede をまとめて書く。戻り値は (seq, reason, 削減バイト数)
+pub fn apply_supersede(db: &crate::store::Db, bot_id: &str, targets: &[(u64, SupersedeReason)], by_seq: u64) -> Result<Vec<(u64, SupersedeReason, usize)>> {
+    let mut done = vec![];
+    for (seq, reason) in targets {
+        let Some(e) = db.entry(bot_id, *seq)? else { continue };
+        if !matches!(e.lifecycle, EntryLifecycle::Active) {
+            continue;
+        }
+        let content = e.payload["content"].as_str().unwrap_or("");
+        let stub = match reason {
+            SupersedeReason::TtlExpired => context::edge_stub(*seq, content),
+            r => context::stub(*seq, *r, content.len()),
+        };
+        let mut saved = content.len().saturating_sub(stub.len());
+        // fs_edit / fs_write の引数本文も投影でスタブになる
+        if matches!(e.payload["name"].as_str(), Some("fs_edit" | "fs_write")) {
+            if let Some(call_id) = e.payload["tool_call_id"].as_str() {
+                let args_len = db
+                    .entries(bot_id)?
+                    .iter()
+                    .filter(|x| x.role == "assistant")
+                    .flat_map(context::calls_of)
+                    .find(|c| c.id == call_id)
+                    .map_or(0, |c| c.arguments.to_string().len());
+                saved += args_len.saturating_sub(stub.len());
+            }
+        }
+        db.set_lifecycle(bot_id, *seq, &EntryLifecycle::Superseded { by_seq, reason: *reason, stub })?;
+        done.push((*seq, *reason, saved));
+    }
+    Ok(done)
+}
