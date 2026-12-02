@@ -5,7 +5,6 @@
 use crate::channel::Host;
 use crate::config::{BotConfig, Home};
 use crate::context::{self, is_compacted, CHARS_PER_TOKEN, COMPACT_RATIO};
-use crate::delm;
 use crate::llm::{self, Llm, LlmRequest, Msg, ToolCall, Usage};
 use crate::mcp::McpHub;
 use crate::prefix::{self, Mode};
@@ -538,10 +537,8 @@ impl Engine {
             db.set_task_status(&key, "completed", None)?;
             Ok(seq)
         })?;
+        // 本文の @bot は配らない。Bot が他の Bot を起こすのは mention ツールだけ
         self.emit_entry(id, seq);
-        if !r.text.is_empty() {
-            delm::deliver_mentions(&self.store, self.host.as_ref(), id, seq, &r.text)?;
-        }
         let stats = TurnStats {
             turn,
             usage: r.usage,

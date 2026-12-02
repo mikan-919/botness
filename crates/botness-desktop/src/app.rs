@@ -98,6 +98,8 @@ pub struct BotnessApp {
     prompt: Entity<InputState>,
     /// 入力欄の @ メンション候補
     mention: Option<Mention>,
+    /// 直前に送った内容と時刻（二重送信を防ぐ）
+    last_sent: Option<(String, std::time::Instant)>,
     action_input: Entity<InputState>,
     summary_input: Entity<InputState>,
     action: Option<Action>,
@@ -210,6 +212,7 @@ fn call_verb(name: &str) -> String {
         "publish_correction" => "Posted a correction",
         "submit_deliverable" => "Submitted",
         "ask_user" => "Asked you",
+        "mention" => "Mentioned",
         "expand" => "Opened artifacts of",
         "apply" => "Applied artifact",
         _ => return name.strip_prefix("mcp__").map(|n| n.replacen("__", " · ", 1)).unwrap_or_else(|| name.to_string()),
@@ -317,6 +320,7 @@ impl BotnessApp {
             live_offset: 0.,
             placeholder_for: None,
             mention: None,
+            last_sent: None,
             _subs: subs,
         }
     }
@@ -426,10 +430,19 @@ impl BotnessApp {
     }
 
     fn send_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 日本語入力の変換中の Enter は確定のためのもので、送信ではない
+        if self.prompt.update(cx, |s, cx| s.marked_text_range(window, cx).is_some()) {
+            return;
+        }
         let text = self.prompt.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
         }
+        // 1 回の Enter が何度も届いても、同じ内容を 1 秒以内に二重に送らない
+        if self.last_sent.as_ref().is_some_and(|(t, at)| *t == text && at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.last_sent = Some((text.clone(), std::time::Instant::now()));
         if let Some(rest) = text.strip_prefix("/group ") {
             self.send(TuiToDaemon::PostGroupMessage { request_id: request_id(), content: rest.into() });
         } else if let Some(bot) = self.model.selected.clone() {

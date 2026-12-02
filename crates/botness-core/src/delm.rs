@@ -62,16 +62,14 @@ pub fn parse_mentions(text: &str) -> Vec<String> {
     out
 }
 
-/// 登録済み Bot へのメンションを pending_messages と shared_context に配る
-pub fn deliver_mentions(store: &Store, host: &dyn Host, from: &str, seq: u64, text: &str) -> Result<Vec<String>> {
-    let mentioned = parse_mentions(text);
-    if mentioned.is_empty() {
-        return Ok(vec![]);
+/// Bot の mention ツール: target に message を届けて起こす。key は呼び出しごとに一意な値（tool_call_id）で、再実行時の二重配達を防ぐ。
+/// Bot 同士の連鎖は MAX_MENTION_HOPS 段で止める（エラーを返し、Bot に理由を伝える）
+pub fn deliver_mention(store: &Store, host: &dyn Host, from: &str, key: &str, target: &str, message: &str) -> Result<()> {
+    if target == from {
+        anyhow::bail!("you cannot mention yourself");
     }
-    let registered = store.with(|db| db.bot_ids())?;
-    let targets: Vec<String> = mentioned.into_iter().filter(|m| m != from && registered.contains(m)).collect();
-    if targets.is_empty() {
-        return Ok(targets);
+    if !store.with(|db| db.bot_ids())?.iter().any(|b| b == target) {
+        anyhow::bail!("unknown bot `{target}`");
     }
     let hop = current_hop(store, from)? + 1;
     if hop > MAX_MENTION_HOPS {
@@ -80,7 +78,7 @@ pub fn deliver_mentions(store: &Store, host: &dyn Host, from: &str, seq: u64, te
                 from,
                 None,
                 "mention",
-                &format!("(not delivered: mention chain exceeded {MAX_MENTION_HOPS} hops) {}", clip(text, 300)),
+                &format!("(not delivered to @{target}: mention chain exceeded {MAX_MENTION_HOPS} hops) {}", clip(message, 300)),
                 None,
             )
         })?;
@@ -88,32 +86,40 @@ pub fn deliver_mentions(store: &Store, host: &dyn Host, from: &str, seq: u64, te
             entry_id: id as u64,
             author_bot: from.into(),
             kind: "mention".into(),
-            content: format!("mention chain limit reached; not delivered to {targets:?}"),
+            content: format!("mention chain limit reached; not delivered to @{target}"),
         });
-        return Ok(vec![]);
+        anyhow::bail!("not delivered: this conversation between bots already went through {MAX_MENTION_HOPS} mentions. Finish your work or ask the human instead.");
     }
-    for t in &targets {
-        let content = format!("@{from} mentioned you:\n{text}");
-        let id = store.tx(|db| {
-            db.push_pending(t, &format!("mention:{from}:{seq}:{hop}"), "mention", &content)?;
-            db.append_shared_context(from, None, "mention", &format!("@{from} → @{t}: {}", clip(text, 500)), None)
-        })?;
-        host.event(DaemonToTui::SharedContextAppended { entry_id: id as u64, author_bot: from.into(), kind: "mention".into(), content: clip(text, 500) });
-        host.mail(t);
-    }
-    Ok(targets)
+    let content = format!("@{from} mentioned you:\n{message}");
+    let id = store.tx(|db| {
+        db.push_pending(target, &format!("mention:{from}:{key}:{hop}"), "mention", &content)?;
+        db.append_shared_context(from, None, "mention", &format!("@{from} → @{target}: {}", clip(message, 500)), None)
+    })?;
+    host.event(DaemonToTui::SharedContextAppended { entry_id: id as u64, author_bot: from.into(), kind: "mention".into(), content: clip(message, 500) });
+    host.mail(target);
+    Ok(())
 }
 
 /// 人間の PostGroupMessage。宛先が無ければエラー
 pub fn post_group_message(store: &Store, host: &dyn Host, request_id: &str, content: &str) -> Result<Vec<String>> {
-    let registered = store.with(|db| db.bot_ids())?;
-    let targets: Vec<String> = parse_mentions(content).into_iter().filter(|m| registered.contains(m)).collect();
+    let targets = deliver_human_mentions(store, host, request_id, content, None)?;
     if targets.is_empty() {
         anyhow::bail!("no registered @bot_id in the message");
     }
+    Ok(targets)
+}
+
+/// 人間の発言中の @bot に届ける。via は人間が直接話しかけている Bot で、そちらには本文が別に届くので除く
+pub fn deliver_human_mentions(store: &Store, host: &dyn Host, request_id: &str, content: &str, via: Option<&str>) -> Result<Vec<String>> {
+    let registered = store.with(|db| db.bot_ids())?;
+    let targets: Vec<String> = parse_mentions(content).into_iter().filter(|m| registered.contains(m) && Some(m.as_str()) != via).collect();
+    let header = match via {
+        Some(b) => format!("[the human mentioned you in a message to @{b}]"),
+        None => "[group message from the human]".to_string(),
+    };
     for t in &targets {
         let id = store.tx(|db| {
-            db.push_pending(t, &format!("group:{request_id}:{t}"), "user", &format!("[group message from the human]\n{content}"))?;
+            db.push_pending(t, &format!("group:{request_id}:{t}"), "user", &format!("{header}\n{content}"))?;
             db.append_shared_context("human", None, "mention", &format!("human → @{t}: {}", clip(content, 500)), None)
         })?;
         host.event(DaemonToTui::SharedContextAppended { entry_id: id as u64, author_bot: "human".into(), kind: "mention".into(), content: clip(content, 500) });
@@ -225,11 +231,17 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(deliver_mentions(&s, &host, "a", 5, "@b again").unwrap().is_empty());
+        assert!(deliver_mention(&s, &host, "a", "call_1", "b", "again").is_err());
         assert!(s.with(|db| db.pending("b")).unwrap().is_empty());
         // 人間からのメッセージ起点なら届く
         s.with(|db| db.insert_entry("a", &NewEntry::new(2, "user", json!({"text": "from human"})))).unwrap();
-        assert_eq!(deliver_mentions(&s, &host, "a", 7, "@b please").unwrap(), vec!["b"]);
-        assert!(s.with(|db| db.pending("b")).unwrap()[0].request_id.ends_with(":1"));
+        deliver_mention(&s, &host, "a", "call_2", "b", "please").unwrap();
+        let p = s.with(|db| db.pending("b")).unwrap();
+        assert!(p[0].request_id.ends_with(":1") && p[0].content.contains("please"));
+        // 同じ呼び出しの再実行は二重に届かない
+        deliver_mention(&s, &host, "a", "call_2", "b", "please").unwrap();
+        assert_eq!(s.with(|db| db.pending("b")).unwrap().len(), 1);
+        assert!(deliver_mention(&s, &host, "a", "call_3", "a", "me").is_err(), "no self-mention");
+        assert!(deliver_mention(&s, &host, "a", "call_4", "zz", "who").is_err(), "unknown bot");
     }
 }

@@ -35,7 +35,7 @@ You work inside your own persistent Linux container:
 Tools:
 - fs_read returns lines as `LINE:HASH| content`. fs_edit addresses lines by `LINE:HASH` anchors taken from the file as it was before the edit; several edits in one call all use those pre-edit anchors. After a successful edit the old anchors of that file are invalid; use the new anchors returned by fs_edit or fs_read again.
 - Old tool output may be replaced by a stub like `[superseded seq=N reason=... ref=read_history(N) ...]`. Call read_history(N) if you need the original. search_history finds older events.
-- Mention another bot with @bot_id in your reply to send it a message.
+- To reach another bot, call the `mention` tool; writing @name in your reply only shows the name and reaches no one. Mention a bot only when it must act now, never just to acknowledge or thank it. To hand over work that has to wait for other work, use create_shared_task.
 When the current request is done, reply with a short summary and no tool calls.";
 
 fn read(path: PathBuf) -> String {

@@ -88,6 +88,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             "Run a disposable subagent in your container for a focused sub-task; only its final summary comes back. mode read_only (default) or full.",
             obj(json!({"prompt": s, "mode": {"type": "string", "enum": ["read_only", "full"]}, "model_id": s, "max_steps": i}), &["prompt"]),
         ),
+        "mention" => def(
+            "mention",
+            "Send a message to another bot and wake it up now. This is the only way to reach another bot directly; writing @name in your reply does nothing. Use it only when that bot must act now. For work that should wait for other work, use create_shared_task.",
+            obj(json!({"target_bot": s, "message": s}), &["target_bot", "message"]),
+        ),
         "publish_fact" => def("publish_fact", "Post a verified fact to the shared context board that every bot sees.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
         "publish_correction" => def("publish_correction", "Post a correction of an earlier shared fact.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
         "create_shared_task" => def(
@@ -118,6 +123,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "ask_user",
             "submit_deliverable",
             "subagent",
+            "mention",
             "publish_fact",
             "publish_correction",
             "create_shared_task",
@@ -162,7 +168,8 @@ pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
 
 pub fn replay_policy(name: &str) -> &'static str {
     match name {
-        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "ask_user" | "subagent" | "expand" => "safe",
+        // mention は tool_call_id ごとに一度しか配達されないので、再実行しても重ならない
+        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "ask_user" | "subagent" | "expand" | "mention" => "safe",
         _ => "unsafe",
     }
 }
@@ -466,6 +473,11 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             Ok(ToolOutput::text(format!("recorded suggestion {}", item.item_id)))
         }
         "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
+        "mention" => {
+            let target = str_arg(a, "target_bot")?.trim_start_matches('@');
+            crate::delm::deliver_mention(ctx.store, ctx.host, bot_id, ctx.call_id, target, str_arg(a, "message")?)?;
+            Ok(ToolOutput::text(format!("delivered to @{target}; it will read your message when it is free")))
+        }
         "publish_fact" | "publish_correction" => {
             let kind = if name == "publish_fact" { "fact" } else { "correction" };
             let content = str_arg(a, "content")?;

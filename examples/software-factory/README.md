@@ -15,7 +15,7 @@
 ## 流れ
 
 ```
-人間 → @pm ─┬→ architect（設計）─┬→ backend ─┬→ qa ──────┬→ release → 人間（submit_deliverable）
+人間 → pm ─┬→ architect（設計）─┬→ backend ─┬→ qa ──────┬→ release → 人間（submit_deliverable）
             │                    └→ frontend ┘  reviewer ─┘     │
             │                                                   └ CHANGES なら修正ラウンドを積み直す（最大 3 回）
 ```
@@ -35,7 +35,7 @@ examples/software-factory/install.sh --force  # 設定と役割を上書きす�
 
 ## 使い方
 
-`@pm` に作りたいものを書いて送ります。
+`pm` に作りたいものを書いて送ります。
 
 ```
 TODO を管理する小さな Web アプリを作って。API は JSON、画面は 1 ページでいい。

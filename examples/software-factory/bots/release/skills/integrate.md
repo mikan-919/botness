@@ -43,7 +43,7 @@ R = reviewer    "review: <slug> (round N+1)" depends_on: [all X]
 L = release     "release: <slug> (round N+1)" depends_on: [Q, R]   prompt: Round: N+1, branches, ids of Q and R
 ```
 
-Owner bot is the role prefix of the branch (`backend/…` → @backend). Finish this task with `Round N: changes requested, queued round N+1` and the new ids.
+Owner bot is the role prefix of the branch (`backend/…` → `backend`). Finish this task with `Round N: changes requested, queued round N+1` and the new ids.
 
 ## 2c. Round 3 still has CHANGES
 

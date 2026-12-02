@@ -650,9 +650,11 @@ impl Daemon {
             }
             TuiToDaemon::SendPrompt { bot_id, request_id, content } => {
                 known(&bot_id)?;
-                let content = attach::expand(&self.home.workspace(&bot_id), &self.home.list_bots(), &content);
-                self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &content))?;
+                let expanded = attach::expand(&self.home.workspace(&bot_id), &self.home.list_bots(), &content);
+                self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &expanded))?;
                 self.kick(&bot_id);
+                // 本文中の @bot にも届ける（添付の中身の @ は拾わないよう、展開前の本文で探す）
+                delm::deliver_human_mentions(&self.store, self.engine.host.as_ref(), &request_id, &content, Some(&bot_id))?;
             }
             TuiToDaemon::PostGroupMessage { request_id, content } => {
                 delm::post_group_message(&self.store, self.engine.host.as_ref(), &request_id, &content)?;

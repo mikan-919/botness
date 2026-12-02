@@ -7,9 +7,9 @@ description: How to break a request into shared tasks for the factory stations, 
 
 ## 1. Size it
 
-- **Small** (one component, under ~200 lines, no new interfaces): skip @architect.
+- **Small** (one component, under ~200 lines, no new interfaces): skip `architect`.
 - **Normal**: design first.
-- **Unclear**: ask @architect for a design only, then plan again from their SUMMARY.md.
+- **Unclear**: ask `architect` for a design only, then plan again from their SUMMARY.md.
 
 ## 2. Queue the tasks in this order (each create returns an id you need below)
 
@@ -30,8 +30,8 @@ For a small change drop D and make B/F depend on nothing.
 - The acceptance criteria copied from the spec.
 - For Q and R: the branches to check and the upstream task ids.
 - For L: the ids of Q and R, the branches to merge, and `Round: 1`.
-- For a new project, tell @architect to create `/shared/repos/<project>.git`.
+- For a new project, tell `architect` to create `/shared/repos/<project>.git`.
 
 ## 4. Report
 
-Tell the human: spec path, one line per task (`<id> @<bot> <scope>`), and that @release will hand over the result for review.
+Tell the human: spec path, one line per task (`<id> <bot> <scope>`, bot names without @), and that `release` will hand over the result for review.
