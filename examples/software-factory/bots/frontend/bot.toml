@@ -1,0 +1,9 @@
+name = "frontend"
+model_provider = "local"
+model_id = "inkling-2-mini"
+# Node.js 22 + git + build tools
+docker_image = "node:22-bookworm"
+max_steps_per_wake = 150
+
+[routines]
+memory_upkeep_enabled = true

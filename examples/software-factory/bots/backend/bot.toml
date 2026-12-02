@@ -1,0 +1,8 @@
+name = "backend"
+model_provider = "local"
+model_id = "inkling-2-mini"
+docker_image = "buildpack-deps:bookworm"
+max_steps_per_wake = 150
+
+[routines]
+memory_upkeep_enabled = true
