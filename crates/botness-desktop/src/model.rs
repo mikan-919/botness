@@ -27,6 +27,8 @@ pub struct Model {
     pub timelines: HashMap<String, Vec<TimelineEntry>>,
     pub live: HashMap<String, String>,
     pub status: String,
+    /// status を出した時刻（数秒で消す）
+    pub status_at: Option<std::time::Instant>,
     /// Supersede などで内容が変わり、取り直しが必要な Bot
     pub dirty: HashSet<String>,
     /// 既存エントリが書き換わった（行の高さを測り直す必要がある）
@@ -48,6 +50,7 @@ impl Model {
             timelines: HashMap::new(),
             live: HashMap::new(),
             status: String::new(),
+            status_at: None,
             dirty: HashSet::new(),
             touched: false,
         }
@@ -68,10 +71,23 @@ impl Model {
         self.timelines.get(id)?.iter().find(|e| e.seq == seq)
     }
 
-    /// 選択中の Bot の行
+    /// ツール呼び出しの結果（同じ Bot のタイムラインから tool_call_id で引く）
+    pub fn result_for(&self, call_id: &str) -> Option<&TimelineEntry> {
+        let id = self.selected.as_deref()?;
+        self.timelines.get(id)?.iter().find(|e| e.role == "tool_result" && e.payload["tool_call_id"].as_str() == Some(call_id))
+    }
+
+    /// 選択中の Bot の行。ツールの結果は呼び出し側の行にまとめ、要約済みのエントリは出さない
     pub fn rows(&self) -> Vec<Row> {
         let Some(id) = self.selected.as_deref() else { return vec![] };
-        let mut rows: Vec<Row> = self.timelines.get(id).into_iter().flatten().map(|e| Row::Entry(e.seq)).collect();
+        let mut rows: Vec<Row> = self
+            .timelines
+            .get(id)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.role != "tool_result" && botness_client::superseded_reason(e).as_deref() != Some("compacted"))
+            .map(|e| Row::Entry(e.seq))
+            .collect();
         if self.live.get(id).is_some_and(|l| !l.is_empty()) {
             rows.push(Row::Live);
         }
@@ -107,7 +123,13 @@ impl Model {
                             }
                             *x = e;
                         }
-                        None => tl.push(e),
+                        None => {
+                            // 結果は既存の assistant 行の中に描くので、その行の高さを測り直す
+                            if selected && e.role == "tool_result" {
+                                self.touched = true;
+                            }
+                            tl.push(e)
+                        }
                     }
                 }
                 tl.sort_by_key(|e| e.seq);
@@ -127,12 +149,20 @@ impl Model {
                         b.open_blocking_items += 1;
                     }
                 }
-                self.status = format!("new {} from @{}: {}", item.kind, item.bot_id, item.title);
+                self.set_status(format!("{} is waiting on you: {}", item.bot_id, item.title));
                 if !self.items.iter().any(|i| i.item_id == item.item_id) {
                     self.items.push(item);
                 }
             }
             DaemonToTui::ItemResolved { item_id, status } => {
+                let title = self.items.iter().find(|i| i.item_id == item_id).map(|i| i.title.clone()).unwrap_or_default();
+                let verb = match status.as_str() {
+                    "approved" => "Approved",
+                    "denied" => "Denied",
+                    "commented" => "Sent",
+                    _ => "Dismissed",
+                };
+                self.set_status(format!("{verb}: {title}"));
                 if let Some(i) = self.items.iter().find(|i| i.item_id == item_id) {
                     if i.blocks_bot {
                         if let Some(b) = self.bots.iter_mut().find(|b| b.bot_id == i.bot_id) {
@@ -141,17 +171,37 @@ impl Model {
                     }
                 }
                 self.items.retain(|i| i.item_id != item_id);
-                self.status = format!("{item_id} {status}");
             }
             DaemonToTui::ContextSuperseded { bot_id, .. } => {
                 self.dirty.insert(bot_id);
             }
             DaemonToTui::SharedContextAppended { author_bot, kind, content, .. } => {
-                self.status = format!("shared {kind} by @{author_bot}: {}", botness_client::short(&content, 120));
+                let what = match kind.as_str() {
+                    "fact" => "shared a fact",
+                    "correction" => "posted a correction",
+                    "artifact_ref" => "finished shared work",
+                    _ => "mentioned someone",
+                };
+                self.set_status(format!("{author_bot} {what}: {}", botness_client::short(&content, 120)));
             }
-            DaemonToTui::Error { message, .. } => self.status = format!("error: {message}"),
+            DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
         }
         out
+    }
+
+    pub fn set_status(&mut self, s: String) {
+        self.status = s;
+        self.status_at = Some(std::time::Instant::now());
+    }
+
+    /// 表示から数秒たった status を消す。消したら true
+    pub fn expire_status(&mut self, after: std::time::Duration) -> bool {
+        if self.status_at.is_some_and(|t| t.elapsed() >= after) {
+            self.status.clear();
+            self.status_at = None;
+            return true;
+        }
+        false
     }
 
     /// 取り直しが必要な Bot のタイムライン要求（選択中の Bot だけ）
@@ -186,6 +236,12 @@ mod tests {
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(3, "assistant", json!({"text": "done"}))] });
         assert_eq!(m.rows(), vec![Row::Entry(1), Row::Entry(2), Row::Entry(3)], "assistant entry replaces the live stream");
         assert!(!m.touched);
+        let call = json!({"text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}]});
+        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(4, "assistant", call)] });
+        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(5, "tool_result", json!({"tool_call_id": "c1", "content": "ok"}))] });
+        assert!(std::mem::take(&mut m.touched), "a new result re-measures its call row");
+        assert_eq!(m.rows().last(), Some(&Row::Entry(4)), "results are not rows of their own");
+        assert_eq!(m.result_for("c1").unwrap().seq, 5);
         let mut changed = entry(2, "user", json!({"text": "x"}));
         changed.lifecycle = json!({"Superseded": {"by_seq": 3, "reason": "re_read", "stub": ""}});
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![changed] });

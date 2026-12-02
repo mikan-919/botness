@@ -190,7 +190,7 @@ Bot が作業中に届いた指示やメンションは `pending_messages` に�
 
 `botness-desktop` は、TUI と同じ操作を GUI で行うクライアントです。Zed エディタの UI フレームワーク [GPUI](https://gpui.rs)（GPU で描画する Rust 製の UI ライブラリ）と、その部品集 [gpui-component](https://github.com/longbridge/gpui-component) で作っています。daemon と同じ `BOTNESS_HOME` の `daemon.sock` に接続し、切断されたら 2 秒ごとに再接続します。
 
-![botness-desktop の画面。左に Bot 一覧、中央に alice のタイムライン（差し戻しの指示、fs_edit の呼び出し、Supersede されたエントリ、返答）、右に受信箱](docs/images/desktop.png)
+![botness-desktop の画面。左のサイドバーに判断待ちの一覧と Bot 一覧、右の列に bob のタイムラインと、bob からの質問（琥珀色の帯）と入力欄](docs/images/desktop.png)
 
 ```sh
 botnessd &            # 先に daemon を起動しておく
@@ -201,12 +201,12 @@ botness-desktop
 
 | 場所 | できること |
 | --- | --- |
-| 左 | 接続状態、Bot 一覧（状態の色、Bot を止めている受信箱項目の数）、shared task の一覧。Bot をクリックすると選択 |
-| 中央の上 | 選択中の Bot の状態とモデル、Start / Stop / Reload / Cancel |
-| 中央 | タイムライン。指示、モデルの思考の先頭、返答、ツール呼び出し、ツールの結果（12 行まで）、Supersede されたエントリを表示。実行中の出力は末尾に流れる |
-| 中央の下 | 入力欄。Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る |
-| 右 | 受信箱。承認項目は Approve / Edit…（引数の JSON を書き換えて承認）/ Deny…（理由付き）、質問と提案は Reply…、成果物は Review diff / Reply…、全項目に Dismiss |
-| diff レビュー | 行をクリックしてコメントを書き、Request changes で要約を付けて差し戻す |
+| サイドバー | 接続できないときの表示、あなた待ちの一覧（クリックでその Bot を開く）、Bot 一覧（状態の点。実行中は明滅、判断待ちは琥珀、エラーは赤）、共有タスク |
+| 列の上 | Bot の名前と状態、モデル。状態に応じて Interrupt / Start / Stop container と Reload settings |
+| タイムライン | 指示、返答、ツール呼び出しと結果の組。思考は 1 行目だけ表示し、クリックで全文。ツールの出力は 4 行まで表示し、残りはクリックで展開。Supersede された出力と要約済みの部分は短い注記になる。実行中の出力は末尾に流れる |
+| 判断の帯 | 選択中の Bot が人間を待っていると、入力欄の直上に琥珀色の帯で出る。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Review changes、ステップ上限での Continue / Stop here、Dismiss |
+| 入力欄 | Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る |
+| diff レビュー | 行をクリックしてその行にコメントし、全体の要約を添えて Request changes で差し戻す |
 
 Linux では Vulkan（GPU 描画の API）を使います。GPU のドライバが無い環境では、Mesa のソフトウェア実装 lavapipe を指定すると CPU で描画できます。WSL2 で動作を確認したときは次の指定を使いました。
 
@@ -215,7 +215,7 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
   botness-desktop
 ```
 
-等幅の表示には、Linux では fontconfig が `monospace` に割り当てているフォント、Windows では Consolas を使います。
+書体は IBM Plex Sans と IBM Plex Mono（SIL Open Font License、`crates/botness-desktop/assets/fonts/`）を実行ファイルに埋め込んでいるので、Linux と Windows で同じ見た目になります。日本語などの Plex に無い文字は OS のフォントで表示します。差し色の琥珀は、人間の判断を待っている箇所にだけ使っています。
 
 ### Windows 版
 

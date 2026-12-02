@@ -163,10 +163,9 @@ async fn run() -> Result<()> {
             _ = &mut shutdown => break,
         }
     }
+    // wake を cancel すると「人間による中断」として記録されてしまうので、何もせずに終わる。
+    // 実行中のタスクは tasks に running のまま残り、次回の起動時にクラッシュ復帰と同じ手順で再開する
     eprintln!("botnessd: shutting down (containers keep running; work resumes on next start)");
-    for s in d.slots.lock().unwrap().values() {
-        s.cancel.lock().unwrap().cancel();
-    }
     let _ = std::fs::remove_file(home.daemon_sock());
     Ok(())
 }

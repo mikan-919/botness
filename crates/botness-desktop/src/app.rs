@@ -1,33 +1,66 @@
-//! メイン画面。左: Bot と shared task、中央: タイムライン（または diff レビュー）と入力欄、右: 受信箱。
+//! メイン画面。左のサイドバー（あなた待ち・Bot・共有タスク）と、右の会話の列（タイムライン、
+//! 判断待ちの帯、入力欄）の 2 列。差し色の琥珀は「人間の判断待ち」にだけ使う。
 
 use crate::bridge::Incoming;
 use crate::model::{Conn, Model, Row};
-use botness_client::{item_detail, parse_diff, request_id, short, superseded_reason, DiffLine};
+use botness_client::{parse_diff, request_id, short, superseded_reason, DiffLine};
 use botness_protocol::{BotItemSummary, BotStatus, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_component::{h_flex, v_flex, ActiveTheme};
 use serde_json::Value;
+use std::collections::HashSet;
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-const TOOL_LINES: usize = 12;
+/// 色。地はグラファイト、文字は陶器色、琥珀は判断待ちだけ
+pub mod pal {
+    pub const BG: u32 = 0x1A1C20;
+    pub const SIDEBAR: u32 = 0x16181B;
+    pub const SURFACE: u32 = 0x212429;
+    pub const HOVER: u32 = 0x24272C;
+    pub const LINE: u32 = 0x2C3036;
+    pub const TEXT: u32 = 0xE8E4DD;
+    pub const MUTED: u32 = 0x8B9098;
+    pub const FAINT: u32 = 0x5D626A;
+    pub const AMBER: u32 = 0xE2A54A;
+    pub const AMBER_BG: u32 = 0x262117;
+    pub const ROSE: u32 = 0xD7727C;
+    pub const ADD_BG: u32 = 0x1D2620;
+    pub const DEL_BG: u32 = 0x2A1E21;
+}
 
-/// 受信箱の項目やレビューで、入力欄に何を書いているか
+pub fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+/// 本文の列の最大幅（1 行が長くなりすぎないように）
+const COLUMN: f32 = 820.;
+/// 通し番号の溝と間隔の幅。見出し・判断の帯・入力欄を本文の左端にそろえる
+const GUTTER: f32 = 44.;
+/// 本文の列（最大 COLUMN 幅）を中央に置く。子の幅が決まるので長い文も折り返す
+fn centered(child: impl IntoElement) -> Div {
+    h_flex().w_full().justify_center().child(div().w_full().max_w(px(COLUMN)).min_w_0().child(child))
+}
+
+/// ツールの出力を畳んだときに見せる行数
+const OUTPUT_LINES: usize = 4;
+
+/// 判断の帯やレビューで、入力欄に何を書いているか
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Reply(String),
     Deny(String),
     Edit(String),
     Comment { path: String, line: usize },
-    ChangesSummary,
 }
 
 pub struct Review {
     pub item_id: String,
+    pub title: String,
     pub lines: Vec<DiffLine>,
     pub comments: Vec<DiffLineComment>,
 }
@@ -39,29 +72,91 @@ pub struct BotnessApp {
     rows: Vec<Row>,
     prompt: Entity<InputState>,
     action_input: Entity<InputState>,
+    summary_input: Entity<InputState>,
     action: Option<Action>,
     review: Option<Review>,
+    /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
+    expanded: HashSet<String>,
+    /// 入力欄の placeholder を合わせた Bot
+    placeholder_for: Option<String>,
     _subs: Vec<Subscription>,
 }
 
-fn status_color(s: BotStatus, cx: &App) -> Hsla {
-    let t = cx.theme();
+#[derive(Clone, Copy)]
+enum Kind {
+    Primary,
+    Quiet,
+    Danger,
+}
+
+/// 文字だけの控えめなボタン。主操作だけ琥珀で塗る
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
+    let base = div().id(id).px_3().py_1().rounded(px(6.)).text_sm().cursor_pointer().whitespace_nowrap();
+    match kind {
+        Kind::Primary => base.bg(c(pal::AMBER)).text_color(c(pal::BG)).font_weight(FontWeight::MEDIUM).hover(|s| s.opacity(0.88)),
+        Kind::Quiet => base.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))),
+        Kind::Danger => base.text_color(c(pal::ROSE)).hover(|s| s.bg(c(pal::DEL_BG))),
+    }
+    .child(label.into())
+}
+
+/// 状態の点。実行中だけゆっくり明滅する
+fn status_dot(id: impl Into<ElementId>, s: BotStatus) -> AnyElement {
+    let dot = div().size(px(7.)).rounded_full().flex_none();
     match s {
-        BotStatus::Idle => t.success,
-        BotStatus::Running => t.info,
-        BotStatus::WaitingItem => t.warning,
-        BotStatus::Error => t.danger,
-        BotStatus::Stopped => t.muted_foreground,
+        BotStatus::Running => dot
+            .bg(c(pal::TEXT))
+            .with_animation(id, Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.25, 1.0)), |d, t| d.opacity(t))
+            .into_any_element(),
+        BotStatus::WaitingItem => dot.bg(c(pal::AMBER)).into_any_element(),
+        BotStatus::Error => dot.bg(c(pal::ROSE)).into_any_element(),
+        BotStatus::Idle => dot.bg(c(pal::FAINT)).into_any_element(),
+        BotStatus::Stopped => dot.border_1().border_color(c(pal::FAINT)).into_any_element(),
     }
 }
 
-fn kind_color(kind: &str, cx: &App) -> Hsla {
-    let t = cx.theme();
-    match kind {
-        "approval" => t.warning,
-        "ask" => t.magenta,
-        "deliverable" => t.success,
-        _ => t.info,
+fn status_word(s: BotStatus) -> &'static str {
+    match s {
+        BotStatus::Running => "Working",
+        BotStatus::WaitingItem => "Waiting on you",
+        BotStatus::Error => "Stopped on an error",
+        BotStatus::Idle => "Idle",
+        BotStatus::Stopped => "Container stopped",
+    }
+}
+
+/// Supersede の理由を人の言葉に
+fn cleared_reason(r: &str) -> &'static str {
+    match r {
+        "re_read" => "Output cleared from context: the file was read again later",
+        "mutated" => "Output cleared from context: the file changed afterwards",
+        "ttl_expired" => "Output trimmed from context after a few turns",
+        "task_completed" => "Unloaded from context when the task finished",
+        _ => "Cleared from context",
+    }
+}
+
+fn source_label(source: &str) -> &'static str {
+    match source {
+        "mention" => "Mention",
+        "schedule" => "Scheduled",
+        "shared_task" => "Shared task",
+        "deliverable_changes" => "Changes requested",
+        _ => "You",
+    }
+}
+
+/// ツール呼び出しで一番知りたい引数（パス、コマンド、名前など）
+fn key_arg(args: &Value) -> String {
+    for k in ["path", "cmd", "name", "query", "prompt", "task_id", "target_bot", "title", "content"] {
+        if let Some(v) = args[k].as_str() {
+            return short(v, 140);
+        }
+    }
+    match args {
+        Value::String(s) => short(s, 140),
+        Value::Object(m) if m.is_empty() => String::new(),
+        v => short(&v.to_string(), 140),
     }
 }
 
@@ -72,8 +167,9 @@ impl BotnessApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Message the selected bot (Enter to send, /group @bot … for a group message)"));
+        let prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Message a bot"));
         let action_input = cx.new(|cx| InputState::new(window, cx));
+        let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder("What should change overall? (optional)"));
         let subs = vec![
             cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -83,6 +179,11 @@ impl BotnessApp {
             cx.subscribe_in(&action_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.submit_action(window, cx);
+                }
+            }),
+            cx.subscribe_in(&summary_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.request_changes(window, cx);
                 }
             }),
         ];
@@ -96,11 +197,14 @@ impl BotnessApp {
         .detach();
         // Supersede で書き換わったタイムラインはまとめて取り直す
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+            cx.background_executor().timer(Duration::from_millis(500)).await;
             if this
-                .update(cx, |this, _| {
+                .update(cx, |this, cx| {
                     for m in this.model.take_refetch() {
                         this.send(m);
+                    }
+                    if this.model.expire_status(Duration::from_secs(6)) {
+                        cx.notify();
                     }
                 })
                 .is_err()
@@ -116,8 +220,11 @@ impl BotnessApp {
             rows: vec![],
             prompt,
             action_input,
+            summary_input,
             action: None,
             review: None,
+            expanded: HashSet::new(),
+            placeholder_for: None,
             _subs: subs,
         }
     }
@@ -130,12 +237,9 @@ impl BotnessApp {
         match msg {
             Incoming::Connected => {
                 self.model.conn = Conn::Connected;
-                self.model.status = "connected to botnessd".into();
+                self.model.status.clear();
             }
-            Incoming::Disconnected(why) => {
-                self.model.status = format!("botnessd: {why}");
-                self.model.conn = Conn::Disconnected(why);
-            }
+            Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
             Incoming::Event(ev) => {
                 for m in self.model.apply(ev) {
                     self.send(m);
@@ -150,30 +254,39 @@ impl BotnessApp {
     fn sync_rows(&mut self) {
         let new = self.model.rows();
         let touched = std::mem::take(&mut self.model.touched);
-        if new == self.rows && !touched {
-            if new.last() == Some(&Row::Live) {
-                let n = new.len();
+        if new == self.rows {
+            let n = new.len();
+            if touched {
+                self.list.splice(0..n, n);
+            } else if new.last() == Some(&Row::Live) {
                 self.list.splice(n - 1..n, 1);
             }
             return;
         }
         let old = std::mem::replace(&mut self.rows, new);
         let keep = old.iter().zip(&self.rows).take_while(|(a, b)| a == b && **a != Row::Live).count();
-        let appended_only = keep == old.iter().filter(|r| **r != Row::Live).count() && !old.is_empty();
-        if touched || !appended_only {
+        let appended_only = !old.is_empty() && keep == old.iter().filter(|r| **r != Row::Live).count();
+        if !appended_only {
             self.list.reset(self.rows.len());
+        } else if touched {
+            // 既存の行の中身も変わった（ツールの結果が届いた）ので全体を測り直す
+            self.list.splice(0..old.len(), self.rows.len());
         } else {
             self.list.splice(keep..old.len(), self.rows.len() - keep);
         }
     }
 
-    fn select_bot(&mut self, id: String, cx: &mut Context<Self>) {
-        for m in self.model.select(&id) {
-            self.send(m);
+    fn select_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.selected.as_deref() != Some(id.as_str()) {
+            for m in self.model.select(&id) {
+                self.send(m);
+            }
+            self.review = None;
+            self.action = None;
+            self.expanded.clear();
+            self.sync_rows();
         }
-        self.review = None;
-        self.action = None;
-        self.sync_rows();
+        let _ = window;
         cx.notify();
     }
 
@@ -187,8 +300,6 @@ impl BotnessApp {
         } else if let Some(bot) = self.model.selected.clone() {
             self.send(TuiToDaemon::SendPrompt { bot_id: bot, request_id: request_id(), content: text });
         } else {
-            self.model.status = "no bot selected".into();
-            cx.notify();
             return;
         }
         self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
@@ -197,11 +308,10 @@ impl BotnessApp {
 
     fn start_action(&mut self, action: Action, prefill: String, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = match &action {
-            Action::Reply(_) => "Reply to the bot".to_string(),
-            Action::Deny(_) => "Reason (optional)".into(),
-            Action::Edit(_) => "Edited arguments as JSON".into(),
-            Action::Comment { path, line } => format!("Comment on {path}:{line}"),
-            Action::ChangesSummary => "Summary of the requested changes".into(),
+            Action::Reply(_) => "Write a reply".to_string(),
+            Action::Deny(_) => "Why not? The bot sees this (optional)".into(),
+            Action::Edit(_) => "Arguments as JSON".into(),
+            Action::Comment { path, line } => format!("Comment on {path}, line {line}"),
         };
         self.action_input.update(cx, |s, cx| {
             s.set_placeholder(placeholder, window, cx);
@@ -209,11 +319,6 @@ impl BotnessApp {
         });
         self.action = Some(action);
         window.focus(&self.action_input.focus_handle(cx));
-        cx.notify();
-    }
-
-    fn cancel_action(&mut self, cx: &mut Context<Self>) {
-        self.action = None;
         cx.notify();
     }
 
@@ -227,12 +332,17 @@ impl BotnessApp {
         let Some(action) = self.action.clone() else { return };
         let text = self.action_input.read(cx).value().to_string();
         match action {
-            Action::Reply(id) => self.resolve(id, ItemDecision::Reply { message: text }, cx),
+            Action::Reply(id) => {
+                if text.trim().is_empty() {
+                    return;
+                }
+                self.resolve(id, ItemDecision::Reply { message: text }, cx)
+            }
             Action::Deny(id) => self.resolve(id, ItemDecision::Deny { reason: (!text.trim().is_empty()).then_some(text) }, cx),
             Action::Edit(id) => match serde_json::from_str::<Value>(&text) {
                 Ok(args_json) => self.resolve(id, ItemDecision::EditAndApprove { args_json }, cx),
                 Err(e) => {
-                    self.model.status = format!("invalid JSON: {e}");
+                    self.model.set_status(format!("Those arguments are not valid JSON: {e}"));
                     cx.notify();
                     return;
                 }
@@ -246,305 +356,387 @@ impl BotnessApp {
                 }
                 self.action = None;
             }
-            Action::ChangesSummary => {
-                if let Some(r) = self.review.take() {
-                    self.resolve(r.item_id, ItemDecision::RequestChanges { line_comments: r.comments, summary: (!text.trim().is_empty()).then_some(text) }, cx);
-                }
-            }
         }
         self.action_input.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
+    fn request_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.summary_input.read(cx).value().trim().to_string();
+        if let Some(r) = self.review.take() {
+            if r.comments.is_empty() && text.is_empty() {
+                self.model.set_status("Add a comment on a line or a summary before requesting changes.".into());
+                self.review = Some(r);
+                cx.notify();
+                return;
+            }
+            self.resolve(r.item_id, ItemDecision::RequestChanges { line_comments: r.comments, summary: (!text.is_empty()).then_some(text) }, cx);
+            self.summary_input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    fn toggle(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        let n = self.rows.len();
+        self.list.splice(0..n, n);
+        cx.notify();
+    }
+
     // ------------------------------------------------------------------
-    // 描画
+    // サイドバー
     // ------------------------------------------------------------------
 
+    fn section(title: &'static str) -> Div {
+        div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let (dot, conn) = match &self.model.conn {
-            Conn::Connected => (t.success, "connected".to_string()),
-            Conn::Connecting => (t.warning, "connecting…".to_string()),
-            Conn::Disconnected(_) => (t.danger, "disconnected, retrying…".to_string()),
-        };
         let selected = self.model.selected.clone();
+        let waiting = self.model.items.iter().enumerate().map(|(ix, i)| {
+            let bot = i.bot_id.clone();
+            v_flex()
+                .id(("waiting", ix))
+                .mx_2()
+                .px_2()
+                .py_1p5()
+                .gap_0p5()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::HOVER)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().size(px(6.)).rounded_full().flex_none().bg(c(pal::AMBER)))
+                        .child(div().text_sm().truncate().child(i.title.clone())),
+                )
+                .child(div().pl(px(14.)).text_xs().text_color(c(pal::MUTED)).child(format!("from {}", i.bot_id)))
+                .on_click(cx.listener(move |this, _, window, cx| this.select_bot(bot.clone(), window, cx)))
+        });
         let bots = self.model.bots.iter().enumerate().map(|(ix, b)| {
             let id = b.bot_id.clone();
             let is_sel = selected.as_deref() == Some(id.as_str());
             h_flex()
                 .id(("bot", ix))
-                .gap_2()
-                .px_3()
+                .mx_2()
+                .px_2()
                 .py_1p5()
-                .rounded_md()
+                .gap_2p5()
+                .rounded(px(6.))
                 .cursor_pointer()
-                .when(is_sel, |d| d.bg(cx.theme().list_active))
-                .hover(|d| d.bg(cx.theme().list_hover))
-                .child(div().size_2().rounded_full().bg(status_color(b.status, cx)))
-                .child(div().flex_1().child(b.bot_id.clone()))
-                .when(b.open_blocking_items > 0, |d| {
-                    d.child(
-                        div()
-                            .px_1p5()
-                            .rounded_md()
-                            .text_xs()
-                            .bg(cx.theme().warning)
-                            .text_color(cx.theme().warning_foreground)
-                            .child(format!("{}", b.open_blocking_items)),
-                    )
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.select_bot(id.clone(), cx)))
+                .when(is_sel, |d| d.bg(c(pal::SURFACE)))
+                .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
+                .child(status_dot(("dot", ix), b.status))
+                .child(div().flex_1().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(b.bot_id.clone()))
+                .when(b.open_blocking_items > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(format!("{}", b.open_blocking_items))))
+                .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
         });
-        let tasks = self.model.tasks.iter().rev().take(30).map(|t| {
-            let color = match t.status.as_str() {
-                "done" => cx.theme().success,
-                "failed" => cx.theme().danger,
-                "claimed" => cx.theme().info,
-                _ => cx.theme().muted_foreground,
+        let tasks = self.model.tasks.iter().rev().take(12).map(|t| {
+            let state = match t.status.as_str() {
+                "done" => "done",
+                "failed" => "failed",
+                "claimed" => "in progress",
+                _ => "queued",
             };
-            v_flex()
-                .px_3()
-                .py_1()
-                .child(h_flex().gap_1().text_xs().child(div().text_color(color).child(t.status.clone())).child(format!("→ @{}", t.target_bot)))
-                .child(div().text_sm().child(short(&t.scope, 40)))
-        });
-        v_flex()
-            .w(px(240.))
-            .h_full()
-            .border_r_1()
-            .border_color(t.border)
-            .bg(t.sidebar)
-            .child(
-                v_flex()
-                    .px_3()
-                    .py_3()
-                    .gap_1()
-                    .child(div().text_lg().font_weight(FontWeight::BOLD).child("botness"))
-                    .child(h_flex().gap_1p5().text_xs().text_color(t.muted_foreground).child(div().size_2().rounded_full().bg(dot)).child(conn)),
+            v_flex().px_4().py_1().child(div().text_sm().text_color(c(pal::MUTED)).truncate().child(t.scope.clone())).child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(c(pal::FAINT))
+                    .child(t.target_bot.clone())
+                    .child(div().text_color(if t.status == "failed" { c(pal::ROSE) } else { c(pal::FAINT) }).child(state)),
             )
-            .child(div().px_3().pt_2().text_xs().text_color(t.muted_foreground).child("BOTS"))
-            .child(v_flex().px_1().gap_0p5().children(bots))
-            .child(div().px_3().pt_4().text_xs().text_color(t.muted_foreground).child("SHARED TASKS"))
-            .child(div().flex_1().min_h_0().child(v_flex().children(tasks).overflow_y_scrollbar()))
+        });
+        let conn = match &self.model.conn {
+            Conn::Connected => None,
+            Conn::Connecting => Some("Connecting to botnessd…".to_string()),
+            Conn::Disconnected(_) => Some("Can't reach botnessd. Retrying every 2 seconds.".to_string()),
+        };
+        v_flex()
+            .w(px(232.))
+            .h_full()
+            .flex_none()
+            .bg(c(pal::SIDEBAR))
+            .border_r_1()
+            .border_color(c(pal::LINE))
+            .child(div().px_4().pt_5().pb_1().text_lg().font_weight(FontWeight::SEMIBOLD).child("botness"))
+            .when_some(conn, |d, msg| d.child(div().px_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_flex()
+                        .pb_4()
+                        .when(!self.model.items.is_empty(), |d| d.child(Self::section("Waiting on you")).children(waiting))
+                        .child(Self::section("Bots"))
+                        .children(bots)
+                        .when(!self.model.tasks.is_empty(), |d| d.child(Self::section("Shared work")).children(tasks))
+                        .overflow_y_scrollbar(),
+                ),
+            )
+            .when(!self.model.status.is_empty(), |d| {
+                d.child(div().px_4().py_3().border_t_1().border_color(c(pal::LINE)).text_xs().text_color(c(pal::MUTED)).child(self.model.status.clone()))
+            })
     }
 
+    // ------------------------------------------------------------------
+    // 会話の列
+    // ------------------------------------------------------------------
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let bot = self.model.selected_bot().cloned();
-        let id = bot.as_ref().map(|b| b.bot_id.clone()).unwrap_or_default();
-        let control = |label: &'static str, msg: fn(String) -> TuiToDaemon| {
+        let Some(b) = self.model.selected_bot().cloned() else {
+            let msg = match self.model.conn {
+                Conn::Connected if self.model.bots.is_empty() => "No bots yet. Add a folder under ~/.botness/bots/ and reload.",
+                Conn::Connected => "Pick a bot on the left to see what it is doing.",
+                _ => "Waiting for botnessd. Start it with `botnessd` and this window connects on its own.",
+            };
+            return h_flex().px_8().pl(px(32. + GUTTER)).pt_8().pb_4().child(div().text_color(c(pal::MUTED)).child(msg));
+        };
+        let id = b.bot_id.clone();
+        let act = |key: &'static str, label: &'static str, msg: fn(String) -> TuiToDaemon| {
             let id = id.clone();
-            Button::new(label).label(label).small().ghost().on_click(cx.listener(move |this, _, _, cx| {
+            button(key, label, Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
                 this.send(msg(id.clone()));
                 cx.notify();
             }))
         };
+        let status_color = match b.status {
+            BotStatus::WaitingItem => c(pal::AMBER),
+            BotStatus::Error => c(pal::ROSE),
+            BotStatus::Running => c(pal::TEXT),
+            _ => c(pal::MUTED),
+        };
         h_flex()
-            .px_4()
-            .py_2()
-            .gap_3()
+            .px_8()
+            .pl(px(32. + GUTTER))
+            .pt_8()
+            .pb_5()
+            .gap_4()
+            .items_end()
             .border_b_1()
-            .border_color(t.border)
-            .child(match &bot {
-                Some(b) => h_flex()
-                    .gap_2()
-                    .child(div().size_2p5().rounded_full().bg(status_color(b.status, cx)))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("@{}", b.bot_id)))
-                    .child(div().text_sm().text_color(t.muted_foreground).child(format!("{} · {}", b.status.as_str(), b.model_id))),
-                None => h_flex().child("no bot selected"),
-            })
-            .child(div().flex_1())
-            .when(bot.is_some(), |d| {
-                d.child(control("Start", |b| TuiToDaemon::StartBot { bot_id: b }))
-                    .child(control("Stop", |b| TuiToDaemon::StopBot { bot_id: b }))
-                    .child(control("Reload", |b| TuiToDaemon::ReloadBot { bot_id: b }))
-                    .child(control("Cancel", |b| TuiToDaemon::CancelBot { bot_id: b }))
-            })
+            .border_color(c(pal::LINE))
+            .child(
+                v_flex().flex_1().gap_1().child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(b.bot_id.clone())).child(
+                    h_flex()
+                        .gap_3()
+                        .text_sm()
+                        .child(div().text_color(status_color).child(status_word(b.status)))
+                        .child(div().text_color(c(pal::FAINT)).child(b.model_id.clone())),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .when(b.status == BotStatus::Running, |d| d.child(act("interrupt", "Interrupt", |b| TuiToDaemon::CancelBot { bot_id: b })))
+                    .when(matches!(b.status, BotStatus::Stopped | BotStatus::Error), |d| {
+                        d.child(act("start", "Start", |b| TuiToDaemon::StartBot { bot_id: b }))
+                    })
+                    .when(!matches!(b.status, BotStatus::Stopped), |d| d.child(act("stop", "Stop container", |b| TuiToDaemon::StopBot { bot_id: b })))
+                    .child(act("reload", "Reload settings", |b| TuiToDaemon::ReloadBot { bot_id: b })),
+            )
     }
 
-    fn render_entry(&self, e: &TimelineEntry, cx: &App) -> AnyElement {
-        let t = cx.theme().clone();
-        let mono = |s: String| div().font_family(cx.theme().mono_font_family.clone()).text_sm().child(s);
-        if let Some(reason) = superseded_reason(e) {
-            let label = if reason == "compacted" { format!("#{} compacted", e.seq) } else { format!("#{} superseded: {reason}", e.seq) };
-            return div().px_4().py_0p5().text_xs().italic().text_color(t.muted_foreground).child(label).into_any_element();
-        }
+    /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
+    fn turn(seq: Option<u64>, who: impl IntoElement, body: impl IntoElement) -> Div {
+        h_flex()
+            .items_start()
+            .px_8()
+            .py_2p5()
+            .gap_4()
+            .child(
+                div().w(px(28.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().child(seq.map(|s| s.to_string()).unwrap_or_default()),
+            )
+            .child(v_flex().flex_1().min_w_0().gap_1().child(who).child(body))
+    }
+
+    fn render_call(&self, call: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let id = call["id"].as_str().unwrap_or("").to_string();
+        let name = call["name"].as_str().unwrap_or("").to_string();
+        let args = match &call["arguments"] {
+            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
+            v => v.clone(),
+        };
+        let mono = cx.theme().mono_font_family.clone();
+        let head = h_flex()
+            .gap_2()
+            .min_w_0()
+            .child(div().flex_none().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(name.clone()))
+            .child(div().min_w_0().truncate().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(key_arg(&args)));
+        let result = self.model.result_for(&id).cloned();
+        let waiting = self.model.selected_bot().is_some_and(|b| b.status == BotStatus::WaitingItem);
+        let body: AnyElement = match result {
+            None if waiting => div().text_xs().text_color(c(pal::AMBER)).child("Waiting for your decision below").into_any_element(),
+            None => div()
+                .text_xs()
+                .text_color(c(pal::FAINT))
+                .child("Running")
+                .with_animation(
+                    SharedString::from(format!("run-{id}")),
+                    Animation::new(Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.35, 1.0)),
+                    |d, t| d.opacity(t),
+                )
+                .into_any_element(),
+            Some(r) => match superseded_reason(&r) {
+                Some(reason) => div().text_xs().italic().text_color(c(pal::FAINT)).child(cleared_reason(&reason)).into_any_element(),
+                None => {
+                    let content = r.payload["content"].as_str().unwrap_or("").trim_end().to_string();
+                    let err = r.payload["is_error"].as_bool() == Some(true);
+                    let lines: Vec<&str> = content.lines().collect();
+                    let open = self.expanded.contains(&id);
+                    let shown = if open { lines.len() } else { OUTPUT_LINES.min(lines.len()) };
+                    let text = lines[..shown].join("\n");
+                    let more = lines.len().saturating_sub(OUTPUT_LINES);
+                    let key = id.clone();
+                    v_flex()
+                        .pl_3()
+                        .border_l_1()
+                        .border_color(if err { c(pal::ROSE) } else { c(pal::LINE) })
+                        .child(
+                            div()
+                                .font_family(mono)
+                                .text_xs()
+                                .line_height(relative(1.55))
+                                .text_color(if err { c(pal::ROSE) } else { c(pal::MUTED) })
+                                .child(text),
+                        )
+                        .when(more > 0, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("more-{id}")))
+                                    .pt_1()
+                                    .text_xs()
+                                    .text_color(c(pal::FAINT))
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(c(pal::TEXT)))
+                                    .child(if open { "Show less".to_string() } else { format!("Show {more} more lines") })
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
+                            )
+                        })
+                        .into_any_element()
+                }
+            },
+        };
+        v_flex().gap_1().pt_1().child(head).child(body).into_any_element()
+    }
+
+    fn render_entry(&self, e: &TimelineEntry, cx: &mut Context<Self>) -> AnyElement {
+        let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
         match e.role.as_str() {
             "user" => {
-                let source = e.payload["source"].as_str().unwrap_or("user");
                 let text = e.payload["text"].as_str().unwrap_or("").to_string();
-                let compacted = e.payload.get("after_seq").is_some();
-                v_flex()
-                    .mx_4()
-                    .my_1()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_l_2()
-                    .border_color(if compacted { t.muted_foreground } else { t.primary })
-                    .bg(t.secondary)
-                    .child(div().text_xs().text_color(t.muted_foreground).child(format!("#{} {}", e.seq, if compacted { "summary" } else { source })))
-                    .child(text)
-                    .into_any_element()
+                if e.payload.get("after_seq").is_some() {
+                    // 要約: 区切り線の上に小さく。クリックで中身を開く
+                    let summary = text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
+                    let key = format!("summary-{}", e.seq);
+                    let open = self.expanded.contains(&key);
+                    return v_flex()
+                        .px_8()
+                        .py_3()
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(key.clone()))
+                                .gap_3()
+                                .cursor_pointer()
+                                .child(div().flex_1().h(px(1.)).bg(c(pal::LINE)))
+                                .child(div().text_xs().text_color(c(pal::FAINT)).hover(|s| s.text_color(c(pal::TEXT))).child(if open {
+                                    "Hide summary"
+                                } else {
+                                    "Earlier turns were summarized"
+                                }))
+                                .child(div().flex_1().h(px(1.)).bg(c(pal::LINE)))
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
+                        )
+                        .when(open, |d| d.child(div().pt_3().pl(px(44.)).text_sm().text_color(c(pal::MUTED)).child(summary)))
+                        .into_any_element();
+                }
+                let source = e.payload["source"].as_str().unwrap_or("user");
+                Self::turn(Some(e.seq), label(source_label(source).into()), div().text_color(c(pal::TEXT)).child(text)).into_any_element()
             }
             "assistant" => {
-                let text = e.payload["text"].as_str().unwrap_or("").to_string();
+                let bot = self.model.selected.clone().unwrap_or_default();
+                let text = e.payload["text"].as_str().unwrap_or("").trim().to_string();
                 let thinking = e.payload["thinking"].as_str().unwrap_or("").trim().to_string();
-                let calls: Vec<String> = e.payload["tool_calls"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|c| {
-                        let args = match &c["arguments"] {
-                            Value::String(s) => s.clone(),
-                            v => v.to_string(),
-                        };
-                        format!("→ {}({})", c["name"].as_str().unwrap_or(""), short(&args, 220))
+                let calls: Vec<Value> = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
+                let key = format!("think-{}", e.seq);
+                let open = self.expanded.contains(&key);
+                let body = v_flex()
+                    .gap_2()
+                    .when(!thinking.is_empty(), |d| {
+                        let key = key.clone();
+                        d.child(
+                            div()
+                                .id(SharedString::from(key.clone()))
+                                .text_sm()
+                                .italic()
+                                .text_color(c(pal::FAINT))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(c(pal::MUTED)))
+                                .when(!open, |d| d.truncate())
+                                .child(if open { thinking.clone() } else { thinking.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string() })
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
+                        )
                     })
-                    .collect();
-                v_flex()
-                    .px_4()
-                    .py_1()
-                    .gap_1()
-                    .when(!thinking.is_empty(), |d| d.child(div().text_xs().italic().text_color(t.muted_foreground).child(short(&thinking, 200))))
-                    .when(!text.is_empty(), |d| d.child(text))
-                    .children(calls.into_iter().map(|c| mono(c).text_color(t.warning)))
-                    .into_any_element()
+                    .when(!text.is_empty(), |d| d.child(div().text_color(c(pal::TEXT)).child(text)))
+                    .children(calls.iter().map(|call| self.render_call(call, cx)));
+                Self::turn(Some(e.seq), label(bot), body).into_any_element()
             }
-            _ => {
-                let content = e.payload["content"].as_str().unwrap_or("");
-                let err = e.payload["is_error"].as_bool() == Some(true);
-                let lines: Vec<&str> = content.lines().collect();
-                let mut body = lines.iter().take(TOOL_LINES).copied().collect::<Vec<_>>().join("\n");
-                if lines.len() > TOOL_LINES {
-                    body.push_str(&format!("\n… {} more lines", lines.len() - TOOL_LINES));
-                }
-                div()
-                    .mx_4()
-                    .px_3()
-                    .py_1p5()
-                    .rounded_md()
-                    .bg(t.muted)
-                    .text_color(if err { t.danger } else { t.muted_foreground })
-                    .child(mono(format!("#{} {}", e.seq, body)))
-                    .into_any_element()
-            }
+            _ => div().into_any_element(),
         }
     }
 
     fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        match self.rows.get(ix) {
-            Some(Row::Entry(seq)) => match self.model.entry(*seq) {
-                Some(e) => self.render_entry(e, cx),
+        let row = match self.rows.get(ix) {
+            Some(Row::Entry(seq)) => match self.model.entry(*seq).cloned() {
+                Some(e) => self.render_entry(&e, cx),
                 None => div().into_any_element(),
             },
             Some(Row::Live) => {
-                let live = self.model.selected.as_ref().and_then(|b| self.model.live.get(b)).cloned().unwrap_or_default();
-                let tail: Vec<&str> = live.lines().rev().take(40).collect::<Vec<_>>().into_iter().rev().collect();
-                div()
-                    .px_4()
-                    .py_1()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_sm()
-                    .text_color(cx.theme().success)
-                    .child(tail.join("\n"))
-                    .into_any_element()
+                let bot = self.model.selected.clone().unwrap_or_default();
+                let live = self.model.live.get(&bot).cloned().unwrap_or_default();
+                let tail: Vec<&str> = live.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
+                let caret = div().w(px(7.)).h(px(15.)).flex_none().bg(c(pal::TEXT)).with_animation(
+                    "caret",
+                    Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 0.9)),
+                    |d, t| d.opacity(t),
+                );
+                Self::turn(
+                    None,
+                    div().text_xs().text_color(c(pal::FAINT)).child(bot),
+                    h_flex().items_end().gap_1().child(div().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret),
+                )
+                .into_any_element()
             }
             None => div().into_any_element(),
-        }
+        };
+        centered(row).into_any_element()
     }
 
-    fn render_review(&self, review: &Review, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let current = match &self.action {
-            Some(Action::Comment { path, line }) => Some((path.clone(), *line)),
+    /// 判断待ちの帯（選択中の Bot の項目だけ、入力欄の直上に出す）
+    fn render_decision(&self, ix: usize, i: &BotItemSummary, cx: &mut Context<Self>) -> AnyElement {
+        let id = i.item_id.clone();
+        let p = &i.payload_json;
+        let tool = p["tool_name"].as_str().map(String::from);
+        let is_fuse = i.kind == "ask" && tool.is_none() && i.blocks_bot && p["question"].as_str().is_some_and(|q| q.contains("steps"));
+        let mono = cx.theme().mono_font_family.clone();
+        let (lead, main): (String, String) = match i.kind.as_str() {
+            "approval" if tool.as_deref() == Some("propose_soul_edit") => {
+                (format!("{} wants to change its role (SOUL.md)", i.bot_id), p["args"]["reason"].as_str().unwrap_or("").to_string())
+            }
+            "approval" => (format!("{} wants to run", i.bot_id), tool.clone().unwrap_or_default()),
+            "ask" if is_fuse => (format!("{} paused after many steps", i.bot_id), p["question"].as_str().unwrap_or("").to_string()),
+            "ask" => (format!("{} asks", i.bot_id), p["question"].as_str().unwrap_or(&i.title).to_string()),
+            "deliverable" => (format!("{} submitted work for review", i.bot_id), i.title.clone()),
+            _ => (format!("{} suggests", i.bot_id), i.title.clone()),
+        };
+        let detail: Option<String> = match i.kind.as_str() {
+            "approval" => p.get("args").filter(|a| a.as_object().is_some_and(|o| !o.is_empty())).map(|a| {
+                let s = serde_json::to_string_pretty(a).unwrap_or_default();
+                s.lines().take(8).collect::<Vec<_>>().join("\n")
+            }),
+            "deliverable" => p["summary"].as_str().map(String::from),
+            "suggestion" => p["body"].as_str().map(String::from),
             _ => None,
         };
-        let lines = review.lines.iter().enumerate().map(|(ix, l)| {
-            let color = if l.text.starts_with('+') {
-                t.success
-            } else if l.text.starts_with('-') {
-                t.danger
-            } else if l.text.starts_with("@@") {
-                t.info
-            } else {
-                t.foreground
-            };
-            let commented = l.target.as_ref().is_some_and(|(p, n)| review.comments.iter().any(|c| &c.path == p && c.line == *n));
-            let is_cur = l.target.is_some() && l.target == current;
-            let target = l.target.clone();
-            h_flex()
-                .id(("diff", ix))
-                .px_3()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_sm()
-                .text_color(color)
-                .when(target.is_some(), |d| d.cursor_pointer().hover(|d| d.bg(cx.theme().list_hover)))
-                .when(is_cur, |d| d.bg(cx.theme().list_active))
-                .child(div().w(px(18.)).child(if commented { "✎" } else { "" }))
-                .child(l.text.clone())
-                .when_some(target, |d, (path, line)| {
-                    d.on_click(cx.listener(move |this, _, window, cx| {
-                        let prefill = this
-                            .review
-                            .as_ref()
-                            .and_then(|r| r.comments.iter().find(|c| c.path == path && c.line == line))
-                            .map(|c| c.comment.clone())
-                            .unwrap_or_default();
-                        this.start_action(Action::Comment { path: path.clone(), line }, prefill, window, cx)
-                    }))
-                })
-        });
-        let comments = review.comments.iter().map(|c| div().text_sm().child(format!("✎ {}:{} — {}", c.path, c.line, c.comment)));
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(t.border)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Review {}", review.item_id)))
-                    .child(div().text_sm().text_color(t.muted_foreground).child(format!("{} comments · click a line to comment", review.comments.len())))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("send-changes")
-                            .label("Request changes")
-                            .small()
-                            .primary()
-                            .on_click(cx.listener(|this, _, window, cx| this.start_action(Action::ChangesSummary, String::new(), window, cx))),
-                    )
-                    .child(Button::new("close-review").label("Close").small().ghost().on_click(cx.listener(|this, _, _, cx| {
-                        this.review = None;
-                        this.action = None;
-                        cx.notify();
-                    }))),
-            )
-            .child(div().flex_1().min_h_0().child(v_flex().py_2().children(lines).overflow_y_scrollbar()))
-            .when(!review.comments.is_empty(), |d| d.child(v_flex().px_4().py_2().gap_1().border_t_1().border_color(t.border).children(comments)))
-            .when(matches!(self.action, Some(Action::Comment { .. }) | Some(Action::ChangesSummary)), |d| d.child(self.render_action_bar(cx)))
-    }
-
-    fn render_action_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .px_4()
-            .py_2()
-            .gap_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(div().flex_1().child(Input::new(&self.action_input)))
-            .child(Button::new("action-ok").label("OK").small().primary().on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))))
-            .child(Button::new("action-cancel").label("Cancel").small().ghost().on_click(cx.listener(|this, _, _, cx| this.cancel_action(cx))))
-    }
-
-    fn render_item(&self, ix: usize, i: &BotItemSummary, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let id = i.item_id.clone();
-        let has_diff = i.payload_json["diff"].as_str().is_some_and(|d| !d.is_empty());
         let editing = matches!(&self.action, Some(Action::Reply(x) | Action::Deny(x) | Action::Edit(x)) if *x == id);
-        let btn = |key: &'static str, label: &'static str| Button::new((key, ix)).label(label).xsmall();
-        let mut buttons = h_flex().gap_1().flex_wrap();
         let decide = |d: ItemDecision| {
             let id = id.clone();
             cx.listener(move |this, _, _, cx| this.resolve(id.clone(), d.clone(), cx))
@@ -553,126 +745,209 @@ impl BotnessApp {
             let id = id.clone();
             cx.listener(move |this, _, window, cx| this.start_action(mk(id.clone()), prefill.clone(), window, cx))
         };
-        if i.kind == "approval" {
-            let args = i.payload_json.get("args").map(|a| serde_json::to_string_pretty(a).unwrap_or_default()).unwrap_or_default();
-            buttons = buttons
-                .child(btn("approve", "Approve").primary().on_click(decide(ItemDecision::Approve)))
-                .child(btn("edit", "Edit…").on_click(act(Action::Edit, args)))
-                .child(btn("deny", "Deny…").danger().on_click(act(Action::Deny, String::new())));
-        } else {
-            if has_diff {
-                let diff = i.payload_json["diff"].as_str().unwrap_or("").to_string();
-                let rid = id.clone();
-                buttons = buttons.child(btn("review", "Review diff").primary().on_click(cx.listener(move |this, _, _, cx| {
-                    this.review = Some(Review { item_id: rid.clone(), lines: parse_diff(&diff), comments: vec![] });
-                    this.action = None;
-                    cx.notify();
-                })));
+        let k = |s: &str| SharedString::from(format!("{s}-{ix}"));
+        let mut actions = h_flex().gap_1().flex_wrap();
+        match i.kind.as_str() {
+            "approval" => {
+                let args = p.get("args").map(|a| serde_json::to_string_pretty(a).unwrap_or_default()).unwrap_or_default();
+                actions = actions
+                    .child(button(k("approve"), "Approve", Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("edit"), "Edit arguments", Kind::Quiet).on_click(act(Action::Edit, args)))
+                    .child(button(k("deny"), "Deny", Kind::Danger).on_click(act(Action::Deny, String::new())));
             }
-            buttons = buttons.child(btn("reply", "Reply…").when(i.kind == "ask", |b| b.primary()).on_click(act(Action::Reply, String::new())));
+            "ask" if is_fuse => {
+                actions = actions
+                    .child(button(k("continue"), "Continue", Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("reply"), "Give new instructions", Kind::Quiet).on_click(act(Action::Reply, String::new())))
+                    .child(button(k("stop"), "Stop here", Kind::Danger).on_click(decide(ItemDecision::Deny { reason: None })));
+            }
+            "ask" => actions = actions.child(button(k("reply"), "Reply", Kind::Primary).on_click(act(Action::Reply, String::new()))),
+            "deliverable" => {
+                if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
+                    let (rid, title, diff) = (id.clone(), i.title.clone(), diff.to_string());
+                    actions = actions.child(button(k("review"), "Review changes", Kind::Primary).on_click(cx.listener(move |this, _, _, cx| {
+                        this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![] });
+                        this.action = None;
+                        cx.notify();
+                    })));
+                }
+                actions = actions.child(button(k("reply"), "Reply", Kind::Quiet).on_click(act(Action::Reply, String::new())));
+            }
+            _ => actions = actions.child(button(k("reply"), "Reply", Kind::Quiet).on_click(act(Action::Reply, String::new()))),
         }
-        buttons = buttons.child(btn("dismiss", "Dismiss").ghost().on_click(decide(ItemDecision::Dismiss)));
+        actions = actions.child(button(k("dismiss"), "Dismiss", Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
 
         v_flex()
-            .mx_2()
-            .p_3()
-            .gap_1p5()
-            .rounded_lg()
-            .border_1()
-            .border_color(if editing { t.ring } else { t.border })
-            .bg(t.background)
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .text_xs()
-                    .child(div().px_1p5().rounded_md().bg(kind_color(&i.kind, cx)).text_color(t.background).child(i.kind.clone()))
-                    .child(div().text_color(t.muted_foreground).child(format!("@{}", i.bot_id)))
-                    .when(i.blocks_bot, |d| d.child(div().text_color(t.warning).child("blocking"))),
-            )
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(i.title.clone()))
-            .child(div().text_sm().text_color(t.muted_foreground).child(short(&item_detail(i), 400)))
-            .child(buttons)
+            .ml(px(32. + GUTTER))
+            .mr_8()
+            .mb_3()
+            .p_4()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(c(pal::AMBER_BG))
+            .border_l_2()
+            .border_color(c(pal::AMBER))
+            .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
+            .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
+            .when_some(detail, |d, text| {
+                let is_code = i.kind == "approval";
+                d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
+            })
             .when(editing, |d| {
+                let label = match &self.action {
+                    Some(Action::Deny(_)) => "Deny",
+                    Some(Action::Edit(_)) => "Approve with these arguments",
+                    _ => "Send reply",
+                };
                 d.child(
-                    v_flex().gap_1().child(Input::new(&self.action_input)).child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(("submit", ix))
-                                    .label("Send")
-                                    .xsmall()
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))),
-                            )
-                            .child(Button::new(("cancel", ix)).label("Cancel").xsmall().ghost().on_click(cx.listener(|this, _, _, cx| this.cancel_action(cx)))),
-                    ),
+                    h_flex()
+                        .pt_1()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&self.action_input)))
+                        .child(button(k("submit"), label, Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))))
+                        .child(button(k("cancel"), "Cancel", Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                            this.action = None;
+                            cx.notify();
+                        }))),
                 )
             })
+            .when(!editing, |d| d.child(actions))
+            .into_any_element()
     }
 
-    fn render_inbox(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let items: Vec<AnyElement> = self.model.items.iter().enumerate().map(|(ix, i)| self.render_item(ix, i, cx).into_any_element()).collect();
-        let empty = items.is_empty();
+    fn render_review(&self, r: &Review, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let current = match &self.action {
+            Some(Action::Comment { path, line }) => Some((path.clone(), *line)),
+            _ => None,
+        };
+        let lines =
+            r.lines.iter().enumerate().map(|(ix, l)| {
+                let add = l.text.starts_with('+') && !l.text.starts_with("+++");
+                let del = l.text.starts_with('-') && !l.text.starts_with("---");
+                let meta = l.text.starts_with("@@") || l.text.starts_with("+++") || l.text.starts_with("---") || l.text.starts_with("diff ");
+                let target = l.target.clone();
+                let note = target.as_ref().and_then(|(p, n)| r.comments.iter().find(|c| &c.path == p && c.line == *n)).map(|c| c.comment.clone());
+                let editing_here = target.is_some() && target == current;
+                let gutter = match &target {
+                    Some((_, n)) if !meta && !del => n.to_string(),
+                    _ => String::new(),
+                };
+                v_flex()
+                    .child(
+                        h_flex()
+                            .id(("diff", ix))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .line_height(relative(1.8))
+                            .when(add, |d| d.bg(c(pal::ADD_BG)))
+                            .when(del, |d| d.bg(c(pal::DEL_BG)))
+                            .when(meta, |d| d.text_color(c(pal::FAINT)))
+                            .when(!meta, |d| d.text_color(c(pal::TEXT)))
+                            .child(div().w(px(44.)).flex_none().pr_3().text_right().text_color(c(pal::FAINT)).child(gutter))
+                            .child(div().flex_1().min_w_0().pr_3().child(l.text.clone()))
+                            .when_some(target.clone(), |d, (path, line)| {
+                                let prefill = note.clone().unwrap_or_default();
+                                d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_action(Action::Comment { path: path.clone(), line }, prefill.clone(), window, cx)
+                                }))
+                            }),
+                    )
+                    .when_some(note.filter(|_| !editing_here), |d, n| {
+                        d.child(div().ml(px(44.)).my_1().px_3().py_1p5().border_l_2().border_color(c(pal::AMBER)).bg(c(pal::AMBER_BG)).text_sm().child(n))
+                    })
+                    .when(editing_here, |d| {
+                        d.child(h_flex().ml(px(44.)).my_1p5().mr_3().gap_2().child(div().flex_1().child(Input::new(&self.action_input))).child(
+                            button("comment-save", "Save comment", Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))),
+                        ))
+                    })
+            });
         v_flex()
-            .w(px(360.))
-            .h_full()
-            .border_l_1()
-            .border_color(t.border)
-            .bg(t.sidebar)
+            .size_full()
             .child(
                 h_flex()
-                    .px_3()
-                    .py_3()
-                    .gap_2()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Inbox"))
-                    .child(div().text_sm().text_color(t.muted_foreground).child(format!("{}", self.model.items.len()))),
+                    .px_8()
+                    .pt_6()
+                    .pb_4()
+                    .gap_4()
+                    .items_end()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(r.title.clone()))
+                            .child(div().text_sm().text_color(c(pal::MUTED)).child(match r.comments.len() {
+                                0 => "Click a line to leave a comment.".to_string(),
+                                1 => "1 comment".to_string(),
+                                n => format!("{n} comments"),
+                            })),
+                    )
+                    .child(button("close-review", "Back to conversation", Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                        this.review = None;
+                        this.action = None;
+                        cx.notify();
+                    }))),
             )
-            .child(
-                div().flex_1().min_h_0().child(
-                    v_flex()
-                        .gap_2()
-                        .pb_2()
-                        .when(empty, |d| d.child(div().px_3().text_sm().text_color(t.muted_foreground).child("Nothing waiting for you.")))
-                        .children(items)
-                        .overflow_y_scrollbar(),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(
+                v_flex().px_8().pb_4().child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
+            ))
+            .child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
+                button("request-changes", "Request changes", Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
+            ))
     }
 }
 
 impl Render for BotnessApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let center = match &self.review {
-            Some(r) => self.render_review(r, cx).into_any_element(),
-            None => v_flex()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 自動で選ばれた場合も含め、入力欄の placeholder を選択中の Bot に合わせる
+        if self.placeholder_for != self.model.selected {
+            self.placeholder_for = self.model.selected.clone();
+            let text = match &self.placeholder_for {
+                Some(id) => format!("Message {id}"),
+                None => "Message a bot".into(),
+            };
+            self.prompt.update(cx, |s, cx| s.set_placeholder(text, window, cx));
+        }
+        let column: AnyElement = match &self.review {
+            Some(r) => h_flex()
                 .size_full()
-                .child(self.render_header(cx))
-                .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().py_2()))
-                .child(
-                    h_flex()
-                        .px_4()
-                        .py_3()
-                        .gap_2()
-                        .border_t_1()
-                        .border_color(t.border)
-                        .child(div().flex_1().child(Input::new(&self.prompt)))
-                        .child(Button::new("send").label("Send").primary().on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))),
-                )
+                .justify_center()
+                .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_review(r, cx)))
                 .into_any_element(),
+            None => {
+                let sel = self.model.selected.clone();
+                let decisions: Vec<AnyElement> = self
+                    .model
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| Some(&i.bot_id) == sel.as_ref())
+                    .map(|(ix, i)| self.render_decision(ix, i, cx))
+                    .collect();
+                v_flex()
+                    .size_full()
+                    .child(centered(self.render_header(cx)))
+                    .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
+                    .child(centered(v_flex().children(decisions)))
+                    .when(sel.is_some(), |d| {
+                        d.child(centered(
+                            div().pr_8().pl(px(32. + GUTTER)).pb_6().pt_1().child(
+                                h_flex()
+                                    .px_4()
+                                    .py_2()
+                                    .gap_3()
+                                    .rounded(px(10.))
+                                    .bg(c(pal::SURFACE))
+                                    .border_1()
+                                    .border_color(c(pal::LINE))
+                                    .child(div().flex_1().child(Input::new(&self.prompt).appearance(false)))
+                                    .child(button("send", "Send", Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))),
+                            ),
+                        ))
+                    })
+                    .into_any_element()
+            }
         };
-        v_flex()
-            .size_full()
-            .bg(t.background)
-            .text_color(t.foreground)
-            .child(
-                h_flex().flex_1().min_h_0().child(self.render_sidebar(cx)).child(div().flex_1().h_full().min_w_0().child(center)).child(self.render_inbox(cx)),
-            )
-            .child(h_flex().px_3().py_1().border_t_1().border_color(t.border).text_xs().text_color(t.muted_foreground).child(if self.model.status.is_empty() {
-                "ready".to_string()
-            } else {
-                self.model.status.clone()
-            }))
+        h_flex().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(self.render_sidebar(cx)).child(div().flex_1().h_full().min_w_0().child(column))
     }
 }
