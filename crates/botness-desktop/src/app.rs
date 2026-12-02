@@ -60,6 +60,13 @@ pub enum Action {
     Comment { path: String, line: usize },
 }
 
+/// タイムラインの行が前後の行とつながっているか（同じ Bot の応答が続いている）
+#[derive(Clone, Copy, Default)]
+pub struct Join {
+    pub before: bool,
+    pub after: bool,
+}
+
 pub struct Review {
     pub item_id: String,
     pub title: String,
@@ -378,7 +385,9 @@ impl BotnessApp {
             // 既存の行の中身も変わった（ツールの結果が届いた）ので全体を測り直す
             self.list.splice(0..old.len(), self.rows.len());
         } else {
-            self.list.splice(keep..old.len(), self.rows.len() - keep);
+            // 直前の行も、後ろに応答が続くかで下の余白が変わるので測り直す
+            let from = keep.saturating_sub(1);
+            self.list.splice(from..old.len(), self.rows.len() - from);
         }
     }
 
@@ -809,39 +818,69 @@ impl BotnessApp {
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
     fn turn(seq: Option<u64>, who: impl IntoElement, body: impl IntoElement) -> Div {
+        Self::turn_in(seq, Some(who.into_any_element()), body, Join::default())
+    }
+
+    /// join で前後の行とつなげる。つながった側は余白を詰め、続きの行では番号と発言者名を出さない
+    fn turn_in(seq: Option<u64>, who: Option<AnyElement>, body: impl IntoElement, join: Join) -> Div {
         h_flex()
             .items_start()
             .px_8()
-            .py_2p5()
+            .when(join.before, |d| d.pt_0p5())
+            .when(!join.before, |d| d.pt_2p5())
+            .when(join.after, |d| d.pb_0p5())
+            .when(!join.after, |d| d.pb_2p5())
             .gap_4()
             .child(
                 div().w(px(28.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().child(seq.map(|s| s.to_string()).unwrap_or_default()),
             )
-            .child(v_flex().flex_1().min_w_0().gap_1().child(who).child(body))
+            .child(v_flex().flex_1().min_w_0().gap_1().children(who).child(body))
     }
 
-    /// 1 行に畳んだ行（アイコン・見出し・›）。クリックで key を開閉し、開いていれば body を下に出す
-    fn fold_row(&self, key: String, icon: AnyElement, label: AnyElement, body: Option<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+    /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す
+    #[allow(clippy::too_many_arguments)]
+    fn fold_row(
+        &self,
+        key: String,
+        icon: AnyElement,
+        parts: Vec<AnyElement>,
+        color: Hsla,
+        pulse: bool,
+        body: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let open = self.expanded.contains(&key);
         let k = key.clone();
-        v_flex()
+        // 部品をこの行の flex に直接並べる。間に箱を挟むと長いコマンドが省略されずに列からはみ出す
+        let row = h_flex()
+            .id(SharedString::from(format!("fold-{key}")))
+            .w_full()
             .min_w_0()
-            .child(
-                h_flex()
-                    .id(SharedString::from(format!("fold-{key}")))
-                    .gap_2()
-                    .min_w_0()
-                    .py_0p5()
-                    .text_sm()
-                    .text_color(c(pal::MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(c(pal::TEXT)))
-                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
-                    .child(div().min_w_0().truncate().child(label))
-                    .child(div().flex_none().text_color(c(pal::FAINT)).child(if open { "⌄" } else { "›" }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
+            .gap_1p5()
+            .py_0p5()
+            .text_sm()
+            .text_color(color)
+            .cursor_pointer()
+            .hover(|s| s.text_color(c(pal::TEXT)))
+            .child(div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(icon))
+            .children(parts)
+            .child(div().flex_none().text_color(c(pal::FAINT)).child(if open { "⌄" } else { "›" }))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)));
+        let row = if pulse {
+            row.with_animation(
+                SharedString::from(format!("pulse-{key}")),
+                Animation::new(Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.35, 1.0)),
+                |d, t| d.opacity(t),
             )
-            .when_some(body.filter(|_| open), |d, b| d.child(div().pl(px(24.)).pt_1().pb_1p5().child(b)))
+            .into_any_element()
+        } else {
+            row.into_any_element()
+        };
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .child(row)
+            .when_some(body.filter(|_| open), |d, b| d.child(div().pl(px(26.)).pt_1().pb_1p5().child(b)))
             .into_any_element()
     }
 
@@ -868,22 +907,15 @@ impl BotnessApp {
             Some((first, _)) => format!("{first} …"),
             None => what,
         };
-        let mut label = h_flex().gap_1p5().min_w_0().child(div().flex_none().child(call_verb(&name)));
+        let mut parts = vec![div().flex_none().child(call_verb(&name)).into_any_element()];
         if !what.is_empty() {
-            label = label.child(div().min_w_0().truncate().child(what));
+            parts.push(div().min_w_0().truncate().child(what).into_any_element());
         }
-        let label: AnyElement = match &result {
-            None if waiting => label.child(div().flex_none().text_color(c(pal::AMBER)).child("· waiting for you")).into_any_element(),
-            None => label
-                .with_animation(
-                    SharedString::from(format!("run-{id}")),
-                    Animation::new(Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.35, 1.0)),
-                    |d, t| d.opacity(t),
-                )
-                .into_any_element(),
-            Some(_) if err => label.text_color(c(pal::ROSE)).into_any_element(),
-            Some(_) => label.into_any_element(),
-        };
+        let pending = result.is_none();
+        if pending && waiting {
+            parts.push(div().flex_none().text_color(c(pal::AMBER)).child("· waiting for you").into_any_element());
+        }
+        let color = if err { c(pal::ROSE) } else { c(pal::MUTED) };
         let body: Option<AnyElement> = result.map(|r| match superseded_reason(&r) {
             Some(reason) => div().text_xs().italic().text_color(c(pal::FAINT)).child(cleared_reason(&reason)).into_any_element(),
             None => {
@@ -906,10 +938,10 @@ impl BotnessApp {
                     .into_any_element()
             }
         });
-        self.fold_row(id, icon, label, body, cx)
+        self.fold_row(id, icon, parts, color, pending && !waiting, body, cx)
     }
 
-    fn render_entry(&self, e: &TimelineEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(&self, e: &TimelineEntry, join: Join, cx: &mut Context<Self>) -> AnyElement {
         let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
         match e.role.as_str() {
             "user" => {
@@ -962,23 +994,41 @@ impl BotnessApp {
                         .child("✓")
                         .into_any_element();
                     let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.clone()).into_any_element();
-                    self.fold_row(format!("think-{}", e.seq), icon, div().child("Thought").into_any_element(), Some(body), cx)
+                    let parts = vec![div().flex_none().child("Thought").into_any_element()];
+                    self.fold_row(format!("think-{}", e.seq), icon, parts, c(pal::MUTED), false, Some(body), cx)
                 });
                 let body = v_flex()
                     .gap_1()
                     .children(thought)
                     .when(!text.is_empty(), |d| d.child(div().py_0p5().text_color(c(pal::TEXT)).child(text)))
                     .children(calls.iter().map(|call| self.render_call(call, cx)));
-                Self::turn(Some(e.seq), label(bot), body).into_any_element()
+                // 続けて動いている間は、最初の 1 回だけ番号と名前を出す
+                let (seq, who) = if join.before { (None, None) } else { (Some(e.seq), Some(label(bot).into_any_element())) };
+                Self::turn_in(seq, who, body, join).into_any_element()
             }
             _ => div().into_any_element(),
         }
     }
 
+    /// Bot の応答（またはストリーム中の出力）の行か
+    fn is_bot_row(&self, ix: Option<usize>) -> bool {
+        match ix.and_then(|i| self.rows.get(i)) {
+            Some(Row::Live) => true,
+            Some(Row::Entry(seq)) => self.model.entry(*seq).is_some_and(|e| e.role == "assistant"),
+            None => false,
+        }
+    }
+
     fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // 連続した Bot の応答は 1 つのまとまりとして詰めて表示する
+        let join = if self.is_bot_row(Some(ix)) {
+            Join { before: self.is_bot_row(ix.checked_sub(1)), after: self.is_bot_row(Some(ix + 1)) }
+        } else {
+            Join::default()
+        };
         let row = match self.rows.get(ix) {
             Some(Row::Entry(seq)) => match self.model.entry(*seq).cloned() {
-                Some(e) => self.render_entry(&e, cx),
+                Some(e) => self.render_entry(&e, join, cx),
                 None => div().into_any_element(),
             },
             Some(Row::Live) => {
@@ -990,11 +1040,12 @@ impl BotnessApp {
                     Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 0.9)),
                     |d, t| d.opacity(t),
                 );
-                Self::turn(
+                Self::turn_in(
                     None,
-                    div().text_xs().text_color(c(pal::FAINT)).child(bot),
+                    (!join.before).then(|| div().text_xs().text_color(c(pal::FAINT)).child(bot).into_any_element()),
                     // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
                     h_flex().items_end().gap_1().child(div().min_w_0().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret),
+                    join,
                 )
                 .into_any_element()
             }
