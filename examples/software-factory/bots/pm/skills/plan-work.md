@@ -13,6 +13,8 @@ description: How to break a request into shared tasks for the factory stations, 
 
 ## 2. Queue the tasks in this order (each create returns an id you need below)
 
+Queue the whole chain in this one turn, down to the release task. You are not woken up when a task finishes, so "I will queue the next step once X is done" means the next step never happens. `depends_on` is what makes later stations wait; it is fine to queue a task whose inputs do not exist yet.
+
 ```
 D  = architect  "design: <slug>"            depends_on: []
 B  = backend    "backend: <slug>"           depends_on: [D]   (only if server-side work)
