@@ -23,6 +23,7 @@ SHARED TASKS
 - [最初の実行（ヘッドレス）](#最初の実行ヘッドレス)
 - [daemon と Bot の常駐運用](#daemon-と-bot-の常駐運用)
 - [TUI](#tui)
+- [デスクトップアプリ](#デスクトップアプリ)
 - [botness ctl](#botness-ctl)
 - [設定](#設定)
 - [ツール](#ツール)
@@ -53,6 +54,7 @@ SHARED TASKS
 | Docker | rootful の Docker。UID を書き換える rootless Docker、Podman、Docker Desktop for Mac は想定していません（[隔離の仕組み](#隔離の仕組み)） |
 | ビルド | Nix（`nix develop` で Rust と musl ターゲットが入ります）、または Rust と `x86_64-unknown-linux-musl` ターゲット |
 | LLM | OpenAI 互換の Chat Completions API、Anthropic Messages API、Google Gemini API のいずれか |
+| デスクトップアプリ（任意） | Vulkan が使える X11 または Wayland の環境（[デスクトップアプリ](#デスクトップアプリ)） |
 | MCP（任意） | stdio で起動するサーバー、または streamable HTTP のサーバー |
 
 ## ビルド
@@ -63,6 +65,8 @@ SHARED TASKS
 nix develop
 cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
 cargo build --release -p botness-daemon -p botness-tui
+# デスクトップアプリ（任意）
+cargo build --release -p botness-desktop
 ```
 
 できる実行ファイルは次の 3 つです。
@@ -71,6 +75,7 @@ cargo build --release -p botness-daemon -p botness-tui
 | --- | --- |
 | `target/release/botnessd` | 常駐 daemon |
 | `target/release/botness` | TUI、ヘッドレス実行、`ctl`、`repo` |
+| `target/release/botness-desktop` | デスクトップアプリ（任意） |
 | `target/x86_64-unknown-linux-musl/release/botness-runner` | コンテナ内の runner |
 
 runner は次の順で探します: `config.toml` の `runner_path`、環境変数 `BOTNESS_RUNNER`、実行ファイルと同じディレクトリ、ビルドディレクトリ内の musl 版。動的リンクのバイナリ（`cargo build` で `target/debug/botness-runner` にできるもの）は自動で除外します。
@@ -180,6 +185,37 @@ Bot が作業中に届いた指示やメンションは `pending_messages` に�
 | `v` | 受信箱 | 成果物の diff を開く |
 | `j` `k` `c` `s` `Esc` | diff 表示 | 行を選ぶ、その行にコメント、コメントをまとめて差し戻す、閉じる |
 | `q` / `Ctrl-C` | 全体 | 終了 |
+
+## デスクトップアプリ
+
+`botness-desktop` は、TUI と同じ操作を GUI で行うクライアントです。Zed エディタの UI フレームワーク [GPUI](https://gpui.rs)（GPU で描画する Rust 製の UI ライブラリ）と、その部品集 [gpui-component](https://github.com/longbridge/gpui-component) で作っています。daemon と同じ `BOTNESS_HOME` の `daemon.sock` に接続し、切断されたら 2 秒ごとに再接続します。
+
+![botness-desktop の画面。左に Bot 一覧、中央に alice のタイムライン（差し戻しの指示、fs_edit の呼び出し、Supersede されたエントリ、返答）、右に受信箱](docs/images/desktop.png)
+
+```sh
+botnessd &            # 先に daemon を起動しておく
+botness-desktop
+```
+
+画面の構成と操作です。
+
+| 場所 | できること |
+| --- | --- |
+| 左 | 接続状態、Bot 一覧（状態の色、Bot を止めている受信箱項目の数）、shared task の一覧。Bot をクリックすると選択 |
+| 中央の上 | 選択中の Bot の状態とモデル、Start / Stop / Reload / Cancel |
+| 中央 | タイムライン。指示、モデルの思考の先頭、返答、ツール呼び出し、ツールの結果（12 行まで）、Supersede されたエントリを表示。実行中の出力は末尾に流れる |
+| 中央の下 | 入力欄。Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る |
+| 右 | 受信箱。承認項目は Approve / Edit…（引数の JSON を書き換えて承認）/ Deny…（理由付き）、質問と提案は Reply…、成果物は Review diff / Reply…、全項目に Dismiss |
+| diff レビュー | 行をクリックしてコメントを書き、Request changes で要約を付けて差し戻す |
+
+Linux では Vulkan（GPU 描画の API）を使います。GPU のドライバが無い環境では、Mesa のソフトウェア実装 lavapipe を指定すると CPU で描画できます。WSL2 で動作を確認したときは次の指定を使いました。
+
+```sh
+VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vulkan/icd.d/lvp_icd.x86_64.json \
+  botness-desktop
+```
+
+等幅の表示には、fontconfig が `monospace` に割り当てているフォントを使います。
 
 ## botness ctl
 
@@ -458,5 +494,8 @@ cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
 | `botness-core` | エージェントループ、コンテキスト管理、LLM 層、MCP クライアント、SQLite、ツール |
 | `botness-daemon` | `botnessd`。Bot の管理、Docker の制御、shared task の割り当て、スケジューラ、IPC |
 | `botness-tui` | `botness`。TUI、ヘッドレス実行、`ctl`、`repo` |
+| `botness-desktop` | `botness-desktop`。GPUI 製のデスクトップアプリ |
 
 daemon を試すときは、`BOTNESS_HOME=/tmp/bnt` のように別の場所を使うと手元の設定と分けられます。Unix ドメインソケットのパスは 108 バイトまでなので、`BOTNESS_HOME` は短いパスにしてください。既定以外の `BOTNESS_HOME` では、コンテナ名に場所のハッシュが入ります（`botness-f0f0a238-alice` など）。
+
+`botness-desktop` が依存する gpui 0.2.2 は、`xattr` 0.2.3 を経由して、新しい `libc` では消えた定数 `ENOATTR` を参照しています。そのため `vendor/xattr` に 1 行だけ直した版を置き、ルートの `Cargo.toml` の `[patch.crates-io]` で差し替えています（Linux では `ENOATTR` と `ENODATA` は同じ値です）。gpui を更新してこの問題が解消したら、この差し替えは外せます。

@@ -1,7 +1,7 @@
 //! `botness ctl`: daemon をスクリプトから操作する CLI。
 
-use crate::client::{entry_lines, request_id, short, Client};
 use anyhow::{bail, Context, Result};
+use botness_core::client::{entry_lines, request_id, short, Client};
 use botness_core::config::Home;
 use botness_protocol::{BotStatus, DaemonToTui, DeltaKind, DiffLineComment, ItemDecision, TuiToDaemon};
 use std::io::Write;

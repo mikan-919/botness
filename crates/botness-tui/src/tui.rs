@@ -1,7 +1,7 @@
 //! ratatui 製 TUI（仕様 9 章）。左: Bot と shared task、中央: タイムライン、右: 受信箱、下: 入力。
 
-use crate::client::{entry_lines, request_id, short, Client};
 use anyhow::Result;
+use botness_core::client::{entry_lines, item_detail, parse_diff, request_id, short, Client, DiffLine};
 use botness_core::config::Home;
 use botness_protocol::{BotItemSummary, BotStatus, BotSummary, DaemonToTui, DiffLineComment, ItemDecision, SharedTaskSummary, TimelineEntry, TuiToDaemon};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -31,13 +31,6 @@ pub enum InputMode {
     ChangesSummary,
 }
 
-#[derive(Debug, Clone)]
-pub struct DiffLine {
-    pub text: String,
-    /// コメントの宛先（新ファイル側の行番号）
-    pub target: Option<(String, usize)>,
-}
-
 pub struct Review {
     pub item_id: String,
     pub lines: Vec<DiffLine>,
@@ -61,30 +54,6 @@ pub struct App {
     pub review: Option<Review>,
     pub dirty: Vec<String>,
     pub quit: bool,
-}
-
-/// 統一 diff を行に分け、各行に (path, 新ファイル行番号) を付ける
-pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
-    let mut path = String::new();
-    let mut new_line = 0usize;
-    diff.lines()
-        .map(|l| {
-            let mut target = None;
-            if let Some(p) = l.strip_prefix("+++ ") {
-                path = p.strip_prefix("b/").unwrap_or(p).to_string();
-            } else if l.starts_with("@@") {
-                // @@ -a,b +c,d @@
-                new_line = l.split_whitespace().find(|t| t.starts_with('+')).and_then(|t| t[1..].split(',').next()).and_then(|n| n.parse().ok()).unwrap_or(1);
-            } else if l.starts_with("---") || l.starts_with("diff ") || l.starts_with("index ") {
-            } else if l.starts_with('-') {
-                target = Some((path.clone(), new_line.max(1)));
-            } else if !path.is_empty() {
-                target = Some((path.clone(), new_line));
-                new_line += 1;
-            }
-            DiffLine { text: l.to_string(), target }
-        })
-        .collect()
 }
 
 impl App {
@@ -430,20 +399,6 @@ pub fn draw(f: &mut Frame, app: &App) {
         let x = rows[2].x + 1 + app.input.chars().count().min(rows[2].width.saturating_sub(3) as usize) as u16;
         f.set_cursor_position((x, rows[2].y + 1));
     }
-}
-
-fn item_detail(i: &BotItemSummary) -> String {
-    let p = &i.payload_json;
-    if let Some(q) = p["question"].as_str() {
-        return q.to_string();
-    }
-    if let Some(b) = p["body"].as_str() {
-        return b.to_string();
-    }
-    if let Some(s) = p["summary"].as_str() {
-        return s.to_string();
-    }
-    p["args"].to_string()
 }
 
 fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {

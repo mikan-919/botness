@@ -1,6 +1,5 @@
 //! botness: TUI クライアント＋ヘッドレス CLI。
 
-mod client;
 mod ctl;
 mod headless;
 mod repo;

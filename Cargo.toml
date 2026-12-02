@@ -1,7 +1,12 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
+
+# gpui 0.2.2 が使う xattr 0.2.3 は新しい libc でビルドできないので、1 行直したものを使う
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

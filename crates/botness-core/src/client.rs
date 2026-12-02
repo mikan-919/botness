@@ -1,8 +1,8 @@
 //! daemon.sock（NDJSON）のクライアントと、タイムラインの文字列化。
 
+use crate::config::Home;
 use anyhow::{Context, Result};
-use botness_core::config::Home;
-use botness_protocol::{DaemonToTui, TimelineEntry, TuiToDaemon};
+use botness_protocol::{BotItemSummary, DaemonToTui, TimelineEntry, TuiToDaemon};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -45,7 +45,7 @@ impl Client {
 }
 
 pub fn request_id() -> String {
-    botness_core::store::new_id("req-")
+    crate::store::new_id("req-")
 }
 
 /// 1 行要約（長い本文は省略）
@@ -105,4 +105,50 @@ pub fn entry_lines(e: &TimelineEntry, max_tool_lines: usize) -> Vec<(char, Strin
         }
     }
     out
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffLine {
+    pub text: String,
+    /// コメントの宛先（新ファイル側の行番号）
+    pub target: Option<(String, usize)>,
+}
+
+/// 統一 diff を行に分け、各行に (path, 新ファイル行番号) を付ける
+pub fn parse_diff(diff: &str) -> Vec<DiffLine> {
+    let mut path = String::new();
+    let mut new_line = 0usize;
+    diff.lines()
+        .map(|l| {
+            let mut target = None;
+            if let Some(p) = l.strip_prefix("+++ ") {
+                path = p.strip_prefix("b/").unwrap_or(p).to_string();
+            } else if l.starts_with("@@") {
+                // @@ -a,b +c,d @@
+                new_line = l.split_whitespace().find(|t| t.starts_with('+')).and_then(|t| t[1..].split(',').next()).and_then(|n| n.parse().ok()).unwrap_or(1);
+            } else if l.starts_with("---") || l.starts_with("diff ") || l.starts_with("index ") {
+            } else if l.starts_with('-') {
+                target = Some((path.clone(), new_line.max(1)));
+            } else if !path.is_empty() {
+                target = Some((path.clone(), new_line));
+                new_line += 1;
+            }
+            DiffLine { text: l.to_string(), target }
+        })
+        .collect()
+}
+
+/// 受信箱の項目の本文（質問・提案・要約・引数）
+pub fn item_detail(i: &BotItemSummary) -> String {
+    let p = &i.payload_json;
+    if let Some(q) = p["question"].as_str() {
+        return q.to_string();
+    }
+    if let Some(b) = p["body"].as_str() {
+        return b.to_string();
+    }
+    if let Some(s) = p["summary"].as_str() {
+        return s.to_string();
+    }
+    p["args"].to_string()
 }

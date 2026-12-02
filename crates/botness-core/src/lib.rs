@@ -1,6 +1,7 @@
 //! エージェントループ、ContextEngine、LLM 層、Skill / 履歴参照、SQLite（仕様 2 章）。
 
 pub mod channel;
+pub mod client;
 pub mod config;
 pub mod context;
 pub mod delm;
