@@ -72,16 +72,10 @@ pub enum Action {
 /// 作業の枠 1 つ分のスクロール状態
 pub struct StepsScroll {
     handle: ScrollHandle,
-    /// 描画中のスクロール位置（下向きが正）
-    offset: f32,
     /// 中身の量（項目数、ストリーム出力の長さ）。変わったら一番下へ送る
     size: (usize, usize),
     /// 一番下へ送っている途中か。中身が増えた直後は寸法の計測が 1 フレーム遅れるので、数フレームは続ける
     follow: u8,
-    /// 作ったばかり（まだ計測されていない）
-    fresh: bool,
-    /// 次のフレームで、動かさずに一番下へ合わせる
-    snap: bool,
 }
 
 pub struct Review {
@@ -1141,7 +1135,7 @@ impl BotnessApp {
 
     /// 続けて動いた Bot の応答 1 まとまり。作業（思考・ツール・途中の発言・ストリーム出力）は高さに上限のある枠に入れ、
     /// 中身が増えたら枠の一番下へなめらかに送る。最後の発言（ツールを呼ばずに終えた返答）だけは枠の外に出す
-    fn render_group(&mut self, seqs: &[u64], live: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_group(&mut self, seqs: &[u64], live: bool, last: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bot = self.model.selected.clone().unwrap_or_default();
         let entries: Vec<TimelineEntry> = seqs.iter().filter_map(|s| self.model.entry(*s).cloned()).collect();
         let answer = entries
@@ -1170,47 +1164,48 @@ impl BotnessApp {
         }
         let key = seqs.first().copied().unwrap_or(u64::MAX);
         let size = (items.len(), live_text.len());
-        let steps = (!items.is_empty()).then(|| self.steps_box(key, size, items, window));
+        let steps = (!items.is_empty()).then(|| self.steps_box(key, last, size, items, window));
         let body = v_flex().gap_1().children(steps).children(answer.map(|t| div().pt_1().text_color(c(pal::TEXT)).child(t)));
         Self::turn(seqs.first().copied(), div().text_xs().text_color(c(pal::FAINT)).child(bot), body).into_any_element()
     }
 
     /// 上下がぼやける、高さに上限のある枠。中身の量（size）が変わったら一番下へ毎フレーム少しずつ近づける（LERP）。
     /// 変わっていない間は手でスクロールした位置を保つ（途中の項目を開いても下へ戻されない）
-    fn steps_box(&mut self, key: u64, size: (usize, usize), items: Vec<AnyElement>, window: &mut Window) -> AnyElement {
-        let st = self.steps_scroll.entry(key).or_insert_with(|| StepsScroll { handle: ScrollHandle::new(), offset: 0., size, follow: 0, fresh: true, snap: false });
-        // 目標は前のフレームで計測した一番下の位置
-        let target = f32::from(st.handle.max_offset().height);
-        if st.fresh {
-            // 最初の描画では寸法が分からないので、次のフレームで一番下に合わせる（過去のまとまりをいちいち流さない）
-            st.fresh = false;
-            st.snap = true;
-            window.request_animation_frame();
-        } else if st.snap {
-            st.snap = false;
-            st.offset = target;
-        } else {
-            if st.size != size {
-                st.size = size;
-                st.follow = 3;
-            }
-            if st.follow > 0 {
-                let gap = target - st.offset;
-                if gap.abs() > 0.5 {
-                    st.offset += gap * STEPS_LERP;
-                } else {
-                    st.offset = target;
-                    st.follow -= 1;
-                }
-                window.request_animation_frame();
-            } else {
-                // 手でスクロールした位置
-                st.offset = -f32::from(st.handle.offset().y);
+    fn steps_box(&mut self, key: u64, last: bool, size: (usize, usize), items: Vec<AnyElement>, window: &mut Window) -> AnyElement {
+        // まだ手順の無いストリームの枠（key = MAX）に最初の手順が届くと key が番号に変わる。
+        // 状態を引き継がないと、新しい枠として先頭から描き直されて表示が跳ぶ
+        if last && key != u64::MAX && !self.steps_scroll.contains_key(&key) {
+            if let Some(st) = self.steps_scroll.remove(&u64::MAX) {
+                self.steps_scroll.insert(key, st);
             }
         }
-        st.handle.set_offset(point(px(0.), px(-st.offset)));
+        let st = self.steps_scroll.entry(key).or_insert_with(|| {
+            // 初めて描く枠は、同じフレームのうちに一番下へ合わせる（先頭が一瞬見えてから跳ばないように）
+            let handle = ScrollHandle::new();
+            handle.scroll_to_bottom();
+            StepsScroll { handle, size, follow: 0 }
+        });
+        // どちらも前のフレームで計測した値。actual は GPUI が範囲内に収めた、実際に見えている位置
+        let target = f32::from(st.handle.max_offset().height);
+        let actual = -f32::from(st.handle.offset().y);
+        if st.size != size {
+            st.size = size;
+            // 中身が増えた直後は計測が 1 フレーム遅れるので、目標に着いてからも数フレームは追い続ける
+            st.follow = 3;
+        }
+        if st.follow > 0 {
+            let gap = target - actual;
+            let next = if gap.abs() > 0.5 {
+                actual + gap * STEPS_LERP
+            } else {
+                st.follow -= 1;
+                target
+            };
+            st.handle.set_offset(point(px(0.), px(-next)));
+            window.request_animation_frame();
+        }
         let overflow = target > 0.5;
-        let (top, bottom) = (overflow && st.offset > 1., overflow && target - st.offset > 1.);
+        let (top, bottom) = (overflow && actual > 1., overflow && target - actual > 1.);
         let fade = |angle: f32| {
             div().absolute().left_0().right_0().h(px(STEPS_FADE)).bg(linear_gradient(
                 angle,
@@ -1229,11 +1224,9 @@ impl BotnessApp {
                     .overflow_y_scroll()
                     .track_scroll(&st.handle)
                     .gap_1()
-                    // 上下のフェードに文字が隠れきらないように余白を取る
-                    .when(overflow, |d| d.py(px(STEPS_FADE / 2.)))
                     .children(items),
             )
-            // 上端は 0 度（下から上へ透明 → 背景色）、下端は 180 度
+            // 上端は 0 度（下から上へ透明 → 背景色）、下端は 180 度。余白は足さない（はみ出した瞬間に中身がずれるため）
             .when(top, |d| d.child(fade(0.).top_0()))
             .when(bottom, |d| d.child(fade(180.).bottom_0()))
             .into_any_element()
@@ -1245,7 +1238,7 @@ impl BotnessApp {
                 Some(e) => self.render_entry(&e, cx),
                 None => div().into_any_element(),
             },
-            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
+            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, ix + 1 == self.rows.len(), window, cx),
             None => div().into_any_element(),
         };
         centered(row).into_any_element()
