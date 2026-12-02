@@ -10,7 +10,7 @@ use botness_protocol::{BotItemSummary, BotStatus, DaemonToTui, DiffLineComment, 
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use serde_json::Value;
@@ -67,12 +67,21 @@ pub struct Review {
     pub comments: Vec<DiffLineComment>,
 }
 
+pub struct Mention {
+    /// 入力欄での `@` のバイト位置
+    pub at: usize,
+    pub candidates: Vec<String>,
+    pub selected: usize,
+}
+
 pub struct BotnessApp {
     model: Model,
     cmd: UnboundedSender<TuiToDaemon>,
     list: ListState,
     rows: Vec<Row>,
     prompt: Entity<InputState>,
+    /// 入力欄の @ メンション候補
+    mention: Option<Mention>,
     action_input: Entity<InputState>,
     summary_input: Entity<InputState>,
     action: Option<Action>,
@@ -192,10 +201,10 @@ impl BotnessApp {
         let form_vals = settings::fields().map(|_| String::new()).collect();
         let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder("bot id (a-z 0-9 _ -)"));
         let subs = vec![
-            cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.send_prompt(window, cx);
-                }
+            cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.send_prompt(window, cx),
+                InputEvent::Change => this.update_mention(cx),
+                _ => {}
             }),
             cx.subscribe_in(&action_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -261,6 +270,7 @@ impl BotnessApp {
             new_bot_input,
             expanded: HashSet::new(),
             placeholder_for: None,
+            mention: None,
             _subs: subs,
         }
     }
@@ -365,7 +375,83 @@ impl BotnessApp {
             return;
         }
         self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+        self.mention = None;
         cx.notify();
+    }
+
+    fn update_mention(&mut self, cx: &mut Context<Self>) {
+        let s = self.prompt.read(cx);
+        let text = s.value();
+        let prev = self.mention.as_ref().and_then(|m| m.candidates.get(m.selected).cloned());
+        self.mention = crate::model::mention_at(&text, s.cursor()).and_then(|(at, q)| {
+            let candidates = crate::model::mention_candidates(&self.model.bots, q);
+            // 打ち切った名前そのものだけが残ったなら出さない
+            if candidates.is_empty() || candidates == [q] {
+                return None;
+            }
+            let selected = prev.and_then(|p| candidates.iter().position(|c| *c == p)).unwrap_or(0);
+            Some(Mention { at, candidates, selected })
+        });
+        cx.notify();
+    }
+
+    fn move_mention(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(m) = self.mention.as_mut() {
+            let n = m.candidates.len() as isize;
+            m.selected = ((m.selected as isize + delta).rem_euclid(n)) as usize;
+            cx.notify();
+        }
+    }
+
+    /// `@` からカーソルまでを `@<bot_id> ` に置き換える
+    fn accept_mention(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(m) = self.mention.take() else { return };
+        let Some(id) = m.candidates.get(pick.unwrap_or(m.selected)).cloned() else { return };
+        self.prompt.update(cx, |s, cx| {
+            let text = s.value().to_string();
+            let cursor = s.cursor().min(text.len());
+            let head = format!("{}@{id} ", &text[..m.at]);
+            let rest = text[cursor..].strip_prefix(' ').unwrap_or(&text[cursor..]).to_string();
+            s.set_value(format!("{head}{rest}"), window, cx);
+            let pos = s.text().offset_to_position(head.len());
+            s.set_cursor_position(pos, window, cx);
+        });
+        self.mention = None;
+        cx.notify();
+    }
+
+    fn render_mention(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let m = self.mention.as_ref()?;
+        let rows = m.candidates.iter().take(8).enumerate().map(|(i, id)| {
+            let status = self.model.bots.iter().find(|b| &b.bot_id == id).map(|b| b.status).unwrap_or(BotStatus::Stopped);
+            h_flex()
+                .id(("mention", i))
+                .px_3()
+                .py_1p5()
+                .gap_2p5()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(i == m.selected, |d| d.bg(c(pal::HOVER)))
+                .child(status_dot(("mention-dot", i), status))
+                .child(div().text_sm().child(id.clone()))
+                .child(div().text_xs().text_color(c(pal::FAINT)).child(status_word(status)))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.accept_mention(Some(i), window, cx)))
+        });
+        Some(
+            v_flex()
+                .absolute()
+                .bottom_full()
+                .left_0()
+                .mb_1()
+                .min_w(px(240.))
+                .p_1()
+                .rounded(px(8.))
+                .bg(c(pal::SURFACE))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     fn start_action(&mut self, action: Action, prefill: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1222,6 +1308,39 @@ impl Render for BotnessApp {
                         d.child(centered(
                             div().pr_8().pl(px(32. + GUTTER)).pb_6().pt_1().child(
                                 h_flex()
+                                    .relative()
+                                    .when_some(self.render_mention(cx), |d, pop| d.child(pop))
+                                    // 候補を出している間は Tab / Enter / ↑↓ / Esc を入力欄より先に受け取る
+                                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                        if this.mention.is_some() {
+                                            this.accept_mention(None, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                                        if this.mention.is_some() {
+                                            this.accept_mention(None, window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                        if this.mention.is_some() {
+                                            this.move_mention(-1, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                        if this.mention.is_some() {
+                                            this.move_mention(1, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                                    .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                                        if this.mention.take().is_some() {
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        }
+                                    }))
                                     .px_4()
                                     .py_2()
                                     .gap_3()

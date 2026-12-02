@@ -215,8 +215,42 @@ impl Model {
     }
 }
 
+/// カーソル（バイト位置）の直前が `@xxx` なら、`@` の位置と xxx を返す。メールアドレス（a@b）は除く
+pub fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let before = text.get(..cursor)?;
+    let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-';
+    let start = before.trim_end_matches(word).len();
+    let at = start.checked_sub(1).filter(|&i| before[i..].starts_with('@'))?;
+    if before[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((at, &before[start..]))
+}
+
+/// 前方一致を先に、次に部分一致
+pub fn mention_candidates(bots: &[BotSummary], query: &str) -> Vec<String> {
+    let ids = || bots.iter().map(|b| b.bot_id.as_str());
+    let mut v: Vec<String> = ids().filter(|id| id.starts_with(query)).map(String::from).collect();
+    v.extend(ids().filter(|id| !id.starts_with(query) && id.contains(query)).map(String::from));
+    v
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mention_query_and_candidates() {
+        use super::{mention_at, mention_candidates};
+        assert_eq!(mention_at("hi @co", 6), Some((3, "co")));
+        assert_eq!(mention_at("@", 1), Some((0, "")));
+        assert_eq!(mention_at("日本@re x", "日本@re".len()), None, "after a letter, like an email");
+        assert_eq!(mention_at("（@re", "（@re".len()), Some(("（".len(), "re")));
+        assert_eq!(mention_at("a@b.com", 3), None);
+        assert_eq!(mention_at("@coder hi", 9), None);
+        let bots: Vec<_> = ["reviewer", "coder", "co-op"].iter().map(|b| bot(b)).collect();
+        assert_eq!(mention_candidates(&bots, "co"), vec!["coder", "co-op"]);
+        assert_eq!(mention_candidates(&bots, "er"), vec!["reviewer", "coder"]);
+    }
+
     use super::*;
     use serde_json::json;
 
