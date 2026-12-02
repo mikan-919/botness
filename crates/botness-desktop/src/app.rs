@@ -759,7 +759,18 @@ impl BotnessApp {
                         .child(Self::section("Bots"))
                         .children(bots)
                         .child(if self.adding_bot {
-                            div().mx_2().px_2().py_1().child(Input::new(&self.new_bot_input)).into_any_element()
+                            h_flex()
+                                .mx_2()
+                                .px_2()
+                                .py_1()
+                                .gap_1()
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.new_bot_input)))
+                                .child(button("new-bot-cancel", "Cancel", Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
+                                    this.adding_bot = false;
+                                    this.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    cx.notify();
+                                })))
+                                .into_any_element()
                         } else {
                             div()
                                 .id("new-bot")
