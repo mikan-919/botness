@@ -193,6 +193,7 @@ fn source_label(source: &str) -> &'static str {
         "schedule" => "Scheduled",
         "shared_task" => "Shared task",
         "deliverable_changes" => "Changes requested",
+        "system" => "botness",
         _ => "You",
     }
 }

@@ -61,6 +61,8 @@ pub struct LlmResponse {
     pub usage: Usage,
     pub ttft_ms: Option<u64>,
     pub latency_ms: u64,
+    /// 出力トークンの上限で打ち切られた（思考が長いと、ツール呼び出しを書く前に切れる）
+    pub truncated: bool,
 }
 
 /// キャンセルで中断したことを示すエラー
@@ -91,6 +93,8 @@ pub struct Llm {
     pub api_key: Option<String>,
     /// Provider::tool_history_as_text（openai_compat のみ）
     pub tool_history_as_text: bool,
+    /// Provider::max_tokens
+    pub max_tokens: Option<u64>,
     http: reqwest::Client,
 }
 
@@ -99,7 +103,7 @@ pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 impl Llm {
     pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
-        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, http }
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, http }
     }
 
     pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
@@ -123,13 +127,26 @@ impl Llm {
         });
         let mut llm = Llm::new(kind, p.base_url.clone().unwrap_or_else(|| default_url.into()), env.get(&key_env).cloned());
         llm.tool_history_as_text = p.tool_history_as_text;
+        llm.max_tokens = p.max_tokens;
         llm
     }
 
     fn build(&self, req: &LlmRequest) -> reqwest::RequestBuilder {
         let (url, body) = match self.kind {
-            Kind::OpenAi => (format!("{}/chat/completions", self.base_url), openai_body(req, self.tool_history_as_text)),
-            Kind::Anthropic => (format!("{}/messages", self.base_url), anthropic_body(req)),
+            Kind::OpenAi => {
+                let mut b = openai_body(req, self.tool_history_as_text);
+                if let Some(m) = self.max_tokens {
+                    b["max_tokens"] = json!(m);
+                }
+                (format!("{}/chat/completions", self.base_url), b)
+            }
+            Kind::Anthropic => {
+                let mut b = anthropic_body(req);
+                if let Some(m) = self.max_tokens {
+                    b["max_tokens"] = json!(m);
+                }
+                (format!("{}/messages", self.base_url), b)
+            }
             Kind::Gemini => (format!("{}/models/{}:streamGenerateContent?alt=sse", self.base_url, req.model), gemini_body(req)),
         };
         let mut rb = self.http.post(url).json(&body);
@@ -278,6 +295,8 @@ struct Acc {
     /// OpenAI の tool_calls[].index / Anthropic の content block index → calls の位置
     index: HashMap<u64, usize>,
     usage: Usage,
+    /// 出力トークンの上限で打ち切られた
+    truncated: bool,
 }
 
 impl Acc {
@@ -301,7 +320,7 @@ impl Acc {
             .collect();
         // 思考と同じ文を本文にも入れて返すプロバイダがある。同じなら本文は空にする
         let text = if !self.thinking.is_empty() && self.text.trim() == self.thinking.trim() { String::new() } else { self.text };
-        LlmResponse { text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0 }
+        LlmResponse { text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0, truncated: self.truncated }
     }
 
     fn openai(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
@@ -336,6 +355,9 @@ impl Acc {
                 c.args.push_str(a);
                 emit(DeltaKind::ToolCall, a);
             }
+        }
+        if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+            self.truncated = true;
         }
         let u = &v["usage"];
         if u.is_object() {
@@ -395,6 +417,9 @@ impl Acc {
                 if let Some(o) = v["usage"]["output_tokens"].as_u64() {
                     self.usage.output_tokens = o;
                 }
+                if v["delta"]["stop_reason"].as_str() == Some("max_tokens") {
+                    self.truncated = true;
+                }
             }
             _ => {}
         }
@@ -404,6 +429,9 @@ impl Acc {
     fn gemini(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
         if let Some(e) = v.get("error") {
             bail!("LLM error: {e}");
+        }
+        if v["candidates"][0]["finishReason"].as_str() == Some("MAX_TOKENS") {
+            self.truncated = true;
         }
         for p in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
             if let Some(fc) = p.get("functionCall") {
@@ -622,6 +650,18 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"reasoning\":\"hm\",\"reasoning_content\":\"hm\",\"content\":\"hm\"}}]}\n\ndata: [DONE]\n\n",
         );
         assert_eq!((r.thinking.as_str(), r.text.as_str()), ("hm", ""));
+        assert!(!r.truncated);
+
+        // 出力上限で切れた応答（思考の途中で終わり、ツール呼び出しが無い）
+        let cut = run(
+            Kind::OpenAi,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Let me run the tests:\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        );
+        assert!(cut.truncated && cut.calls.is_empty());
+        let mut llm = Llm::new(Kind::OpenAi, "http://x/v1", None);
+        llm.max_tokens = Some(16000);
+        let body: Value = serde_json::from_slice(llm.build(&req).build().unwrap().body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["max_tokens"], 16000);
     }
 
     fn run(kind: Kind, sse: &str) -> LlmResponse {

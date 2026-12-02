@@ -98,6 +98,9 @@ pub struct Provider {
     /// role = "tool" や tool_calls の履歴をモデルに渡さないプロバイダ向け（渡らないとモデルは同じツールを呼び続ける）
     #[serde(default)]
     pub tool_history_as_text: bool,
+    /// 1 回の応答の出力トークン上限（思考を含む）。省略時、openai_compat は送らない（プロバイダの既定値になる）、
+    /// anthropic は 16000
+    pub max_tokens: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -217,7 +220,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     let provider_name = bot.model_provider.or(d.model_provider.clone());
     let provider = match &provider_name {
         Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
-        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false },
+        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, max_tokens: None },
     };
     if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
         return Err(format!("unknown provider kind `{}`", provider.kind));

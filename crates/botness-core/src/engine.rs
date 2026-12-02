@@ -539,6 +539,15 @@ impl Engine {
         })?;
         // 本文の @bot は配らない。Bot が他の Bot を起こすのは mention ツールだけ
         self.emit_entry(id, seq);
+        // 出力上限で切れて、ツールを呼ぶ前に終わった応答は「やり終えた」ではない。続けるよう伝えて次の呼び出しへ進む
+        // （max_steps_per_wake の手数に入るので、切れ続けても止まる）
+        if r.truncated && r.calls.is_empty() {
+            let note = "[botness] Your previous reply was cut off by the output token limit before you finished. \
+                        Continue from where you stopped. Keep your thinking short, and if you were about to call a tool, call it now.";
+            if let Some(s) = self.store.with(|db| db.insert_entry(id, &NewEntry::new(turn, "user", json!({"text": note, "source": "system"}))))? {
+                self.emit_entry(id, s);
+            }
+        }
         let stats = TurnStats {
             turn,
             usage: r.usage,
