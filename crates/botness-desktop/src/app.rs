@@ -51,6 +51,15 @@ fn centered(child: impl IntoElement) -> Div {
 /// ツールの出力を開いたときに見せる最大行数
 const OUTPUT_LINES: usize = 400;
 
+/// ストリーム中の出力を見せる枠の最大の高さ。超えた分は枠の中でスクロールする
+const LIVE_HEIGHT: f32 = 220.;
+/// 枠の上下をぼかす高さ
+const LIVE_FADE: f32 = 28.;
+/// 1 フレームで残りの距離のどれだけ進むか（0〜1。大きいほど速く追いつく）
+const LIVE_LERP: f32 = 0.18;
+/// 枠に入れておく末尾の行数
+const LIVE_KEEP_LINES: usize = 200;
+
 /// 判断の帯やレビューで、入力欄に何を書いているか
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -110,6 +119,9 @@ pub struct BotnessApp {
     new_bot_input: Entity<InputState>,
     /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
     expanded: HashSet<String>,
+    /// ストリーム中の出力の枠のスクロール位置（描画中の値。目標は一番下）
+    live_scroll: ScrollHandle,
+    live_offset: f32,
     /// 入力欄の placeholder を合わせた Bot
     placeholder_for: Option<String>,
     _subs: Vec<Subscription>,
@@ -301,6 +313,8 @@ impl BotnessApp {
             creating: None,
             new_bot_input,
             expanded: HashSet::new(),
+            live_scroll: ScrollHandle::new(),
+            live_offset: 0.,
             placeholder_for: None,
             mention: None,
             _subs: subs,
@@ -367,6 +381,11 @@ impl BotnessApp {
     fn sync_rows(&mut self) {
         let new = self.model.rows();
         let touched = std::mem::take(&mut self.model.touched);
+        // ストリームが終わったら、次のストリームは枠の先頭から始める
+        if new.last() != Some(&Row::Live) {
+            self.live_offset = 0.;
+            self.live_scroll.set_offset(point(px(0.), px(0.)));
+        }
         if new == self.rows {
             let n = new.len();
             if touched {
@@ -1019,7 +1038,7 @@ impl BotnessApp {
         }
     }
 
-    fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // 連続した Bot の応答は 1 つのまとまりとして詰めて表示する
         let join = if self.is_bot_row(Some(ix)) {
             Join { before: self.is_bot_row(ix.checked_sub(1)), after: self.is_bot_row(Some(ix + 1)) }
@@ -1034,17 +1053,58 @@ impl BotnessApp {
             Some(Row::Live) => {
                 let bot = self.model.selected.clone().unwrap_or_default();
                 let live = self.model.live.get(&bot).cloned().unwrap_or_default();
-                let tail: Vec<&str> = live.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
+                // 描画が重くならないように末尾だけ持つ（枠の高さより十分多い行数）
+                let tail: Vec<&str> = live.lines().rev().take(LIVE_KEEP_LINES).collect::<Vec<_>>().into_iter().rev().collect();
                 let caret = div().w(px(7.)).h(px(15.)).flex_none().bg(c(pal::TEXT)).with_animation(
                     "caret",
                     Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 0.9)),
                     |d, t| d.opacity(t),
                 );
+                // 一番下へ毎フレーム少しずつ近づける（LERP）。前のフレームの計測結果を目標に使う
+                let target = f32::from(self.live_scroll.max_offset().height);
+                let gap = target - self.live_offset;
+                if gap.abs() > 0.5 {
+                    self.live_offset += gap * LIVE_LERP;
+                    window.request_animation_frame();
+                } else {
+                    self.live_offset = target;
+                }
+                self.live_scroll.set_offset(point(px(0.), px(-self.live_offset)));
+                let overflow = target > 0.5;
+                let fade = |angle: f32| {
+                    div().absolute().left_0().right_0().h(px(LIVE_FADE)).bg(linear_gradient(
+                        angle,
+                        linear_color_stop(c(pal::BG).opacity(0.), 0.),
+                        linear_color_stop(c(pal::BG), 1.),
+                    ))
+                };
+                let text = h_flex()
+                    .items_end()
+                    .gap_1()
+                    // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
+                    .child(div().min_w_0().text_color(c(pal::MUTED)).child(tail.join("\n")))
+                    .child(caret);
+                let window_el = div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("live-scroll")
+                            .w_full()
+                            .max_h(px(LIVE_HEIGHT))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.live_scroll)
+                            // 上下のフェードに文字が隠れきらないように余白を取る
+                            .when(overflow, |d| d.py(px(LIVE_FADE / 2.)))
+                            .child(text),
+                    )
+                    // 上端は 0 度（下から上へ透明 → 背景色）、下端は 180 度
+                    .when(overflow && self.live_offset > 1., |d| d.child(fade(0.).top_0()))
+                    .when(overflow && gap.abs() > 1., |d| d.child(fade(180.).bottom_0()));
                 Self::turn_in(
                     None,
                     (!join.before).then(|| div().text_xs().text_color(c(pal::FAINT)).child(bot).into_any_element()),
-                    // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
-                    h_flex().items_end().gap_1().child(div().min_w_0().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret),
+                    window_el,
                     join,
                 )
                 .into_any_element()
