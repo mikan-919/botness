@@ -288,11 +288,7 @@ mod tests {
         let m = HostToRunner::FsEdit {
             id: 1,
             path: "a".into(),
-            edits: vec![AnchorEdit {
-                start: LineAnchor { line: 2, hash: "abcd".into() },
-                end: None,
-                edit: EditOp::InsertAfter { content: "x".into() },
-            }],
+            edits: vec![AnchorEdit { start: LineAnchor { line: 2, hash: "abcd".into() }, end: None, edit: EditOp::InsertAfter { content: "x".into() } }],
             expected_sha256: None,
         };
         let s = serde_json::to_string(&m).unwrap();

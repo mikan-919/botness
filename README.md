@@ -1,42 +1,462 @@
 # botness
 
-セルフホストのボット型エージェントハーネス。設計は [docs/design-spec-v4.md](docs/design-spec-v4.md)。
+botness は、自分のマシンで動かす Bot 型のエージェントハーネス（LLM にツールを使わせて作業させる実行環境）です。チャットのような使い捨てのセッションを持たず、Bot ごとに 1 本の長く続くタイムラインと、専用の永続 Docker コンテナを割り当てます。ホスト側の常駐プロセス `botnessd` が LLM 呼び出し、状態の保存、MCP（Model Context Protocol、外部ツールを LLM に提供するための共通プロトコル）サーバーの実行を受け持ち、コンテナ内ではコマンド実行とファイル操作だけを行います。API キーなどの秘密情報はコンテナへ渡しません。
 
-現状はヘッドレス実行のみ。使い捨ての Docker コンテナに作業ディレクトリをマウントし、OpenAI 互換 API の LLM にツール（`bash`、`fs_read`、`fs_edit`、`fs_write`）を使わせる。
+設計の全体は [docs/design-spec-v4.md](docs/design-spec-v4.md) にあります。この README は、その実装の使い方を説明します。
+
+```text
+$ botness ctl status
+BOTS
+  alice            idle         inkling-2-mini           blocking=0
+  bob              idle         inkling-2-mini           blocking=0
+OPEN ITEMS
+  item-1a2355fa5d01adb337875e5 deliverable alice       hello
+SHARED TASKS
+  t-1a23559a5b66d93ea551e60 → bob        done     hello file
+```
+
+## 目次
+
+- [特徴](#特徴)
+- [必要なもの](#必要なもの)
+- [ビルド](#ビルド)
+- [最初の実行（ヘッドレス）](#最初の実行ヘッドレス)
+- [daemon と Bot の常駐運用](#daemon-と-bot-の常駐運用)
+- [TUI](#tui)
+- [botness ctl](#botness-ctl)
+- [設定](#設定)
+- [ツール](#ツール)
+- [Bot 間の協調](#bot-間の協調)
+- [コンテキストの管理](#コンテキストの管理)
+- [承認と人間への質問](#承認と人間への質問)
+- [ベンチマークと計測](#ベンチマークと計測)
+- [ホストのリポジトリとの受け渡し](#ホストのリポジトリとの受け渡し)
+- [隔離の仕組み](#隔離の仕組み)
+- [制約と既知の問題](#制約と既知の問題)
+- [開発](#開発)
+
+## 特徴
+
+- **Bot 単位の永続環境:** Bot ごとに `~/.botness/workspaces/<bot_id>/` を `/workspace` にマウントした Docker コンテナを持ちます。clone したリポジトリやビルドキャッシュは次の作業でも残ります。
+- **クラッシュ後の再開:** LLM 呼び出しとツール実行は SQLite に事前記録してから行います。`botnessd` が途中で落ちても、再起動後にコンテナ内で走っていたコマンドの結果を回収して続きから再開します。
+- **人間の判断待ちで止まる:** 承認が必要なツール呼び出しや `ask_user` は受信箱（`bot_items`）に積み、Bot はメモリを使わずに無期限に待ちます。返答すると、止まったツール呼び出しから再開します。
+- **古い出力をコンテキストから抜く:** 読み直したファイル、書き換えたファイルの古い内容、長いコマンド出力を 1 行のスタブに置き換え（Supersede）、元の内容は `read_history` で取り出せます。
+- **行ハッシュによる編集:** `fs_read` は各行に `行番号:ハッシュ` を付けて返し、`fs_edit` はそのアンカーで編集位置を指定します。内容が変わった行への誤編集はコンテナ内の runner が拒否します。
+- **Bot 間の協調:** 依存関係付きのタスクキュー（shared tasks）、全 Bot が見る共有ボード（shared context）、`@bot_id` メンションで、親エージェントを置かずに作業を受け渡します。
+- **ベンチマーク向けのヘッドレス実行:** 使い捨てコンテナでタスクを 1 件ずつ完走させ、ターンごとのトークン数、TTFT（最初のトークンが返るまでの時間）、Supersede の削減量、編集の失敗数を JSONL で記録します。
+
+## 必要なもの
+
+| 項目 | 内容 |
+| --- | --- |
+| OS | Linux（x86_64）。WSL2 上の NixOS で動作を確認しています |
+| Docker | rootful の Docker。UID を書き換える rootless Docker、Podman、Docker Desktop for Mac は想定していません（[隔離の仕組み](#隔離の仕組み)） |
+| ビルド | Nix（`nix develop` で Rust と musl ターゲットが入ります）、または Rust と `x86_64-unknown-linux-musl` ターゲット |
+| LLM | OpenAI 互換の Chat Completions API、Anthropic Messages API、Google Gemini API のいずれか |
+| MCP（任意） | stdio で起動するサーバー、または streamable HTTP のサーバー |
+
+## ビルド
+
+コンテナ内で動く `botness-runner` は musl で静的リンクする必要があります。ホスト側の `botnessd` と `botness` は通常のビルドで構いません。
 
 ```sh
 nix develop
-OPENAI_API_KEY=... cargo run -- run --prompt "..." --trace trace.jsonl
-# ローカル LLM
-cargo run -- run --base-url http://127.0.0.1:8000/v1 --model <id> --prompt "..."
-# Supersede なしで比較
-cargo run -- run --no-supersede --prompt "..." --trace off.jsonl
+cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
+cargo build --release -p botness-daemon -p botness-tui
 ```
 
-`--trace` にはターンごとの入出力トークン、キャッシュヒット、応答時間、Supersede で削った文字数、編集失敗数を JSONL で書く。
+できる実行ファイルは次の 3 つです。
+
+| ファイル | 役割 |
+| --- | --- |
+| `target/release/botnessd` | 常駐 daemon |
+| `target/release/botness` | TUI、ヘッドレス実行、`ctl`、`repo` |
+| `target/x86_64-unknown-linux-musl/release/botness-runner` | コンテナ内の runner |
+
+runner は次の順で探します: `config.toml` の `runner_path`、環境変数 `BOTNESS_RUNNER`、実行ファイルと同じディレクトリ、ビルドディレクトリ内の musl 版。動的リンクのバイナリ（`cargo build` で `target/debug/botness-runner` にできるもの）は自動で除外します。
+
+## 最初の実行（ヘッドレス）
+
+daemon を使わずに、使い捨てコンテナで 1 件のタスクを実行します。ローカルの OpenAI 互換サーバーを使う場合の例です。
+
+1. `~/.botness/config.toml` を作ります。
+
+   ```toml
+   [defaults]
+   model_provider = "local"
+   model_id = "inkling-2-mini"
+
+   [providers.local]
+   kind = "openai_compat"
+   base_url = "http://127.0.0.1:8080/v1"
+   ```
+
+2. 作業ディレクトリを用意して実行します。
+
+   ```sh
+   mkdir ws && printf 'def add(a, b):\n    return a - b\n' > ws/calc.py
+   botness run --headless --ephemeral --workspace ws \
+     --prompt "calc.py の add 関数のバグを fs_read と fs_edit で直して、cat で確認して。"
+   ```
+
+   モデルの出力は標準エラーに流れ、最後の返答が標準出力に出ます。終了後、`ws/calc.py` は `return a + b` に変わっています。
+
+終了コードは次のとおりです。
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 完了 |
+| 1 | エラー、または `max_steps_per_wake` に到達 |
+| 2 | `--on-wait fail` を指定していて、承認か質問の待ちで止まった |
+
+`run` の主なオプションです。
+
+| オプション | 説明 |
+| --- | --- |
+| `--ephemeral` | 一時ディレクトリに DB と作業領域を作り、終了時にコンテナごと消します。付けない場合は `--bot` が必須で、その Bot の永続コンテナと `~/.botness/botness.db` を使います（daemon 起動中は使えません） |
+| `--bot <bot_id>` | `bots/<bot_id>/` の設定、AGENTS.md、Skill、mcp.json を使います |
+| `--workspace <dir>` | `--ephemeral` のとき、一時ディレクトリの代わりにマウントするディレクトリ（終了後も残ります） |
+| `--on-wait <mode>` | 承認・質問が起きたときの動作。`auto-approve`（既定）、`deny`、`fail` |
+| `--model` `--base-url` `--image` `--max-steps` | 設定ファイルの値を上書きします |
+| `--trace <file>` | ターンごとの計測を JSONL で追記します |
+| `--bench-jsonl <file>` | 複数タスクを順に実行します（[ベンチマークと計測](#ベンチマークと計測)） |
+| `--no-supersede` / `--edit-mode old_string` | A/B 比較用の切り替え |
+| `--quiet` | モデル出力を標準エラーに流しません |
+
+## daemon と Bot の常駐運用
+
+1. Bot のディレクトリを作ります。ディレクトリ名がそのまま `bot_id` になります（`[a-z0-9_-]` のみ）。
+
+   ```sh
+   mkdir -p ~/.botness/bots/coder
+   printf 'name = "coder"\nmax_steps_per_wake = 50\n' > ~/.botness/bots/coder/bot.toml
+   echo "main ブランチへ直接 push しない。" > ~/.botness/bots/coder/AGENTS.md
+   ```
+
+2. daemon を起動します。`bots/` 以下の Bot ごとにコンテナを作成（既存なら起動）します。
+
+   ```sh
+   botnessd
+   # botnessd: listening on /home/you/.botness/daemon.sock
+   # botnessd: coder started (container 98a88fa6ef25)
+   ```
+
+3. 別の端末から TUI を開くか、`botness ctl` で指示を送ります。
+
+   ```sh
+   botness ctl send coder "このリポジトリのテストを実行して結果を教えて" --wait
+   ```
+
+daemon を止めてもコンテナは残り、次の起動時に作業を再開します。`botness ctl stop <bot>` で止めた Bot は、daemon を再起動しても `ctl start` するまで止まったままです。daemon 起動中に追加した Bot は `botness ctl reload <bot>` で取り込みます。
+
+Bot が作業中に届いた指示やメンションは `pending_messages` に積まれ、作業が終わってから順に処理されます。
+
+## TUI
+
+`botness` を引数なしで実行すると、daemon に接続した TUI を開きます。
+
+```text
+┌Bots──────────┐┌@alice — idle — inkling-2-mini──────────────────┐┌Inbox──────────────────────┐
+│● alice       ││#47 ▶ Run bash: echo tui-ok, then reply ...      ││deliverable @alice hello   │
+│● bob         ││→ bash({"cmd":"echo tui-ok"})                    ││  added second line        │
+│● carol       ││#49 exit_code=0                                  ││                           │
+│              ││    --- stdout ---                               ││                           │
+└──────────────┘│    tui-ok                                       ││                           │
+┌Shared tasks──┐│`tui-ok`                                         ││                           │
+│done →bob ... │└─────────────────────────────────────────────────┘└───────────────────────────┘
+```
+
+左に Bot と shared task、中央に選んだ Bot のタイムライン（実行中の出力も表示）、右に受信箱、下に入力欄があります。Supersede されたエントリは `[superseded: 理由]` と表示します。
+
+| キー | 場所 | 動作 |
+| --- | --- | --- |
+| `Tab` | 全体 | Bot 一覧と受信箱の間でフォーカスを移す |
+| `Enter` / `i` | 全体 | 入力欄へ移る。送信先は選択中の Bot。`/group ` で始めると `@bot_id` 宛てのグループメッセージ |
+| `PgUp` / `PgDn` | 全体 | タイムラインをスクロール |
+| `j` `k` | Bot 一覧 | Bot を選ぶ |
+| `s` `S` `R` `c` | Bot 一覧 | 起動、停止、設定の再読込、実行中の作業の中断 |
+| `j` `k` | 受信箱 | 項目を選ぶ |
+| `a` `d` `r` `e` `x` | 受信箱 | 承認、却下（理由を入力）、返信、引数を編集して承認（JSON）、却下せず閉じる |
+| `v` | 受信箱 | 成果物の diff を開く |
+| `j` `k` `c` `s` `Esc` | diff 表示 | 行を選ぶ、その行にコメント、コメントをまとめて差し戻す、閉じる |
+| `q` / `Ctrl-C` | 全体 | 終了 |
+
+## botness ctl
+
+スクリプトから daemon を操作するための CLI です。
+
+| 命令 | 説明 |
+| --- | --- |
+| `status` | Bot、未処理の受信箱項目、shared task の一覧 |
+| `send <bot> <text> [--wait]` | 指示を送る。`--wait` を付けると出力を流し、Bot が止まったら終わる（idle で 0、人間待ちで 2、エラーで 1） |
+| `group <text>` | 本文中の `@bot_id` 全員に送る |
+| `timeline <bot> [件数] [--all]` | タイムラインを表示。`--all` で Supersede されたエントリも表示 |
+| `watch [bot]` | daemon のイベントを JSON で流し続ける |
+| `resolve <item> approve` | 承認 |
+| `resolve <item> deny [理由]` | 却下 |
+| `resolve <item> reply <text>` | 返信（`ask_user` の答え、提案や成果物への返事） |
+| `resolve <item> edit <json>` | 引数を書き換えて承認 |
+| `resolve <item> changes <要約> [path:line:comment ...]` | 成果物に行コメント付きで差し戻す |
+| `resolve <item> dismiss` | 閉じる |
+| `start` / `stop` / `cancel` / `reload <bot>` | Bot の起動、停止、作業の中断、設定の再読込 |
 
 ## 設定
 
-`~/.botness/config.toml`（`BOTNESS_HOME` で場所を変更可）と `~/.botness/bots/<bot_id>/bot.toml` を `--bot <bot_id>` で読む。優先順位はコマンドラインの引数、`bot.toml`、`config.toml` の `[defaults]` の順。
+`~/.botness/` のレイアウトです。場所は環境変数 `BOTNESS_HOME` で変えられます。
 
-```toml
-# ~/.botness/config.toml
-[defaults]
-model_provider = "local"
-
-[providers.local]
-kind = "openai_compat"
-base_url = "http://127.0.0.1:8080/v1"
-api_key_env = "LOCAL_LLM_API_KEY"   # 未設定なら Authorization ヘッダを付けない
+```text
+~/.botness/
+├── config.toml            全体設定（プロバイダ、既定モデル、イメージなど）
+├── .env                   秘密情報（KEY=VALUE）。mcp.json の ${VAR} から参照
+├── daemon.sock            botnessd との通信（0600）
+├── botness.db             SQLite（WAL、FTS5）
+├── traces/botnessd.jsonl  daemon 実行時の計測
+├── run/<bot_id>/          runner のソケット
+├── workspaces/<bot_id>/   コンテナの /workspace
+├── shared/                全コンテナの /shared
+├── artifacts/<task_id>/   全コンテナの /artifacts。shared task の受け渡し場所
+└── bots/<bot_id>/
+    ├── bot.toml           Bot 個別の設定
+    ├── AGENTS.md          人間だけが編集する絶対ルール
+    ├── SOUL.md            役割。Bot は propose_soul_edit で変更を提案し、承認後に反映
+    ├── MEMORY.md          Bot が更新する長期記憶
+    ├── memory_snapshots/  MEMORY.md の更新前の版
+    ├── skills/            SKILL.md（skills/<name>/SKILL.md または skills/<name>.md）
+    └── mcp.json           ホスト側で起動する MCP サーバー
 ```
 
+AGENTS.md、SOUL.md、MEMORY.md、Skill の一覧（名前と 1 行説明）はシステムプロンプトの先頭に入ります。Bot のディレクトリはコンテナにマウントしないので、Bot はこれらを専用ツール経由でしか変更できません。
+
+### config.toml
+
 ```toml
-# ~/.botness/bots/coder/bot.toml
+runner_path = "/opt/botness/botness-runner"   # 省略可
+
+[defaults]
+model_provider = "openai_main"
+model_id = "gpt-5"
+context_window = 200000
+docker_image = "ubuntu:24.04"
+max_steps_per_wake = 150
+
+[providers.openai_main]
+kind = "openai_compat"                 # "openai_compat" | "anthropic" | "gemini"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"         # この名前の環境変数（または .env）から読む
+```
+
+`base_url` と `api_key_env` を省略した場合の既定値です。
+
+| kind | base_url | api_key_env |
+| --- | --- | --- |
+| `openai_compat` | `https://api.openai.com/v1` | `OPENAI_API_KEY` |
+| `anthropic` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta` | `GEMINI_API_KEY` |
+
+API キーが見つからない場合は認証ヘッダを付けずに送ります（認証不要のローカルサーバー向け）。
+
+### bot.toml
+
+```toml
 name = "coder"
-model_id = "inkling-2-mini"
-max_steps_per_wake = 30
+model_provider = "openai_main"   # 省略時は config.toml の [defaults]
+model_id = "gpt-5"
+context_window = 200000
+docker_image = "rust:1.85-bookworm"
+max_steps_per_wake = 200
+
+[routines]
+look_around_enabled = true
+look_around_cron = "0 */4 * * *"
+memory_upkeep_enabled = true
+memory_upkeep_cron = "0 23 * * *"
+
+[[routines.cron]]                # 任意のプロンプトを定期実行
+cron = "0 9 * * 1"
+prompt = "依存パッケージの更新を確認して"
+
+[approval]
+mcp_default = "ask"              # MCP ツールの既定: "ask" | "allow" | "deny"
+allow = ["mcp__github__get_*", "mcp__github__list_*"]
+deny = []                        # 名前が一致したツールは常に拒否（組み込みツールにも効く）
+```
+
+値の優先順位は、コマンドラインの引数、`bot.toml`、`config.toml` の `[defaults]`、組み込みの既定値の順です。
+
+| 項目 | 既定値 | 説明 |
+| --- | --- | --- |
+| `model_id` | `gpt-5` | 使うモデル |
+| `context_window` | `200000` | Compaction の判定に使うトークン数 |
+| `docker_image` | `ubuntu:24.04` | コンテナのイメージ。bash が無ければ `/bin/sh` を使う |
+| `max_steps_per_wake` | `150` | 1 回の作業での LLM 呼び出し回数の上限。超えると受信箱に報告して止まる |
+| `look_around_cron` | `0 */4 * * *` | 見回り（読取専用で巡回し、提案を受信箱に積む） |
+| `memory_upkeep_cron` | `0 23 * * *` | 記憶整理（その日に動いた日だけ、履歴を振り返って MEMORY.md を整理する） |
+
+cron 式は 5 項目（分 時 日 月 曜日）で、ローカル時刻で解釈します。
+
+### mcp.json
+
+```json
+{
+  "mcpServers": {
+    "github": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    },
+    "internal_api": {
+      "transport": "streamable_http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${INTERNAL_TOKEN}" }
+    }
+  }
+}
+```
+
+MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホストの環境変数と `~/.botness/.env` から展開します。ツール名は `mcp__<server>__<tool>` になり、既定では呼ぶたびに承認が必要です。起動に失敗したサーバーは飛ばし、TUI にエラーとして表示します。
+
+## ツール
+
+| ツール | 実行場所 | 既定の承認 | 説明 |
+| --- | --- | --- | --- |
+| `fs_read` | コンテナ | 不要 | `行番号:ハッシュ\| 内容` 形式で読む |
+| `fs_edit` | コンテナ | 不要 | アンカーで置換・削除・挿入。200 行以下なら編集後の全文を新しいアンカー付きで返す |
+| `fs_write` | コンテナ | 不要 | 新規作成・全体の上書き |
+| `bash` | コンテナ | 不要 | コマンド実行（既定 120 秒で打ち切り） |
+| `load_skill` | ホスト | 不要 | Skill の本文を読み込む |
+| `search_history` / `read_history` | ホスト | 不要 | 全タイムラインの全文検索、元の内容の取得 |
+| `read_memory` / `update_memory` | ホスト | 不要 | MEMORY.md の読み書き（書く前に版を保存） |
+| `propose_soul_edit` | ホスト | 常に必要 | SOUL.md の変更提案 |
+| `ask_user` | ホスト | 返答待ち | 人間への質問 |
+| `submit_deliverable` | ホスト | 待たない | ブランチ名、diff、成果物のパスを受信箱に載せる（マージはしない） |
+| `subagent` | ホスト＋同じコンテナ | 不要 | 使い捨てのサブエージェント。既定は読取専用、入れ子は不可 |
+| `publish_fact` / `publish_correction` | ホスト | 不要 | shared context への投稿 |
+| `create_shared_task` | ホスト | 不要 | 他の Bot へのタスク登録 |
+| `expand` / `apply` | ホスト＋コンテナ | 不要 | `/artifacts/<task_id>/` の読込、`/workspace` への複製 |
+| `suggest` | ホスト | 待たない | 見回りのときだけ使える提案の登録 |
+| `mcp__*` | ホスト | `mcp_default` | MCP ツール |
+
+見回り、記憶整理、読取専用のサブエージェントでは、MCP ツールを公開せず、`bash` をカーネルで書込禁止にした状態で実行します。
+
+## Bot 間の協調
+
+- **shared task:** `create_shared_task(target_bot, scope, prompt, depends_on)` で登録します。依存タスクがすべて `done` になり、宛先の Bot が待機中になると、daemon が自動で割り当てます（登録時と 10 秒ごとに確認）。割り当てには 120 秒のリースを付け、作業中は 30 秒ごとに延長します。daemon が落ちてリースが切れたタスクは `open` に戻ります。Bot が作業を終えると `done`、エラーや中断で終わると `failed` になり、結果は shared context に投稿されます。依存タスクが `failed` になった場合、後続は取り消さずに残し、受信箱で知らせます。
+- **受け渡し:** 成果物は `/artifacts/<task_id>/` に置きます。受け取る側は `expand` で読み、`apply` で `/workspace` に複製します。
+- **shared context:** `publish_fact` などの投稿は、他の Bot が次に指示を受け取るときに、その指示の先頭に添えて渡します。
+- **メンション:** Bot の返答や `/group` メッセージ中の `@bot_id` は、その Bot に届きます。コードブロックとインラインコードの中は無視します。Bot 同士のメンションの往復は 4 段までで、それ以上は配送しません。
+
+## コンテキストの管理
+
+タイムラインは SQLite に追記だけで保存し、LLM に送るときに次の置き換えをした投影を作ります。
+
+| きっかけ | 対象 | 処理 |
+| --- | --- | --- |
+| `fs_read` | 同じファイルの、新しい範囲に完全に含まれる過去の読込 | スタブに置換（re_read） |
+| `fs_edit` / `fs_write` / `apply` | 同じファイルの過去の読込と書込の本文 | スタブに置換（mutated） |
+| 8 KB または 120 行を超える `bash` 出力 | 4 ターン経過したもの | 先頭と末尾の数行だけ残す（ttl_expired） |
+| 作業の完了 | 読み込んだ Skill と `expand` の結果 | スタブに置換（task_completed） |
+| 推定入力が `context_window` の 75% | 直近 6 ターンより前 | LLM で要約し、要約に置き換える（compacted） |
+
+スタブは `[superseded seq=12 reason=mutated ref=read_history(12) size=340B]` の形です。`fs_edit` / `fs_write` は、同じファイルの直近の読込から `expected_sha256` を自動で付け、他の手段でファイルが変わっていれば書き込みを拒否します。
+
+## 承認と人間への質問
+
+承認が必要な呼び出し、`ask_user`、ステップ上限への到達、依存タスクの失敗は、受信箱の項目になります。Bot を止める項目（blocking）があるあいだ、Bot は `waiting_item` 状態で待ち、すべて処理されると止まったところから再開します。
+
+| 判断 | 承認項目 | ask_user | 成果物 | ステップ上限 |
+| --- | --- | --- | --- | --- |
+| approve | 実行 | 「コメントなし」で再開 | — | 続行 |
+| edit | 書き換えた引数で実行 | — | — | — |
+| reply | 実行せず、コメントを返す | 答えとして返す | 新しい指示として届く | 新しい指示として届く |
+| changes | — | — | 行コメント付きで差し戻す | — |
+| deny / dismiss | 実行せず、理由を返す | 返答なしとして返す | 閉じる | その作業を終える |
+
+## ベンチマークと計測
+
+`--bench-jsonl` は 1 行 1 タスクのファイルを読み、タスクごとに使い捨てコンテナで実行します。
+
+```json
+{"id": "fix-add", "prompt": "In /workspace/calc.py the add function subtracts. Fix only add.", "workspace": "/tmp/bench/w1"}
+{"id": "rename", "prompt": "In /workspace/main.rs rename greet to welcome everywhere.", "workspace": "/tmp/bench/w2", "image": "rust:1.85-bookworm"}
 ```
 
 ```sh
-cargo run -- run --bot coder --workspace ./ws --prompt "..."
+botness run --headless --ephemeral --quiet --bench-jsonl tasks.jsonl --trace a.jsonl
+botness run --headless --ephemeral --quiet --bench-jsonl tasks.jsonl --trace b.jsonl \
+  --no-supersede --edit-mode old_string
 ```
+
+標準出力には 1 タスク 1 行の結果（`{"id", "exit_code", "final"}`）が出ます。トレースの 1 行は 1 回の LLM 呼び出しで、主な項目は次のとおりです。
+
+| 項目 | 内容 |
+| --- | --- |
+| `label` | タスク ID |
+| `input_tokens` / `output_tokens` | 入出力トークン（入力はキャッシュ分を含む） |
+| `cache_read_tokens` / `cache_write_tokens` | プロンプトキャッシュの読み書き |
+| `ttft_ms` / `latency_ms` | 最初のトークンまでの時間、応答全体の時間 |
+| `superseded_bytes` / `superseded_tokens` | そのターンで Supersede によって減った量（トークンは文字数 / 3.5 の概算） |
+| `edit_retries` | 失敗した `fs_edit` の数 |
+| `tools` / `tool_ms` | ツールごとの所要時間と成否 |
+| `supersede` / `edit_mode` | A/B の設定 |
+
+集計例（jq）:
+
+```sh
+jq -s -c 'group_by(.label)[] | {label: .[0].label, turns: length,
+  input: (map(.input_tokens)|add), edit_retries: (map(.edit_retries)|add)}' a.jsonl
+```
+
+daemon で動かしているときの計測は `~/.botness/traces/botnessd.jsonl` に追記されます。
+
+## ホストのリポジトリとの受け渡し
+
+ホストの `.git` はコンテナにマウントしません。代わりに独立したクローンを送り込み、成果をブランチとして回収します。
+
+```sh
+# ホストのリポジトリを Bot の /workspace/<repo名> に clone（origin は外す）
+botness repo push-clone coder ~/src/myapp
+
+# Bot が作ったブランチを、ホストのリポジトリの refs/remotes/botness/coder/* に取り込む
+cd ~/src/myapp
+botness repo fetch coder myapp
+git log botness/coder/feature-x
+```
+
+## 隔離の仕組み
+
+- コンテナは `--user 0:0 --cap-drop=ALL` に `SETUID`、`SETGID`、`CHOWN`、`DAC_OVERRIDE`、`KILL` だけを足して起動し、runner が root として常駐します。`KILL` は設計書に無い追加で、別 UID で動く子プロセスをタイムアウトや中断で止めるために必要です。
+- `bash` はホストの UID と重ならない `EXEC_UID`（10002、ホストが 10002 なら 10003）とホストの GID で実行し、`PR_SET_NO_NEW_PRIVS` を付けます。`/workspace`、`/shared`、`/artifacts` はグループ書込可なので、ホストの利用者と Bot の両方が読み書きできます。runner は起動時に、`/workspace` 以下のファイルをホストの GID・グループ書込可にそろえます（所有者は変えません）。
+- 読取専用の実行は、ホストのグループに属さない `10004:10004` で行うため、書き込みはカーネルが `EACCES` で拒否します。
+- runner のソケットはホスト利用者の `0700` ディレクトリ内に `0600` で置くので、`bash` からは接続できません。
+- コンテナのネットワークは Docker の既定（bridge）で、外部に接続できます。
+
+## 制約と既知の問題
+
+- Anthropic と Gemini のプロバイダは、ストリームの解析とリクエスト本文を単体テストで確認していますが、実際の API では未確認です。OpenAI 互換はローカルサーバーで確認しています。
+- Anthropic の拡張思考（thinking）は有効にしていません。
+- MCP は stdio と streamable HTTP のツール呼び出しに対応しています。リソースやプロンプトの機能、サーバーからの要求（ping 以外）は扱いません。
+- `bash` で起動したバックグラウンドプロセスは、そのコマンドの終了時に止まります。
+- `bash` でファイルを書き換えても Supersede は発生しません（次の `fs_edit` は sha256 の不一致で拒否されるので、読み直しが必要になります）。
+- 見回りや記憶整理の途中で daemon が落ちた場合、再開後は通常モードで続きます。
+- ネットワークが開いているため、プロンプトインジェクション（読み込んだ外部の文章に埋め込まれた指示に従ってしまう攻撃）で `/workspace` の内容が外部に送られる経路は残ります。
+- `--on-wait auto-approve` では承認が必要なツールもすべて実行されます。
+
+## 開発
+
+```sh
+nix develop
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
+```
+
+| クレート | 内容 |
+| --- | --- |
+| `botness-protocol` | runner と TUI の通信で使う型（serde のみに依存） |
+| `botness-runner` | コンテナ内の runner。ハッシュアンカー編集、UID の切り替え、実行結果のリングバッファ |
+| `botness-core` | エージェントループ、コンテキスト管理、LLM 層、MCP クライアント、SQLite、ツール |
+| `botness-daemon` | `botnessd`。Bot の管理、Docker の制御、shared task の割り当て、スケジューラ、IPC |
+| `botness-tui` | `botness`。TUI、ヘッドレス実行、`ctl`、`repo` |
+
+daemon を試すときは、`BOTNESS_HOME=/tmp/bnt` のように別の場所を使うと手元の設定と分けられます。Unix ドメインソケットのパスは 108 バイトまでなので、`BOTNESS_HOME` は短いパスにしてください。既定以外の `BOTNESS_HOME` では、コンテナ名に場所のハッシュが入ります（`botness-f0f0a238-alice` など）。

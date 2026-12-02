@@ -332,8 +332,7 @@ fn row_item(r: &rusqlite::Row) -> rusqlite::Result<Item> {
     })
 }
 
-const ITEM_COLS: &str =
-    "item_id, bot_id, shared_task_id, entry_seq, tool_call_id, blocks_bot, kind, title, payload_json, status, response_json, created_at";
+const ITEM_COLS: &str = "item_id, bot_id, shared_task_id, entry_seq, tool_call_id, blocks_bot, kind, title, payload_json, status, response_json, created_at";
 
 fn row_shared_task(r: &rusqlite::Row) -> rusqlite::Result<SharedTask> {
     let deps: Option<String> = r.get(4)?;
@@ -478,10 +477,8 @@ impl Db<'_> {
         if n == 0 {
             return Ok(None);
         }
-        self.0.execute(
-            "INSERT INTO context_entries_fts (bot_id, seq, content_text) VALUES (?1, ?2, ?3)",
-            params![bot_id, seq, entry_text(e.role, &e.payload)],
-        )?;
+        self.0
+            .execute("INSERT INTO context_entries_fts (bot_id, seq, content_text) VALUES (?1, ?2, ?3)", params![bot_id, seq, entry_text(e.role, &e.payload)])?;
         Ok(Some(seq as u64))
     }
 
@@ -507,9 +504,7 @@ impl Db<'_> {
     }
 
     pub fn timeline(&self, bot_id: &str, before_seq: Option<u64>, limit: usize, include_superseded: bool) -> Result<Vec<TimelineEntry>> {
-        let mut st = self.0.prepare(&format!(
-            "SELECT {ENTRY_COLS} FROM context_entries WHERE bot_id = ?1 AND seq < ?2 ORDER BY seq DESC"
-        ))?;
+        let mut st = self.0.prepare(&format!("SELECT {ENTRY_COLS} FROM context_entries WHERE bot_id = ?1 AND seq < ?2 ORDER BY seq DESC"))?;
         let mut v = Vec::new();
         for e in st.query_map(params![bot_id, before_seq.map_or(i64::MAX, |s| s as i64)], row_entry)? {
             let e = e?;
@@ -549,11 +544,8 @@ impl Db<'_> {
     }
 
     pub fn entries_since(&self, bot_id: &str, since_ms: i64) -> Result<u64> {
-        Ok(self.0.query_row(
-            "SELECT COUNT(*) FROM context_entries WHERE bot_id = ?1 AND created_at >= ?2",
-            params![bot_id, since_ms],
-            |r| r.get::<_, i64>(0),
-        )? as u64)
+        Ok(self.0.query_row("SELECT COUNT(*) FROM context_entries WHERE bot_id = ?1 AND created_at >= ?2", params![bot_id, since_ms], |r| r.get::<_, i64>(0))?
+            as u64)
     }
 
     // ----- pending_messages -----
@@ -617,19 +609,14 @@ impl Db<'_> {
     }
 
     pub fn open_items(&self, bot_id: Option<&str>) -> Result<Vec<Item>> {
-        let mut st = self.0.prepare(&format!(
-            "SELECT {ITEM_COLS} FROM bot_items WHERE status = 'open' AND (?1 IS NULL OR bot_id = ?1) ORDER BY created_at"
-        ))?;
+        let mut st = self.0.prepare(&format!("SELECT {ITEM_COLS} FROM bot_items WHERE status = 'open' AND (?1 IS NULL OR bot_id = ?1) ORDER BY created_at"))?;
         let v = st.query_map([bot_id], row_item)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
     }
 
     pub fn open_blocking(&self, bot_id: &str) -> Result<usize> {
-        Ok(self.0.query_row(
-            "SELECT COUNT(*) FROM bot_items WHERE bot_id = ?1 AND status = 'open' AND blocks_bot = 1",
-            [bot_id],
-            |r| r.get::<_, i64>(0),
-        )? as usize)
+        Ok(self.0.query_row("SELECT COUNT(*) FROM bot_items WHERE bot_id = ?1 AND status = 'open' AND blocks_bot = 1", [bot_id], |r| r.get::<_, i64>(0))?
+            as usize)
     }
 
     pub fn resolve_item(&self, item_id: &str, status: &str, response: Option<&Value>) -> Result<()> {
@@ -674,20 +661,16 @@ impl Db<'_> {
     pub fn task(&self, key: &str) -> Result<Option<TaskRow>> {
         Ok(self
             .0
-            .query_row(
-                "SELECT task_id, tool_call_id, runner_exec_id, kind, replay_policy, status FROM tasks WHERE task_id = ?1",
-                [key],
-                |r| {
-                    Ok(TaskRow {
-                        task_id: r.get(0)?,
-                        tool_call_id: r.get(1)?,
-                        runner_exec_id: r.get::<_, Option<i64>>(2)?.map(|i| i as u64),
-                        kind: r.get(3)?,
-                        replay_policy: r.get(4)?,
-                        status: r.get(5)?,
-                    })
-                },
-            )
+            .query_row("SELECT task_id, tool_call_id, runner_exec_id, kind, replay_policy, status FROM tasks WHERE task_id = ?1", [key], |r| {
+                Ok(TaskRow {
+                    task_id: r.get(0)?,
+                    tool_call_id: r.get(1)?,
+                    runner_exec_id: r.get::<_, Option<i64>>(2)?.map(|i| i as u64),
+                    kind: r.get(3)?,
+                    replay_policy: r.get(4)?,
+                    status: r.get(5)?,
+                })
+            })
             .optional()?)
     }
 
@@ -701,11 +684,9 @@ impl Db<'_> {
     pub fn subagent_run(&self, owner_task_id: &str) -> Result<Option<(String, String, Option<String>)>> {
         Ok(self
             .0
-            .query_row(
-                "SELECT run_id, status, summary FROM subagent_runs WHERE owner_task_id = ?1 ORDER BY created_at DESC LIMIT 1",
-                [owner_task_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            .query_row("SELECT run_id, status, summary FROM subagent_runs WHERE owner_task_id = ?1 ORDER BY created_at DESC LIMIT 1", [owner_task_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?)
     }
 
@@ -733,9 +714,8 @@ impl Db<'_> {
     }
 
     pub fn due_schedules(&self, now: i64) -> Result<Vec<Schedule>> {
-        let mut st = self.0.prepare(
-            "SELECT schedule_id, bot_id, kind, cron_expr, prompt, next_run_at FROM schedules WHERE enabled = 1 AND next_run_at <= ?1",
-        )?;
+        let mut st =
+            self.0.prepare("SELECT schedule_id, bot_id, kind, cron_expr, prompt, next_run_at FROM schedules WHERE enabled = 1 AND next_run_at <= ?1")?;
         let v = st
             .query_map([now], |r| {
                 Ok(Schedule { schedule_id: r.get(0)?, bot_id: r.get(1)?, kind: r.get(2)?, cron_expr: r.get(3)?, prompt: r.get(4)?, next_run_at: r.get(5)? })
@@ -747,11 +727,9 @@ impl Db<'_> {
     pub fn schedule(&self, schedule_id: &str) -> Result<Option<Schedule>> {
         Ok(self
             .0
-            .query_row(
-                "SELECT schedule_id, bot_id, kind, cron_expr, prompt, next_run_at FROM schedules WHERE schedule_id = ?1",
-                [schedule_id],
-                |r| Ok(Schedule { schedule_id: r.get(0)?, bot_id: r.get(1)?, kind: r.get(2)?, cron_expr: r.get(3)?, prompt: r.get(4)?, next_run_at: r.get(5)? }),
-            )
+            .query_row("SELECT schedule_id, bot_id, kind, cron_expr, prompt, next_run_at FROM schedules WHERE schedule_id = ?1", [schedule_id], |r| {
+                Ok(Schedule { schedule_id: r.get(0)?, bot_id: r.get(1)?, kind: r.get(2)?, cron_expr: r.get(3)?, prompt: r.get(4)?, next_run_at: r.get(5)? })
+            })
             .optional()?)
     }
 
@@ -772,9 +750,7 @@ impl Db<'_> {
     }
 
     pub fn shared_tasks(&self, status: Option<&str>) -> Result<Vec<SharedTask>> {
-        let mut st = self.0.prepare(&format!(
-            "SELECT {SHARED_TASK_COLS} FROM shared_tasks WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at"
-        ))?;
+        let mut st = self.0.prepare(&format!("SELECT {SHARED_TASK_COLS} FROM shared_tasks WHERE (?1 IS NULL OR status = ?1) ORDER BY created_at"))?;
         let v = st.query_map([status], row_shared_task)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
     }
@@ -813,10 +789,7 @@ impl Db<'_> {
 
     /// リース切れの claimed を open に戻し、戻した件数を返す
     pub fn expire_leases(&self, now: i64) -> Result<usize> {
-        Ok(self.0.execute(
-            "UPDATE shared_tasks SET status = 'open', claimed_by = NULL WHERE status = 'claimed' AND liveness_at < ?1",
-            [now],
-        )?)
+        Ok(self.0.execute("UPDATE shared_tasks SET status = 'open', claimed_by = NULL WHERE status = 'claimed' AND liveness_at < ?1", [now])?)
     }
 
     // ----- shared_context -----
@@ -830,9 +803,8 @@ impl Db<'_> {
     }
 
     pub fn shared_context_since(&self, after_id: i64) -> Result<Vec<SharedContextEntry>> {
-        let mut st = self
-            .0
-            .prepare("SELECT entry_id, author_bot, task_id, kind, content, artifact_path FROM shared_context WHERE entry_id > ?1 ORDER BY entry_id")?;
+        let mut st =
+            self.0.prepare("SELECT entry_id, author_bot, task_id, kind, content, artifact_path FROM shared_context WHERE entry_id > ?1 ORDER BY entry_id")?;
         let v = st
             .query_map([after_id], |r| {
                 Ok(SharedContextEntry {

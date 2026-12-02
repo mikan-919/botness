@@ -348,14 +348,17 @@ impl Acc {
                 let u = &v["message"]["usage"];
                 self.usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
                 self.usage.cache_write_tokens = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-                self.usage.input_tokens =
-                    u["input_tokens"].as_u64().unwrap_or(0) + self.usage.cache_read_tokens + self.usage.cache_write_tokens;
+                self.usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0) + self.usage.cache_read_tokens + self.usage.cache_write_tokens;
                 self.usage.output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
             }
             "content_block_start" => {
                 let b = &v["content_block"];
                 if b["type"] == "tool_use" {
-                    self.calls.push(PartialCall { id: b["id"].as_str().unwrap_or("").into(), name: b["name"].as_str().unwrap_or("").into(), ..Default::default() });
+                    self.calls.push(PartialCall {
+                        id: b["id"].as_str().unwrap_or("").into(),
+                        name: b["name"].as_str().unwrap_or("").into(),
+                        ..Default::default()
+                    });
                     self.index.insert(v["index"].as_u64().unwrap_or(0), self.calls.len() - 1);
                     emit(DeltaKind::ToolCall, b["name"].as_str().unwrap_or(""));
                 }
@@ -433,7 +436,11 @@ impl Acc {
 // ---------------------------------------------------------------------------
 
 fn args_object(a: &Value) -> Value {
-    if a.is_object() { a.clone() } else { json!({}) }
+    if a.is_object() {
+        a.clone()
+    } else {
+        json!({})
+    }
 }
 
 fn openai_body(req: &LlmRequest) -> Value {
@@ -462,11 +469,8 @@ fn openai_body(req: &LlmRequest) -> Value {
     }
     let mut body = json!({"model": req.model, "messages": msgs, "stream": true, "stream_options": {"include_usage": true}});
     if !req.tools.is_empty() {
-        body["tools"] = req
-            .tools
-            .iter()
-            .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}}))
-            .collect();
+        body["tools"] =
+            req.tools.iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})).collect();
     }
     body
 }
@@ -506,7 +510,10 @@ fn anthropic_body(req: &LlmRequest) -> Value {
         }
     }
     let mark = |msgs: &mut Vec<(String, Vec<Value>)>, i: usize, j: Option<usize>| {
-        if let Some(b) = msgs.get_mut(i).and_then(|(_, b)| match j { Some(j) => b.get_mut(j), None => b.last_mut() }) {
+        if let Some(b) = msgs.get_mut(i).and_then(|(_, b)| match j {
+            Some(j) => b.get_mut(j),
+            None => b.last_mut(),
+        }) {
             b["cache_control"] = json!({"type": "ephemeral"});
         }
     };

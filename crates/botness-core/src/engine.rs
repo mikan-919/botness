@@ -12,7 +12,7 @@ use crate::prefix::{self, Mode};
 use crate::runner::{next_id, RunnerClient};
 use crate::store::{Entry, Item, NewEntry, Store};
 use crate::tools::{self, Policy, ToolCtx, ToolMode, ToolOutput};
-use crate::trace::{TurnStats, Tracer};
+use crate::trace::{Tracer, TurnStats};
 use anyhow::{bail, Result};
 use botness_protocol::{BotStatus, DaemonToTui, EntryLifecycle, ItemDecision, SupersedeReason, TimelineEntry};
 use serde_json::{json, Value};
@@ -28,6 +28,28 @@ pub struct BotRt {
     pub llm: Llm,
     /// 実行中の shared task (task_id, attempt_id)
     pub shared_task: Mutex<Option<(String, i64)>>,
+    /// A/B 比較用の切り替え
+    pub opts: RunOpts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditMode {
+    /// LINE:HASH アンカーで編集する（既定）
+    Anchor,
+    /// 比較用: old_string / new_string の文字列置換で編集する
+    OldString,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RunOpts {
+    pub supersede: bool,
+    pub edit_mode: EditMode,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        RunOpts { supersede: true, edit_mode: EditMode::Anchor }
+    }
 }
 
 /// 承認・質問が発生したときの振る舞い
@@ -86,11 +108,8 @@ fn tool_mode(m: Mode) -> ToolMode {
 /// 最新の assistant エントリと、その未回答の tool_call
 fn unanswered(entries: &[Entry]) -> Option<(Entry, Vec<ToolCall>)> {
     let a = entries.iter().rev().find(|e| e.role == "assistant" && !is_compacted(e))?;
-    let answered: std::collections::HashSet<&str> = entries
-        .iter()
-        .filter(|e| e.seq > a.seq && e.role == "tool_result")
-        .filter_map(|e| e.payload["tool_call_id"].as_str())
-        .collect();
+    let answered: std::collections::HashSet<&str> =
+        entries.iter().filter(|e| e.seq > a.seq && e.role == "tool_result").filter_map(|e| e.payload["tool_call_id"].as_str()).collect();
     let calls: Vec<ToolCall> = context::calls_of(a).into_iter().filter(|c| !answered.contains(c.id.as_str())).collect();
     (!calls.is_empty()).then(|| (a.clone(), calls))
 }
@@ -207,7 +226,7 @@ impl Engine {
                 continue;
             }
             if !needs_llm(&entries) {
-                self.finish_wake(id, &entries)?;
+                self.finish_wake(bot, &entries)?;
                 let text = entries.iter().rev().find(|e| e.role == "assistant").and_then(|e| e.payload["text"].as_str()).unwrap_or("");
                 return Ok(WakeEnd::Done(text.to_string()));
             }
@@ -228,7 +247,10 @@ impl Engine {
                 return Ok(WakeEnd::Fuse);
             }
             let turn = self.store.with(|db| Ok(db.bot(id)?.map_or(0, |b| b.turn_count)))? + 1;
-            self.expire_ttl(id, &entries, turn)?;
+            let ttl_saved = if bot.opts.supersede { self.expire_ttl(id, &entries, turn)? } else { 0 };
+            if let Some(s) = stats.as_mut() {
+                s.superseded_bytes += ttl_saved;
+            }
             self.maybe_compact(bot, turn, last_usage, cancel).await?;
             if let (Some(t), Some(s)) = (&self.tracer, stats.take()) {
                 t.write(id, mode, s);
@@ -241,7 +263,11 @@ impl Engine {
     }
 
     /// wake 完了: 読み込んだ Skill / 共有成果物を TaskCompleted で抜く
-    fn finish_wake(&self, bot_id: &str, entries: &[Entry]) -> Result<()> {
+    fn finish_wake(&self, bot: &BotRt, entries: &[Entry]) -> Result<()> {
+        if !bot.opts.supersede {
+            return Ok(());
+        }
+        let bot_id = bot.cfg.bot_id.as_str();
         let targets: Vec<(u64, SupersedeReason)> = context::task_completed_targets(entries).into_iter().map(|s| (s, SupersedeReason::TaskCompleted)).collect();
         if targets.is_empty() {
             return Ok(());
@@ -277,15 +303,16 @@ impl Engine {
         }
     }
 
-    fn expire_ttl(&self, bot_id: &str, entries: &[Entry], turn: u64) -> Result<()> {
+    /// 戻り値は削減したバイト数
+    fn expire_ttl(&self, bot_id: &str, entries: &[Entry], turn: u64) -> Result<usize> {
         let targets: Vec<(u64, SupersedeReason)> = context::ttl_targets(entries, turn).into_iter().map(|s| (s, SupersedeReason::TtlExpired)).collect();
         if targets.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let by = entries.last().map_or(0, |e| e.seq);
         let done = self.store.tx(|db| apply_supersede(db, bot_id, &targets, by))?;
         self.emit_superseded(bot_id, &done, by);
-        Ok(())
+        Ok(done.iter().map(|d| d.2).sum())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -335,10 +362,14 @@ impl Engine {
                             }
                             OnWait::AutoApprove if name == "ask_user" => self.resolve_item(
                                 &item.item_id,
-                                ItemDecision::Reply { message: "No human is available right now. Proceed with your best judgment and state your assumptions.".into() },
+                                ItemDecision::Reply {
+                                    message: "No human is available right now. Proceed with your best judgment and state your assumptions.".into(),
+                                },
                             )?,
                             OnWait::AutoApprove => self.resolve_item(&item.item_id, ItemDecision::Approve)?,
-                            OnWait::Deny => self.resolve_item(&item.item_id, ItemDecision::Deny { reason: Some("automatic denial (--on-wait deny)".into()) })?,
+                            OnWait::Deny => {
+                                self.resolve_item(&item.item_id, ItemDecision::Deny { reason: Some("automatic denial (--on-wait deny)".into()) })?
+                            }
                         }
                     }
                 };
@@ -352,7 +383,9 @@ impl Engine {
                             args = resp["args_json"].clone();
                         }
                     }
-                    "commented" if name == "ask_user" => decided = Some(ToolOutput::text(format!("The human replied: {}", resp["message"].as_str().unwrap_or("")))),
+                    "commented" if name == "ask_user" => {
+                        decided = Some(ToolOutput::text(format!("The human replied: {}", resp["message"].as_str().unwrap_or(""))))
+                    }
                     "commented" => decided = Some(ToolOutput::error(format!("not approved; the human commented{}", note("message")))),
                     "denied" => decided = Some(ToolOutput::error(format!("denied by the human{}", note("reason")))),
                     _ => decided = Some(ToolOutput::error("dismissed by the human without approval")),
@@ -369,9 +402,8 @@ impl Engine {
                     "fs_edit" | "fs_write" => args["path"].as_str().and_then(|p| context::latest_sha(&entries, &tools::norm_path(p))),
                     _ => None,
                 };
-                self.store.with(|db| {
-                    db.begin_task(&key, id, a.seq, Some(&call.id), (name == "bash").then_some(exec_id), "tool_exec", tools::replay_policy(name))
-                })?;
+                self.store
+                    .with(|db| db.begin_task(&key, id, a.seq, Some(&call.id), (name == "bash").then_some(exec_id), "tool_exec", tools::replay_policy(name)))?;
                 let ctx = ToolCtx {
                     home: &self.home,
                     store: &self.store,
@@ -440,20 +472,25 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn commit_result(&self, bot: &BotRt, a: &Entry, call: &ToolCall, key: &str, out: ToolOutput, started: Instant, stats: &mut Option<TurnStats>) -> Result<()> {
+    fn commit_result(
+        &self,
+        bot: &BotRt,
+        a: &Entry,
+        call: &ToolCall,
+        key: &str,
+        out: ToolOutput,
+        started: Instant,
+        stats: &mut Option<TurnStats>,
+    ) -> Result<()> {
         let id = bot.cfg.bot_id.as_str();
-        let mut e = NewEntry::new(
-            a.turn,
-            "tool_result",
-            json!({"tool_call_id": call.id, "name": call.name, "content": out.content, "is_error": out.is_error}),
-        );
+        let mut e = NewEntry::new(a.turn, "tool_result", json!({"tool_call_id": call.id, "name": call.name, "content": out.content, "is_error": out.is_error}));
         e.resource_key = out.resource_key.clone();
         e.sha256 = out.sha256.clone();
         e.ttl_turns = out.ttl_turns;
         let (seq, done) = self.store.tx(|db| {
             let seq = db.insert_entry(id, &e)?.ok_or_else(|| anyhow::anyhow!("duplicate tool_result"))?;
             let mut done = vec![];
-            if let Some(k) = &out.resource_key {
+            if let (Some(k), true) = (&out.resource_key, bot.opts.supersede) {
                 let entries = db.entries(id)?;
                 let targets = context::supersede_targets(&entries, seq, k, out.is_write);
                 done = apply_supersede(db, id, &targets, seq)?;
@@ -516,6 +553,8 @@ impl Engine {
             edit_retries: 0,
             ok: true,
             model: bot.cfg.model_id.clone(),
+            supersede: bot.opts.supersede,
+            edit_mode: if bot.opts.edit_mode == EditMode::OldString { "old_string" } else { "anchor" },
         };
         Ok((r.usage, proj.chars, stats))
     }
@@ -540,7 +579,9 @@ impl Engine {
         let id = bot.cfg.bot_id.as_str();
         let entries = self.store.with(|db| db.entries(id))?;
         let range = context::compaction_range(&entries, current_turn);
-        if range.is_empty() {
+        // 1 ターンずつ毎回要約し直すのを避ける（窓が小さすぎて直近 6 ターンだけで閾値を超える場合など）
+        let turns: std::collections::HashSet<u64> = range.iter().filter(|e| e.payload.get("after_seq").is_none()).map(|e| e.turn).collect();
+        if turns.len() < context::MIN_COMPACT_TURNS {
             return Ok(false);
         }
         let key = format!("{id}:compaction:{current_turn}:{}", range.last().unwrap().seq);
@@ -587,9 +628,7 @@ impl Engine {
                 ("approved", Some(json!({"args_json": args_json})))
             }
             ItemDecision::Reply { message } => ("commented", Some(json!({"message": message}))),
-            ItemDecision::RequestChanges { line_comments, summary } => {
-                ("commented", Some(json!({"line_comments": line_comments, "summary": summary})))
-            }
+            ItemDecision::RequestChanges { line_comments, summary } => ("commented", Some(json!({"line_comments": line_comments, "summary": summary}))),
             ItemDecision::Deny { reason } => ("denied", Some(json!({"reason": reason}))),
             ItemDecision::Dismiss => ("dismissed", None),
         };
@@ -614,7 +653,14 @@ impl Engine {
                     let turn = db.bot(&bot_id)?.map_or(0, |b| b.turn_count);
                     let entries = db.entries(&bot_id)?;
                     if needs_llm(&entries) {
-                        db.insert_entry(&bot_id, &NewEntry::new(turn, "assistant", json!({"text": "[paused after max_steps_per_wake; the human chose not to continue]", "tool_calls": []})))?;
+                        db.insert_entry(
+                            &bot_id,
+                            &NewEntry::new(
+                                turn,
+                                "assistant",
+                                json!({"text": "[paused after max_steps_per_wake; the human chose not to continue]", "tool_calls": []}),
+                            ),
+                        )?;
                     }
                 }
                 _ => {}

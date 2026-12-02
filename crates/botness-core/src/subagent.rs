@@ -52,7 +52,15 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
         let r = ctx
             .bot
             .llm
-            .complete(&req, &mut |k, s| if k == DeltaKind::Text { emit(s) }, ctx.cancel)
+            .complete(
+                &req,
+                &mut |k, s| {
+                    if k == DeltaKind::Text {
+                        emit(s)
+                    }
+                },
+                ctx.cancel,
+            )
             .await?;
         msgs.push(Msg::Assistant { text: r.text.clone(), calls: r.calls.clone() });
         if r.calls.is_empty() {

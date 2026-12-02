@@ -11,6 +11,8 @@ pub const LONG_OUTPUT_BYTES: usize = 8 * 1024;
 pub const LONG_OUTPUT_LINES: usize = 120;
 pub const DEFAULT_TTL_TURNS: u64 = 4;
 pub const KEEP_TURNS: u64 = 6;
+/// 要約対象がこのターン数に満たなければ Compaction しない
+pub const MIN_COMPACT_TURNS: usize = 3;
 pub const COMPACT_RATIO: f64 = 0.75;
 pub const CHARS_PER_TOKEN: f64 = 3.5;
 
@@ -27,11 +29,7 @@ pub fn edge_stub(seq: u64, content: &str) -> String {
         return format!("{head}\n{s}");
     }
     let clip = |l: &&str| -> String { l.chars().take(200).collect() };
-    format!(
-        "{}\n{s}\n{}",
-        lines[..5].iter().map(clip).collect::<Vec<_>>().join("\n"),
-        lines[lines.len() - 5..].iter().map(clip).collect::<Vec<_>>().join("\n")
-    )
+    format!("{}\n{s}\n{}", lines[..5].iter().map(clip).collect::<Vec<_>>().join("\n"), lines[lines.len() - 5..].iter().map(clip).collect::<Vec<_>>().join("\n"))
 }
 
 pub fn is_compacted(e: &Entry) -> bool {
@@ -203,7 +201,8 @@ pub fn latest_sha(entries: &[Entry], path: &str) -> Option<String> {
         .iter()
         .rev()
         .filter(|e| matches!(e.lifecycle, EntryLifecycle::Active))
-        .find(|e| matches!(&e.resource_key, Some(ResourceKey::File { path: p, start_line, .. }) if p == path && *start_line > 0))
+        // 読込でも書込でも、最新のものがその時点のファイル内容
+        .find(|e| matches!(&e.resource_key, Some(ResourceKey::File { path: p, .. }) if p == path) && e.sha256.is_some())
         .and_then(|e| e.sha256.clone())
 }
 
@@ -213,10 +212,7 @@ pub fn compaction_range(entries: &[Entry], current_turn: u64) -> Vec<&Entry> {
         return vec![];
     }
     let cutoff = current_turn - KEEP_TURNS;
-    entries
-        .iter()
-        .filter(|e| e.turn <= cutoff && !is_compacted(e) && !matches!(e.lifecycle, EntryLifecycle::Pinned))
-        .collect()
+    entries.iter().filter(|e| e.turn <= cutoff && !is_compacted(e) && !matches!(e.lifecycle, EntryLifecycle::Pinned)).collect()
 }
 
 /// 要約用の平文

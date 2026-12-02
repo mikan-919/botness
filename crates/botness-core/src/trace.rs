@@ -19,6 +19,8 @@ pub struct TurnStats {
     pub superseded_bytes: usize,
     pub edit_retries: u64,
     pub ok: bool,
+    pub supersede: bool,
+    pub edit_mode: &'static str,
 }
 
 pub struct Tracer {
@@ -59,6 +61,8 @@ impl Tracer {
             "tools": s.tools,
             "tool_ms": s.tool_ms,
             "success": s.ok,
+            "supersede": s.supersede,
+            "edit_mode": s.edit_mode,
         });
         let mut o = self.out.lock().unwrap();
         let _ = writeln!(o, "{line}");

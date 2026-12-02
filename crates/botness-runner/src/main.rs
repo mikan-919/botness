@@ -121,14 +121,7 @@ fn handle(msg: HostToRunner, w: &Writer, state: &Arc<Mutex<State>>, ids: Ids) {
     match msg {
         HostToRunner::Ping { id } => {
             let s = state.lock().unwrap();
-            send(
-                w,
-                &RunnerToHost::Pong {
-                    id,
-                    active_execs: s.active.keys().copied().collect(),
-                    completed_execs: s.completed.iter().map(|c| c.id).collect(),
-                },
-            );
+            send(w, &RunnerToHost::Pong { id, active_execs: s.active.keys().copied().collect(), completed_execs: s.completed.iter().map(|c| c.id).collect() });
         }
         HostToRunner::ExecStart { id, cmd, cwd, timeout_ms, read_only } => {
             let dup = {
@@ -380,7 +373,11 @@ fn as_exec_user<T>(ids: Ids, f: impl FnOnce() -> T) -> T {
 
 fn resolve(path: &str) -> PathBuf {
     let p = Path::new(path);
-    if p.is_absolute() { p.to_path_buf() } else { Path::new(WORKSPACE).join(p) }
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        Path::new(WORKSPACE).join(p)
+    }
 }
 
 fn io_err(path: &Path, e: std::io::Error) -> (ErrorCode, String) {
@@ -449,28 +446,6 @@ fn fs_write(path: &str, content: &str, expected: Option<&str>) -> FsResult<Strin
     Ok(sha256(content.as_bytes()))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn take_utf8_keeps_split_sequence() {
-        let mut b = "あい".as_bytes()[..4].to_vec(); // あ + い の先頭 1 バイト
-        assert_eq!(take_utf8(&mut b), "あ");
-        assert_eq!(b.len(), 1);
-        b.extend_from_slice(&"い".as_bytes()[1..]);
-        assert_eq!(take_utf8(&mut b), "い");
-    }
-
-    #[test]
-    fn tail_keeps_end() {
-        let mut t = Tail::default();
-        t.push(&"a".repeat(OUT_CAP));
-        t.push("bc");
-        assert!(t.truncated && t.s.ends_with("bc") && t.s.len() == OUT_CAP);
-    }
-}
-
 /// root 以下（シンボリックリンクは辿らない）を HOST_GID・グループ書込可に揃える。所有者は変えない。
 /// chmod は CAP_FOWNER が無いので、ファイル所有者の fsuid に切り替えて行う
 fn share_tree(root: &Path, host_gid: u32) {
@@ -501,5 +476,27 @@ fn share_tree(root: &Path, host_gid: u32) {
                 stack.push(e.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_utf8_keeps_split_sequence() {
+        let mut b = "あい".as_bytes()[..4].to_vec(); // あ + い の先頭 1 バイト
+        assert_eq!(take_utf8(&mut b), "あ");
+        assert_eq!(b.len(), 1);
+        b.extend_from_slice(&"い".as_bytes()[1..]);
+        assert_eq!(take_utf8(&mut b), "い");
+    }
+
+    #[test]
+    fn tail_keeps_end() {
+        let mut t = Tail::default();
+        t.push(&"a".repeat(OUT_CAP));
+        t.push("bc");
+        assert!(t.truncated && t.s.ends_with("bc") && t.s.len() == OUT_CAP);
     }
 }

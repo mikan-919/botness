@@ -1,0 +1,18 @@
+[package]
+name = "botness-daemon"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "botnessd"
+path = "src/main.rs"
+
+[dependencies]
+botness-core = { path = "../botness-core" }
+botness-protocol = { path = "../botness-protocol" }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde_json = "1"
+anyhow = "1"
+chrono = "0.4"
+croner = "2"

@@ -22,17 +22,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
 enum Transport {
-    Stdio {
-        tx: mpsc::UnboundedSender<String>,
-        waiters: Waiters,
-        _child: tokio::process::Child,
-    },
-    Http {
-        url: String,
-        headers: Vec<(String, String)>,
-        session: Mutex<Option<String>>,
-        http: reqwest::Client,
-    },
+    Stdio { tx: mpsc::UnboundedSender<String>, waiters: Waiters, _child: tokio::process::Child },
+    Http { url: String, headers: Vec<(String, String)>, session: Mutex<Option<String>>, http: reqwest::Client },
 }
 
 struct Server {
@@ -131,11 +122,7 @@ impl Server {
     /// streamable HTTP の POST。応答は JSON か SSE のどちらでも受ける
     async fn http_post(&self, msg: &Value, want_id: Option<u64>) -> Result<Option<Value>> {
         let Transport::Http { url, headers, session, http } = &self.transport else { unreachable!() };
-        let mut rb = http
-            .post(url)
-            .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", PROTOCOL_VERSION)
-            .json(msg);
+        let mut rb = http.post(url).header("Accept", "application/json, text/event-stream").header("MCP-Protocol-Version", PROTOCOL_VERSION).json(msg);
         for (k, v) in headers {
             rb = rb.header(k, v);
         }

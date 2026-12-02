@@ -1,0 +1,673 @@
+//! botnessd: Bot 管理、Docker 制御、ホスト側 MCP、DeLM 基板、TUI IPC（仕様 2・7・8・9 章）。
+
+use anyhow::{bail, Context, Result};
+use botness_core::channel::{ExternalChannel, Host, TuiChannel};
+use botness_core::config::{self, BotConfig, Home};
+use botness_core::delm;
+use botness_core::engine::{self, BotRt, Engine, OnWait, WakeEnd};
+use botness_core::llm::Llm;
+use botness_core::mcp::McpHub;
+use botness_core::prefix::Mode;
+use botness_core::runner::{self, ContainerSpec};
+use botness_core::store::{now_ms, Schedule, Store};
+use botness_core::trace::Tracer;
+use botness_protocol::{BotStatus, BotSummary, DaemonToTui, TuiToDaemon};
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{broadcast, mpsc, Notify};
+use tokio_util::sync::CancellationToken;
+
+/// エンジンから daemon への呼び戻し
+enum Ctl {
+    Mail(String),
+    Tasks,
+}
+
+struct DaemonHost {
+    tui: TuiChannel,
+    ctl: mpsc::UnboundedSender<Ctl>,
+}
+
+impl Host for DaemonHost {
+    fn event(&self, ev: DaemonToTui) {
+        self.tui.notify(&ev);
+    }
+    fn mail(&self, bot_id: &str) {
+        let _ = self.ctl.send(Ctl::Mail(bot_id.into()));
+    }
+    fn shared_tasks_changed(&self) {
+        let _ = self.ctl.send(Ctl::Tasks);
+    }
+}
+
+#[derive(Default)]
+struct Worker {
+    running: bool,
+    again: bool,
+}
+
+/// 1 Bot 分の状態。rt が None なら停止中
+struct Slot {
+    id: String,
+    rt: tokio::sync::Mutex<Option<Arc<BotRt>>>,
+    worker: Mutex<Worker>,
+    cancel: Mutex<CancellationToken>,
+}
+
+struct Daemon {
+    home: Home,
+    store: Store,
+    engine: Engine,
+    events: broadcast::Sender<DaemonToTui>,
+    slots: Mutex<HashMap<String, Arc<Slot>>>,
+    runner_path: PathBuf,
+    dispatch: Notify,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("botnessd: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<()> {
+    let home = Home::default_location();
+    std::fs::create_dir_all(&home.root)?;
+    std::fs::set_permissions(&home.root, std::fs::Permissions::from_mode(0o700))?;
+    for d in [home.bots_dir(), home.shared(), home.artifacts(), home.traces()] {
+        std::fs::create_dir_all(d)?;
+    }
+    if UnixStream::connect(home.daemon_sock()).await.is_ok() {
+        bail!("another botnessd is already listening on {}", home.daemon_sock().display());
+    }
+    let global = config::load_global(&home).map_err(anyhow::Error::msg)?;
+    let runner_path = runner::find_runner(global.runner_path.as_deref())?;
+    let store = Store::open(&home.db())?;
+    let (events, _) = broadcast::channel(4096);
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+    let host = Arc::new(DaemonHost { tui: TuiChannel { tx: events.clone() }, ctl: ctl_tx });
+    let tracer = Tracer::append_file(&home.traces().join("botnessd.jsonl")).ok().map(Arc::new);
+    let engine = Engine { home: home.clone(), store: store.clone(), host, tracer };
+    let d = Arc::new(Daemon { home: home.clone(), store, engine, events, slots: Mutex::default(), runner_path, dispatch: Notify::new() });
+
+    let _ = std::fs::remove_file(home.daemon_sock());
+    let listener = UnixListener::bind(home.daemon_sock())?;
+    std::fs::set_permissions(home.daemon_sock(), std::fs::Permissions::from_mode(0o600))?;
+    eprintln!("botnessd: listening on {}", home.daemon_sock().display());
+
+    // 既存 Bot の取り込みと再開
+    for id in home.list_bots() {
+        let d = d.clone();
+        tokio::spawn(async move {
+            if let Err(e) = d.register(&id, true).await {
+                d.error(&format!("start {id}"), &e);
+            }
+        });
+    }
+
+    {
+        let d = d.clone();
+        tokio::spawn(async move {
+            while let Some(c) = ctl_rx.recv().await {
+                match c {
+                    Ctl::Mail(b) => d.kick(&b),
+                    Ctl::Tasks => d.dispatch.notify_one(),
+                }
+            }
+        });
+    }
+    tokio::spawn(d.clone().dispatcher());
+    tokio::spawn(d.clone().heartbeats());
+    tokio::spawn(d.clone().scheduler());
+
+    let shutdown = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    };
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            c = listener.accept() => {
+                if let Ok((s, _)) = c {
+                    tokio::spawn(d.clone().client(s));
+                }
+            }
+            _ = &mut shutdown => break,
+        }
+    }
+    eprintln!("botnessd: shutting down (containers keep running; work resumes on next start)");
+    for s in d.slots.lock().unwrap().values() {
+        s.cancel.lock().unwrap().cancel();
+    }
+    let _ = std::fs::remove_file(home.daemon_sock());
+    Ok(())
+}
+
+fn summary(store: &Store, id: &str) -> Option<BotSummary> {
+    store
+        .with(|db| {
+            Ok(db.bot(id)?.map(|b| BotSummary {
+                bot_id: b.bot_id.clone(),
+                name: b.name,
+                status: b.status,
+                model_id: b.model_id,
+                open_blocking_items: db.open_blocking(id).unwrap_or(0),
+            }))
+        })
+        .ok()
+        .flatten()
+}
+
+impl Daemon {
+    fn emit(&self, ev: DaemonToTui) {
+        let _ = self.events.send(ev);
+    }
+
+    fn error(&self, ctx: &str, e: &anyhow::Error) {
+        eprintln!("botnessd: {ctx}: {e:#}");
+        self.emit(DaemonToTui::Error { code: "error".into(), message: format!("{ctx}: {e:#}") });
+    }
+
+    fn snapshot(&self) -> DaemonToTui {
+        let ids = self.store.with(|db| db.bot_ids()).unwrap_or_default();
+        DaemonToTui::Snapshot {
+            bots: ids.iter().filter_map(|id| summary(&self.store, id)).collect(),
+            open_items: self.store.with(|db| db.open_items(None)).unwrap_or_default().iter().map(|i| i.summary()).collect(),
+            shared_tasks: self.store.with(|db| db.shared_tasks(None)).unwrap_or_default().iter().map(|t| t.summary()).collect(),
+        }
+    }
+
+    fn slot(&self, id: &str) -> Option<Arc<Slot>> {
+        self.slots.lock().unwrap().get(id).cloned()
+    }
+
+    /// bots/<id>/ を DB と slots に登録し、必要なら起動する
+    async fn register(self: &Arc<Self>, id: &str, autostart: bool) -> Result<()> {
+        let cfg = config::load_bot(&self.home, Some(id)).map_err(anyhow::Error::msg)?;
+        let existed = self.store.with(|db| db.bot(id))?;
+        self.store.with(|db| db.upsert_bot(id, &cfg.name, &cfg.provider_name, &cfg.model_id, cfg.context_window))?;
+        self.sync_schedules(&cfg)?;
+        let slot = {
+            let mut slots = self.slots.lock().unwrap();
+            slots
+                .entry(id.to_string())
+                .or_insert_with(|| {
+                    Arc::new(Slot { id: id.into(), rt: tokio::sync::Mutex::new(None), worker: Mutex::default(), cancel: Mutex::new(CancellationToken::new()) })
+                })
+                .clone()
+        };
+        // 明示的に止められていた Bot（status = stopped の既存行）以外は起動する
+        let was_stopped = existed.as_ref().is_some_and(|b| b.status == BotStatus::Stopped);
+        if autostart && (!was_stopped || existed.is_none()) {
+            self.start(&slot, cfg).await?;
+        }
+        Ok(())
+    }
+
+    fn container_spec(&self, cfg: &BotConfig) -> ContainerSpec {
+        let id = &cfg.bot_id;
+        ContainerSpec {
+            name: self.home.container_name(id),
+            image: cfg.docker_image.clone(),
+            run_dir: self.home.run_dir(id),
+            workspace: self.home.workspace(id),
+            shared: self.home.shared(),
+            artifacts: self.home.artifacts(),
+            runner_path: self.runner_path.clone(),
+            ephemeral: false,
+        }
+    }
+
+    async fn build_rt(&self, cfg: BotConfig, client: runner::RunnerClient) -> Result<BotRt> {
+        let env = config::load_env(&self.home);
+        let m = config::load_mcp(&self.home, &cfg.bot_id).map_err(anyhow::Error::msg)?;
+        let hub = McpHub::start(&m.mcp_servers, &env).await;
+        for e in &hub.errors {
+            self.emit(DaemonToTui::Error { code: "mcp".into(), message: format!("{}: {e}", cfg.bot_id) });
+        }
+        Ok(BotRt {
+            llm: Llm::from_provider(&cfg.provider, &env),
+            cfg,
+            runner: client,
+            mcp: Arc::new(hub),
+            shared_task: Mutex::new(None),
+            opts: Default::default(),
+        })
+    }
+
+    async fn start(self: &Arc<Self>, slot: &Arc<Slot>, cfg: BotConfig) -> Result<()> {
+        let id = slot.id.clone();
+        let spec = self.container_spec(&cfg);
+        let (cid, client) = match runner::ensure_container(&spec).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.engine.set_status(&id, BotStatus::Error)?;
+                return Err(e);
+            }
+        };
+        let rt = self.build_rt(cfg, client).await?;
+        self.store.with(|db| {
+            db.set_container(&id, Some(&cid))?;
+            db.interrupt_running_tasks(&id)?;
+            Ok(())
+        })?;
+        *slot.rt.lock().await = Some(Arc::new(rt));
+        let blocking = self.store.with(|db| db.open_blocking(&id))?;
+        self.engine.set_status(&id, if blocking > 0 { BotStatus::WaitingItem } else { BotStatus::Idle })?;
+        eprintln!("botnessd: {id} started (container {})", &cid[..12.min(cid.len())]);
+        self.kick(&id);
+        self.dispatch.notify_one();
+        Ok(())
+    }
+
+    async fn stop(&self, slot: &Arc<Slot>) -> Result<()> {
+        slot.cancel.lock().unwrap().cancel();
+        let rt = slot.rt.lock().await.take();
+        if let Some(rt) = rt {
+            let _ = runner::stop_container(&self.home.container_name(&rt.cfg.bot_id)).await;
+        }
+        self.engine.set_status(&slot.id, BotStatus::Stopped)?;
+        Ok(())
+    }
+
+    /// bot.toml / mcp.json を読み直す。コンテナはそのまま
+    async fn reload(self: &Arc<Self>, id: &str) -> Result<()> {
+        if self.slot(id).is_none() {
+            return self.register(id, true).await;
+        }
+        let slot = self.slot(id).unwrap();
+        let cfg = config::load_bot(&self.home, Some(id)).map_err(anyhow::Error::msg)?;
+        self.store.with(|db| db.upsert_bot(id, &cfg.name, &cfg.provider_name, &cfg.model_id, cfg.context_window))?;
+        self.sync_schedules(&cfg)?;
+        let mut guard = slot.rt.lock().await;
+        if let Some(old) = guard.as_ref() {
+            let task = old.shared_task.lock().unwrap().clone();
+            let rt = self.build_rt(cfg, old.runner.clone()).await?;
+            *rt.shared_task.lock().unwrap() = task;
+            *guard = Some(Arc::new(rt));
+        }
+        Ok(())
+    }
+
+    /// bot.toml の [routines] を schedules に同期する
+    fn sync_schedules(&self, cfg: &BotConfig) -> Result<()> {
+        let id = &cfg.bot_id;
+        let r = &cfg.routines;
+        let mut rows = Vec::new();
+        let mut add = |sid: String, kind: &str, expr: &str, prompt: &str| -> Result<()> {
+            rows.push(Schedule {
+                schedule_id: sid,
+                bot_id: id.clone(),
+                kind: kind.into(),
+                cron_expr: expr.into(),
+                prompt: prompt.into(),
+                next_run_at: next_run(expr)?,
+            });
+            Ok(())
+        };
+        if r.look_around_enabled {
+            add(
+                format!("{id}:look_around"),
+                "look_around",
+                r.look_around_cron.as_deref().unwrap_or("0 */4 * * *"),
+                "Scheduled look-around: patrol the workspace and record suggestions.",
+            )?;
+        }
+        if r.memory_upkeep_enabled {
+            add(
+                format!("{id}:memory_upkeep"),
+                "memory_upkeep",
+                r.memory_upkeep_cron.as_deref().unwrap_or("0 23 * * *"),
+                "Nightly memory upkeep: review today and tidy MEMORY.md.",
+            )?;
+        }
+        for (i, c) in r.cron.iter().enumerate() {
+            add(format!("{id}:cron:{i}"), "cron", &c.cron, &c.prompt)?;
+        }
+        self.store.with(|db| db.replace_schedules(id, &rows))
+    }
+
+    /// Bot の作業ループを起こす。実行中なら終わった後にもう一周させる
+    fn kick(self: &Arc<Self>, id: &str) {
+        let Some(slot) = self.slot(id) else { return };
+        {
+            let mut w = slot.worker.lock().unwrap();
+            if w.running {
+                w.again = true;
+                return;
+            }
+            w.running = true;
+        }
+        let d = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = d.work(&slot).await {
+                    d.error(&format!("bot {}", slot.id), &e);
+                }
+                let mut w = slot.worker.lock().unwrap();
+                if w.again {
+                    w.again = false;
+                } else {
+                    w.running = false;
+                    break;
+                }
+            }
+            d.dispatch.notify_one();
+        });
+    }
+
+    /// 仕事が無くなるか、人間待ちになるまで wake を繰り返す
+    async fn work(self: &Arc<Self>, slot: &Arc<Slot>) -> Result<()> {
+        let id = slot.id.as_str();
+        loop {
+            let Some(rt) = slot.rt.lock().await.clone() else { return Ok(()) };
+            if self.store.with(|db| db.open_blocking(id))? > 0 {
+                self.engine.set_status(id, BotStatus::WaitingItem)?;
+                return Ok(());
+            }
+            let entries = self.store.with(|db| db.entries(id))?;
+            let mode = if engine::has_work(&entries) {
+                Mode::Normal
+            } else {
+                match self.ingest_next(&rt)? {
+                    Some(m) => m,
+                    None => {
+                        let st = self.store.with(|db| db.bot(id))?.map(|b| b.status);
+                        if st != Some(BotStatus::Idle) {
+                            self.engine.set_status(id, BotStatus::Idle)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            };
+            let cancel = CancellationToken::new();
+            *slot.cancel.lock().unwrap() = cancel.clone();
+            let end = self.engine.wake(&rt, mode, OnWait::Block, &cancel).await;
+            let task = rt.shared_task.lock().unwrap().clone();
+            match end {
+                Ok(WakeEnd::Done(text)) => {
+                    if let Some((t, a)) = task {
+                        delm::finish_task(&self.store, self.engine.host.as_ref(), id, &t, a, true, &text)?;
+                        *rt.shared_task.lock().unwrap() = None;
+                        self.emit(self.snapshot());
+                    }
+                }
+                Ok(WakeEnd::Cancelled) => {
+                    if let Some((t, a)) = task {
+                        delm::finish_task(&self.store, self.engine.host.as_ref(), id, &t, a, false, "cancelled by the human")?;
+                        *rt.shared_task.lock().unwrap() = None;
+                    }
+                }
+                Ok(_) => return Ok(()), // 人間待ち。shared task のリースは heartbeat が延長し続ける
+                Err(e) => {
+                    if let Some((t, a)) = task {
+                        delm::finish_task(&self.store, self.engine.host.as_ref(), id, &t, a, false, &format!("error: {e:#}"))?;
+                        *rt.shared_task.lock().unwrap() = None;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// pending_messages から次のまとまりを取り込む。戻り値は wake のモード
+    fn ingest_next(&self, rt: &BotRt) -> Result<Option<Mode>> {
+        let id = rt.cfg.bot_id.as_str();
+        loop {
+            let pending = self.store.with(|db| db.pending(id))?;
+            let Some(first) = pending.first() else { return Ok(None) };
+            match first.source.as_str() {
+                "schedule" => {
+                    let sid = first.request_id.strip_prefix("schedule:").and_then(|r| r.rsplit_once(':')).map(|(s, _)| s.to_string()).unwrap_or_default();
+                    let kind = self.store.with(|db| db.schedule(&sid))?.map(|s| s.kind).unwrap_or_else(|| "cron".into());
+                    let mode = match kind.as_str() {
+                        "look_around" => Mode::LookAround,
+                        "memory_upkeep" => Mode::MemoryUpkeep,
+                        _ => Mode::Normal,
+                    };
+                    // 記憶整理は稼働日（今日 0:00 以降にエントリが増えた日）だけ
+                    if mode == Mode::MemoryUpkeep {
+                        let midnight =
+                            chrono::Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap().timestamp_millis();
+                        if self.store.with(|db| db.entries_since(id, midnight))? == 0 {
+                            self.store.with(|db| db.delete_pending(first.msg_id))?;
+                            continue;
+                        }
+                    }
+                    self.engine.ingest(id, &first.request_id, "schedule", &first.content)?;
+                    self.store.with(|db| db.delete_pending(first.msg_id))?;
+                    return Ok(Some(mode));
+                }
+                "shared_task" => {
+                    let parsed = first.request_id.strip_prefix("shared_task:").and_then(|r| r.rsplit_once(':'));
+                    if let Some((t, a)) = parsed {
+                        *rt.shared_task.lock().unwrap() = Some((t.to_string(), a.parse().unwrap_or(0)));
+                    }
+                    self.engine.ingest(id, &first.request_id, "shared_task", &first.content)?;
+                    self.store.with(|db| db.delete_pending(first.msg_id))?;
+                    return Ok(Some(Mode::Normal));
+                }
+                _ => {
+                    for p in pending.iter().take_while(|p| p.source != "schedule" && p.source != "shared_task") {
+                        self.engine.ingest(id, &p.request_id, &p.source, &p.content)?;
+                        self.store.with(|db| db.delete_pending(p.msg_id))?;
+                    }
+                    return Ok(Some(Mode::Normal));
+                }
+            }
+        }
+    }
+
+    fn is_idle(&self, id: &str) -> bool {
+        let Some(slot) = self.slot(id) else { return false };
+        if slot.worker.lock().unwrap().running {
+            return false;
+        }
+        let started = slot.rt.try_lock().map(|g| g.is_some()).unwrap_or(false);
+        started && self.store.with(|db| Ok(db.bot(id)?.map(|b| b.status) == Some(BotStatus::Idle) && db.pending(id)?.is_empty())).unwrap_or(false)
+    }
+
+    /// shared_tasks のディスパッチ（イベント駆動 + 10 秒スイープ）
+    async fn dispatcher(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                _ = self.dispatch.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(delm::SWEEP_MS)) => {}
+            }
+            let d = self.clone();
+            match delm::dispatch(&self.store, self.engine.host.as_ref(), &move |b| d.is_idle(b)) {
+                Ok(started) => {
+                    for (bot, task, attempt) in &started {
+                        eprintln!("botnessd: shared task {task} (attempt {attempt}) → {bot}");
+                        self.kick(bot);
+                    }
+                    if !started.is_empty() {
+                        self.emit(self.snapshot());
+                    }
+                }
+                Err(e) => self.error("dispatch", &e),
+            }
+        }
+    }
+
+    /// 実行中の shared task のリースを 30 秒ごとに延長する
+    async fn heartbeats(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_millis(delm::HEARTBEAT_MS)).await;
+            let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap().values().cloned().collect();
+            for s in slots {
+                let rt = s.rt.lock().await.clone();
+                let task = rt.and_then(|r| r.shared_task.lock().unwrap().clone());
+                if let Some((t, a)) = task {
+                    let _ = self.store.with(|db| db.heartbeat_shared_task(&t, a, delm::LEASE_MS));
+                }
+            }
+        }
+    }
+
+    /// schedules を見て期限が来たものを pending_messages に積む
+    async fn scheduler(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let due = match self.store.with(|db| db.due_schedules(now_ms())) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.error("scheduler", &e);
+                    continue;
+                }
+            };
+            for s in due {
+                let rid = format!("schedule:{}:{}", s.schedule_id, s.next_run_at);
+                let prefix = format!("schedule:{}:", s.schedule_id);
+                let r = self.store.with(|db| {
+                    // 前回分がまだ処理されていなければ積み増さない
+                    if !db.pending(&s.bot_id)?.iter().any(|p| p.request_id.starts_with(&prefix)) {
+                        db.push_pending(&s.bot_id, &rid, "schedule", &s.prompt)?;
+                    }
+                    db.set_next_run(&s.schedule_id, next_run(&s.cron_expr).unwrap_or(i64::MAX))
+                });
+                match r {
+                    Ok(()) => {
+                        eprintln!("botnessd: schedule {} fired", s.schedule_id);
+                        self.kick(&s.bot_id);
+                    }
+                    Err(e) => self.error("scheduler", &e),
+                }
+            }
+        }
+    }
+
+    async fn client(self: Arc<Self>, s: UnixStream) {
+        let (r, mut w) = s.into_split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<DaemonToTui>();
+        let writer = tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                let mut line = serde_json::to_vec(&m).unwrap();
+                line.push(b'\n');
+                if w.write_all(&line).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut lines = BufReader::new(r).lines();
+        let mut forward: Option<tokio::task::JoinHandle<()>> = None;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: TuiToDaemon = match serde_json::from_str(&line) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = tx.send(DaemonToTui::Error { code: "bad_request".into(), message: e.to_string() });
+                    continue;
+                }
+            };
+            if let TuiToDaemon::Subscribe { bot_id } = &msg {
+                let _ = tx.send(self.snapshot());
+                if let Some(f) = forward.take() {
+                    f.abort();
+                }
+                let mut sub = self.events.subscribe();
+                let (tx, filter) = (tx.clone(), bot_id.clone());
+                forward = Some(tokio::spawn(async move {
+                    loop {
+                        match sub.recv().await {
+                            Ok(ev) => {
+                                let pass = match (&filter, ev.bot_id()) {
+                                    (Some(f), Some(b)) => f == b,
+                                    _ => true,
+                                };
+                                if pass && tx.send(ev).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                }));
+                continue;
+            }
+            if let Err(e) = self.handle(msg, &tx).await {
+                let _ = tx.send(DaemonToTui::Error { code: "error".into(), message: format!("{e:#}") });
+            }
+        }
+        if let Some(f) = forward {
+            f.abort();
+        }
+        drop(tx);
+        let _ = writer.await;
+    }
+
+    async fn handle(self: &Arc<Self>, msg: TuiToDaemon, tx: &mpsc::UnboundedSender<DaemonToTui>) -> Result<()> {
+        let known = |id: &str| -> Result<Arc<Slot>> { self.slot(id).with_context(|| format!("unknown bot `{id}`")) };
+        match msg {
+            TuiToDaemon::Subscribe { .. } => {}
+            TuiToDaemon::GetBotTimeline { bot_id, before_seq, limit, include_superseded } => {
+                let entries = self.store.with(|db| db.timeline(&bot_id, before_seq, limit, include_superseded))?;
+                let _ = tx.send(DaemonToTui::BotTimeline { bot_id, entries });
+            }
+            TuiToDaemon::SendPrompt { bot_id, request_id, content } => {
+                known(&bot_id)?;
+                self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &content))?;
+                self.kick(&bot_id);
+            }
+            TuiToDaemon::PostGroupMessage { request_id, content } => {
+                delm::post_group_message(&self.store, self.engine.host.as_ref(), &request_id, &content)?;
+            }
+            TuiToDaemon::ResolveItem { item_id, decision } => {
+                self.engine.resolve_item(&item_id, decision)?;
+                self.emit(self.snapshot());
+            }
+            TuiToDaemon::CancelBot { bot_id } => {
+                known(&bot_id)?.cancel.lock().unwrap().cancel();
+            }
+            TuiToDaemon::StartBot { bot_id } => {
+                let slot = match self.slot(&bot_id) {
+                    Some(s) => s,
+                    None => {
+                        self.register(&bot_id, false).await?;
+                        known(&bot_id)?
+                    }
+                };
+                if slot.rt.lock().await.is_none() {
+                    let cfg = config::load_bot(&self.home, Some(&bot_id)).map_err(anyhow::Error::msg)?;
+                    self.start(&slot, cfg).await?;
+                }
+                self.emit(self.snapshot());
+            }
+            TuiToDaemon::StopBot { bot_id } => {
+                self.stop(&known(&bot_id)?).await?;
+                self.emit(self.snapshot());
+            }
+            TuiToDaemon::ReloadBot { bot_id } => {
+                self.reload(&bot_id).await?;
+                self.emit(self.snapshot());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn next_run(expr: &str) -> Result<i64> {
+    let cron = croner::Cron::new(expr).parse().with_context(|| format!("bad cron `{expr}`"))?;
+    let next = cron.find_next_occurrence(&chrono::Local::now(), false).with_context(|| format!("cron `{expr}` has no next run"))?;
+    Ok(next.timestamp_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cron_next_run_is_in_the_future() {
+        let n = super::next_run("*/5 * * * *").unwrap();
+        assert!(n > botness_core::store::now_ms());
+        assert!(super::next_run("not a cron").is_err());
+    }
+}

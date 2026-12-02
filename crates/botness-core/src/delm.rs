@@ -9,6 +9,20 @@ use serde_json::json;
 pub const LEASE_MS: i64 = 120_000;
 pub const HEARTBEAT_MS: u64 = 30_000;
 pub const SWEEP_MS: u64 = 10_000;
+/// Bot 同士のメンションの連鎖がこの段数を超えたら配送しない（人間発のメッセージが 0 段目）
+pub const MAX_MENTION_HOPS: u32 = 4;
+
+/// from の直近の user エントリがメンション経由なら、その段数
+fn current_hop(store: &Store, from: &str) -> Result<u32> {
+    let entries = store.with(|db| db.entries(from))?;
+    let last_user = entries.iter().rev().find(|e| e.role == "user" && e.payload.get("after_seq").is_none());
+    Ok(last_user
+        .and_then(|e| e.request_id.as_deref())
+        .and_then(|r| r.strip_prefix("mention:"))
+        .and_then(|r| r.rsplit(':').next())
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(0))
+}
 
 /// コードブロックとインラインコードを除いた本文から @bot_id を拾う（メールアドレスの @ は除外）
 pub fn parse_mentions(text: &str) -> Vec<String> {
@@ -56,10 +70,32 @@ pub fn deliver_mentions(store: &Store, host: &dyn Host, from: &str, seq: u64, te
     }
     let registered = store.with(|db| db.bot_ids())?;
     let targets: Vec<String> = mentioned.into_iter().filter(|m| m != from && registered.contains(m)).collect();
+    if targets.is_empty() {
+        return Ok(targets);
+    }
+    let hop = current_hop(store, from)? + 1;
+    if hop > MAX_MENTION_HOPS {
+        let id = store.with(|db| {
+            db.append_shared_context(
+                from,
+                None,
+                "mention",
+                &format!("(not delivered: mention chain exceeded {MAX_MENTION_HOPS} hops) {}", clip(text, 300)),
+                None,
+            )
+        })?;
+        host.event(DaemonToTui::SharedContextAppended {
+            entry_id: id as u64,
+            author_bot: from.into(),
+            kind: "mention".into(),
+            content: format!("mention chain limit reached; not delivered to {targets:?}"),
+        });
+        return Ok(vec![]);
+    }
     for t in &targets {
         let content = format!("@{from} mentioned you:\n{text}");
         let id = store.tx(|db| {
-            db.push_pending(t, &format!("mention:{from}:{seq}"), "mention", &content)?;
+            db.push_pending(t, &format!("mention:{from}:{seq}:{hop}"), "mention", &content)?;
             db.append_shared_context(from, None, "mention", &format!("@{from} → @{t}: {}", clip(text, 500)), None)
         })?;
         host.event(DaemonToTui::SharedContextAppended { entry_id: id as u64, author_bot: from.into(), kind: "mention".into(), content: clip(text, 500) });
@@ -120,7 +156,8 @@ pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) 
     for t in all.iter().filter(|t| t.status == "open") {
         if let Some(failed) = t.depends_on.iter().find(|d| status(d) == Some("failed")) {
             // 先行タスクの失敗は自動キャンセルせず、人間に一度だけ知らせる
-            let notified = store.with(|db| Ok(db.open_items(Some(&t.target_bot))?.iter().any(|i| i.shared_task_id.as_deref() == Some(&t.task_id) && i.kind == "ask")))?;
+            let notified =
+                store.with(|db| Ok(db.open_items(Some(&t.target_bot))?.iter().any(|i| i.shared_task_id.as_deref() == Some(&t.task_id) && i.kind == "ask")))?;
             if !notified {
                 let item = store.with(|db| {
                     db.create_item(
@@ -171,5 +208,28 @@ mod tests {
     fn mentions_skip_code_and_emails() {
         let t = "@coder please look.\n```\n@ignored in fence\n```\nalso `@inline` and mail a@b.com and (@rev-1).";
         assert_eq!(parse_mentions(t), vec!["coder", "rev-1"]);
+    }
+
+    #[test]
+    fn mention_chain_stops_after_max_hops() {
+        use crate::channel::ChannelHost;
+        use crate::store::NewEntry;
+        let s = Store::open_in_memory().unwrap();
+        let host = ChannelHost { channels: vec![] };
+        s.with(|db| {
+            db.upsert_bot("a", "a", "p", "m", 1)?;
+            db.upsert_bot("b", "b", "p", "m", 1)?;
+            let mut e = NewEntry::new(1, "user", json!({"text": "hi"}));
+            e.request_id = Some(format!("mention:b:3:{MAX_MENTION_HOPS}"));
+            db.insert_entry("a", &e)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(deliver_mentions(&s, &host, "a", 5, "@b again").unwrap().is_empty());
+        assert!(s.with(|db| db.pending("b")).unwrap().is_empty());
+        // 人間からのメッセージ起点なら届く
+        s.with(|db| db.insert_entry("a", &NewEntry::new(2, "user", json!({"text": "from human"})))).unwrap();
+        assert_eq!(deliver_mentions(&s, &host, "a", 7, "@b please").unwrap(), vec!["b"]);
+        assert!(s.with(|db| db.pending("b")).unwrap()[0].request_id.ends_with(":1"));
     }
 }

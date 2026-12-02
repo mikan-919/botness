@@ -4,7 +4,7 @@
 use anyhow::{bail, Context, Result};
 use botness_core::channel::{ChannelHost, HeadlessChannel};
 use botness_core::config::{self, Home};
-use botness_core::engine::{BotRt, Engine, OnWait, WakeEnd};
+use botness_core::engine::{BotRt, EditMode, Engine, OnWait, RunOpts, WakeEnd};
 use botness_core::llm::Llm;
 use botness_core::mcp::McpHub;
 use botness_core::prefix::Mode;
@@ -25,6 +25,8 @@ pub const USAGE: &str = "usage: botness run --headless [--ephemeral] (--prompt <
   --model <id> --base-url <url> --image <image> --max-steps <n>   override the bot config
   --trace <file>          JSONL trace per turn (default: none)
   --quiet                 do not stream model output to stderr
+  --no-supersede          A/B: keep superseded tool output in the context
+  --edit-mode <mode>      A/B: anchor (default) | old_string
   --bench-jsonl <file>    one task per line: {\"id\": .., \"prompt\": .., \"workspace\"?: .., \"image\"?: ..};
                           prints one result line per task to stdout
 exit: 0 done, 1 error or max_steps_per_wake reached, 2 stopped on a wait (--on-wait fail)";
@@ -43,6 +45,8 @@ struct Opts {
     max_steps: Option<usize>,
     trace: Option<PathBuf>,
     quiet: bool,
+    no_supersede: bool,
+    old_string: bool,
 }
 
 pub async fn main(args: Vec<String>) -> Result<i32> {
@@ -54,6 +58,14 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             "--headless" => {}
             "--ephemeral" => o.ephemeral = true,
             "--quiet" => o.quiet = true,
+            "--no-supersede" => o.no_supersede = true,
+            "--edit-mode" => {
+                o.old_string = match val()?.as_str() {
+                    "anchor" => false,
+                    "old_string" => true,
+                    v => bail!("--edit-mode: unknown value `{v}`"),
+                }
+            }
             "--prompt" => o.prompt = Some(val()?),
             "--bench-jsonl" => o.bench = Some(val()?.into()),
             "--bot" => o.bot = Some(val()?),
@@ -171,7 +183,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
             }
             std::fs::create_dir_all(&home.root)?;
             let spec = ContainerSpec {
-                name: format!("botness-{bot}"),
+                name: home.container_name(bot),
                 image: cfg.docker_image.clone(),
                 run_dir: home.run_dir(bot),
                 workspace: home.workspace(bot),
@@ -209,6 +221,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
             runner: client,
             mcp: Arc::new(mcp),
             shared_task: Mutex::new(None),
+            opts: RunOpts { supersede: !o.no_supersede, edit_mode: if o.old_string { EditMode::OldString } else { EditMode::Anchor } },
         };
         let engine = Engine {
             home: home.clone(),

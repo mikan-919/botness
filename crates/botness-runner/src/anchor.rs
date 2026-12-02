@@ -25,11 +25,7 @@ impl Doc {
         let trailing_eol = text.ends_with('\n');
         let body = text.strip_suffix('\n').unwrap_or(text);
         let body = body.strip_suffix('\r').unwrap_or(body);
-        let lines = if text.is_empty() {
-            vec![]
-        } else {
-            body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect()
-        };
+        let lines = if text.is_empty() { vec![] } else { body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect() };
         Ok(Doc { lines, eol, trailing_eol })
     }
 
@@ -43,20 +39,15 @@ impl Doc {
 
     /// `42:a3f9| fn main() {` 形式。offset は 1-indexed の開始行。
     pub fn anchored(&self, offset: usize, limit: usize) -> String {
-        self.lines
-            .iter()
-            .enumerate()
-            .skip(offset.max(1) - 1)
-            .take(limit)
-            .map(|(i, l)| format!("{}:{}| {}\n", i + 1, line_hash(l), l))
-            .collect()
+        self.lines.iter().enumerate().skip(offset.max(1) - 1).take(limit).map(|(i, l)| format!("{}:{}| {}\n", i + 1, line_hash(l), l)).collect()
     }
 }
 
 fn check(doc: &Doc, a: &LineAnchor) -> Result<usize, Err> {
-    let line = doc.lines.get(a.line.wrapping_sub(1)).ok_or_else(|| {
-        (ErrorCode::AnchorMismatch, format!("line {} out of range (file has {} lines)", a.line, doc.lines.len()))
-    })?;
+    let line = doc
+        .lines
+        .get(a.line.wrapping_sub(1))
+        .ok_or_else(|| (ErrorCode::AnchorMismatch, format!("line {} out of range (file has {} lines)", a.line, doc.lines.len())))?;
     let h = line_hash(line);
     if h != a.hash {
         return Err((ErrorCode::AnchorMismatch, format!("line {} hash is {h}, not {} (re-read the file)", a.line, a.hash)));
@@ -77,9 +68,7 @@ pub fn apply(doc: &mut Doc, edits: &[AnchorEdit]) -> Result<(), Err> {
         let s = check(doc, &e.start)?;
         let is_insert = matches!(e.edit, EditOp::InsertBefore { .. } | EditOp::InsertAfter { .. });
         let end = match &e.end {
-            Some(_) if is_insert => {
-                return Err((ErrorCode::AnchorMismatch, "insert_before/insert_after must not have `end`".into()))
-            }
+            Some(_) if is_insert => return Err((ErrorCode::AnchorMismatch, "insert_before/insert_after must not have `end`".into())),
             Some(a) => check(doc, a)?,
             None => s,
         };

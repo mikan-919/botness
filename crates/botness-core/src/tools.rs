@@ -4,7 +4,7 @@
 use crate::channel::Host;
 use crate::config::{BotConfig, Home};
 use crate::context::{DEFAULT_TTL_TURNS, LONG_OUTPUT_BYTES, LONG_OUTPUT_LINES};
-use crate::engine::BotRt;
+use crate::engine::{BotRt, EditMode};
 use crate::llm::ToolDef;
 use crate::runner::{next_id, RunnerError};
 use crate::store::Store;
@@ -105,9 +105,24 @@ fn builtin(name: &str) -> Option<ToolDef> {
 pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
     match mode {
         ToolMode::Normal => &[
-            "fs_read", "fs_edit", "fs_write", "bash", "load_skill", "search_history", "read_history", "read_memory", "update_memory",
-            "propose_soul_edit", "ask_user", "submit_deliverable", "subagent", "publish_fact", "publish_correction", "create_shared_task",
-            "expand", "apply",
+            "fs_read",
+            "fs_edit",
+            "fs_write",
+            "bash",
+            "load_skill",
+            "search_history",
+            "read_history",
+            "read_memory",
+            "update_memory",
+            "propose_soul_edit",
+            "ask_user",
+            "submit_deliverable",
+            "subagent",
+            "publish_fact",
+            "publish_correction",
+            "create_shared_task",
+            "expand",
+            "apply",
         ],
         ToolMode::LookAround => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "suggest"],
         ToolMode::MemoryUpkeep => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "update_memory"],
@@ -118,7 +133,23 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
 
 /// MCP ツールは通常モードのみ公開する
 pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
-    let mut v: Vec<ToolDef> = tool_names(mode).iter().filter_map(|n| builtin(n)).collect();
+    let old = bot.opts.edit_mode == EditMode::OldString;
+    let mut v: Vec<ToolDef> = tool_names(mode)
+        .iter()
+        .filter_map(|n| match *n {
+            "fs_edit" if old => Some(def(
+                "fs_edit",
+                "Replace an exact string in a file. old_string must match exactly once unless replace_all is true. Include enough surrounding lines to make it unique.",
+                obj(json!({"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}}), &["path", "old_string", "new_string"]),
+            )),
+            "fs_read" if old => Some(def(
+                "fs_read",
+                "Read a text file. Returns lines as `N<TAB>content`. offset is the 1-indexed first line (default 1), limit the line count (default 2000).",
+                obj(json!({"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}}), &["path"]),
+            )),
+            n => builtin(n),
+        })
+        .collect();
     if mode == ToolMode::Normal {
         v.extend(bot.mcp.tool_defs());
     }
@@ -284,19 +315,21 @@ pub fn parse_edits(v: &Value) -> Result<Vec<AnchorEdit>> {
     let arr = v.as_array().ok_or_else(|| anyhow!("`edits` must be an array"))?;
     arr.iter()
         .map(|e| {
-            let content = e["content"].as_str().unwrap_or("").to_string();
-            let edit = match e["op"].as_str().unwrap_or("") {
+            let op = e["op"].as_str().unwrap_or("");
+            // content を省いた replace / insert を空行として扱うと黙って行が消えるので拒否する
+            let content = match e["content"].as_str() {
+                Some(c) => c.to_string(),
+                None if op == "delete" => String::new(),
+                None => bail!("op `{op}` needs `content` (use op `delete` to remove lines)"),
+            };
+            let edit = match op {
                 "replace" => EditOp::Replace { content },
                 "delete" => EditOp::Delete,
                 "insert_before" => EditOp::InsertBefore { content },
                 "insert_after" => EditOp::InsertAfter { content },
                 o => bail!("unknown op `{o}`"),
             };
-            Ok(AnchorEdit {
-                start: parse_anchor(str_arg(e, "start")?)?,
-                end: e["end"].as_str().filter(|s| !s.is_empty()).map(parse_anchor).transpose()?,
-                edit,
-            })
+            Ok(AnchorEdit { start: parse_anchor(str_arg(e, "start")?)?, end: e["end"].as_str().filter(|s| !s.is_empty()).map(parse_anchor).transpose()?, edit })
         })
         .collect()
 }
@@ -327,6 +360,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let limit = a["limit"].as_u64().map_or(READ_LIMIT, |l| l as usize);
             let (body, sha, total) = ctx.bot.runner.fs_read(&path, Some(offset), Some(limit)).await?;
             let end = (offset + limit - 1).min(total);
+            let body = if ctx.bot.opts.edit_mode == EditMode::OldString { strip_anchors(&body) } else { body };
             Ok(ToolOutput {
                 content: format!("{path} lines {offset}-{end} of {total}\n{body}"),
                 resource_key: Some(ResourceKey::File { path, start_line: offset, end_line: end }),
@@ -336,19 +370,24 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
         }
         "fs_edit" | "fs_write" => {
             let path = norm_path(str_arg(a, "path")?);
-            let sha = if name == "fs_edit" {
+            let sha = if name == "fs_edit" && ctx.bot.opts.edit_mode == EditMode::OldString {
+                old_string_edit(ctx, &path, a).await?
+            } else if name == "fs_edit" {
                 let edits = parse_edits(&a["edits"])?;
                 ctx.bot.runner.fs_edit(&path, edits, ctx.expected_sha.clone()).await?
             } else {
                 ctx.bot.runner.fs_write(&path, str_arg(a, "content")?, ctx.expected_sha.clone()).await?
             };
             let (body, _, total) = ctx.bot.runner.fs_read(&path, Some(1), Some(ECHO_LINES + 1)).await?;
+            let body = if ctx.bot.opts.edit_mode == EditMode::OldString { strip_anchors(&body) } else { body };
             let mut o = ToolOutput { sha256: Some(sha.clone()), is_write: true, ..Default::default() };
             if total <= ECHO_LINES {
-                o.content = format!("ok: {path} now has {total} lines (sha256 {}). New anchors:\n{body}", &sha[..12]);
+                let label = if ctx.bot.opts.edit_mode == EditMode::OldString { "Current content" } else { "New anchors" };
+                o.content = format!("ok: {path} now has {total} lines (sha256 {}). {label}:\n{body}", &sha[..12]);
                 o.resource_key = Some(ResourceKey::File { path, start_line: 1, end_line: total });
             } else {
-                o.content = format!("ok: {path} now has {total} lines (sha256 {}). Anchors changed; fs_read the part you need before editing again.", &sha[..12]);
+                o.content =
+                    format!("ok: {path} now has {total} lines (sha256 {}). Anchors changed; fs_read the part you need before editing again.", &sha[..12]);
                 o.resource_key = Some(ResourceKey::File { path, start_line: 0, end_line: 0 });
             }
             Ok(o)
@@ -413,9 +452,9 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
         }
         "submit_deliverable" => {
             let task = ctx.bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
-            let item = ctx.store.with(|db| {
-                db.create_item(bot_id, "deliverable", false, str_arg(a, "title")?, a, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref())
-            })?;
+            let item = ctx
+                .store
+                .with(|db| db.create_item(bot_id, "deliverable", false, str_arg(a, "title")?, a, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref()))?;
             ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
             Ok(ToolOutput::text(format!("submitted as {} for human review", item.item_id)))
         }
@@ -581,10 +620,53 @@ mod tests {
 
     #[test]
     fn edits_parse_llm_format() {
-        let e = parse_edits(&json!([{"start": "3:abcd| fn x()", "end": "5:0123", "op": "replace", "content": "y"}, {"start": "1:ffff", "op": "delete"}])).unwrap();
+        let e =
+            parse_edits(&json!([{"start": "3:abcd| fn x()", "end": "5:0123", "op": "replace", "content": "y"}, {"start": "1:ffff", "op": "delete"}])).unwrap();
         assert_eq!(e[0].start, LineAnchor { line: 3, hash: "abcd".into() });
         assert_eq!(e[0].end.as_ref().unwrap().line, 5);
         assert_eq!(e[1].edit, EditOp::Delete);
         assert!(parse_edits(&json!([{"start": "x", "op": "delete"}])).is_err());
+        assert!(parse_edits(&json!([{"start": "2:263b", "end": "2:263b", "op": "replace"}])).is_err(), "replace without content");
+        assert!(parse_edits(&json!([{"start": "2:263b", "op": "replace", "content": ""}])).is_ok(), "explicit empty line is fine");
+    }
+}
+
+/// `42:a3f9| text` → `42\ttext`（old_string モードの表示）
+pub fn strip_anchors(s: &str) -> String {
+    s.lines()
+        .map(|l| match l.split_once("| ").or_else(|| l.split_once('|')) {
+            Some((head, rest)) if head.contains(':') => format!("{}\t{rest}\n", head.split(':').next().unwrap_or("")),
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// 比較用の文字列置換編集。戻り値は新しい sha256
+async fn old_string_edit(ctx: &ToolCtx<'_>, path: &str, a: &Value) -> Result<String> {
+    let old = str_arg(a, "old_string")?;
+    let new = str_arg(a, "new_string")?;
+    if old.is_empty() {
+        bail!("old_string must not be empty (use fs_write to create a file)");
+    }
+    let r = ctx.bot.runner.exec(next_id(), &format!("cat -- {}", sh_quote(path)), None, 30_000, false, |_, _| {}, ctx.cancel).await?;
+    if r.exit_code != Some(0) {
+        bail!("cannot read {path}: {}", r.stderr.trim());
+    }
+    let n = r.stdout.matches(old).count();
+    let replace_all = a["replace_all"].as_bool().unwrap_or(false);
+    match n {
+        0 => bail!("old_string not found in {path}"),
+        n if n > 1 && !replace_all => bail!("old_string matches {n} times in {path}; add surrounding context or set replace_all"),
+        _ => {}
+    }
+    let out = if replace_all { r.stdout.replace(old, new) } else { r.stdout.replacen(old, new, 1) };
+    ctx.bot.runner.fs_write(path, &out, ctx.expected_sha.clone()).await
+}
+
+#[cfg(test)]
+mod strip_tests {
+    #[test]
+    fn strip_anchors_keeps_pipes_in_content() {
+        assert_eq!(super::strip_anchors("1:abcd| a | b\n2:ffff| \n"), "1\ta | b\n2\t\n");
     }
 }

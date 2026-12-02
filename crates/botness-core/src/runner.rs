@@ -188,9 +188,7 @@ impl RunnerClient {
         mut on_output: impl FnMut(StreamKind, &str),
         cancel: &CancellationToken,
     ) -> Result<ExecResult> {
-        let mut rx = self
-            .request(id, HostToRunner::ExecStart { id, cmd: cmd.into(), cwd: cwd.map(Into::into), timeout_ms, read_only })
-            .await?;
+        let mut rx = self.request(id, HostToRunner::ExecStart { id, cmd: cmd.into(), cwd: cwd.map(Into::into), timeout_ms, read_only }).await?;
         let (mut stdout, mut stderr) = (String::new(), String::new());
         let mut cancel_sent = false;
         let r = loop {
@@ -210,9 +208,7 @@ impl RunnerClient {
                         StreamKind::Stderr => stderr.push_str(&chunk),
                     }
                 }
-                Some(RunnerToHost::ExecExit { exit_code, timed_out, .. }) => {
-                    break Ok(ExecResult { stdout, stderr, exit_code, timed_out, truncated: false })
-                }
+                Some(RunnerToHost::ExecExit { exit_code, timed_out, .. }) => break Ok(ExecResult { stdout, stderr, exit_code, timed_out, truncated: false }),
                 Some(RunnerToHost::Error { code, message, .. }) => break Err(RunnerError { code, message }.into()),
                 Some(_) => {}
                 None => break Err(anyhow!("runner connection closed during exec {id}")),
@@ -276,12 +272,27 @@ pub fn find_runner(configured: Option<&Path>) -> Result<PathBuf> {
         }
     }
     for c in &cands {
-        // 動的リンクの gnu 版はコンテナで動かないので、musl 版が置かれていることを前提にする
-        if c.is_file() {
+        // 動的リンクの gnu 版（cargo build で target/debug にできるもの）はコンテナで動かないので飛ばす
+        if c.is_file() && is_static_elf(c) {
             return Ok(c.canonicalize()?);
         }
     }
     bail!("botness-runner not found (tried {cands:?}); build it with `cargo build --release -p botness-runner --target x86_64-unknown-linux-musl`")
+}
+
+/// ELF に PT_INTERP（動的リンカ指定）が無いか
+pub fn is_static_elf(p: &Path) -> bool {
+    let Ok(b) = std::fs::read(p) else { return false };
+    if b.len() < 64 || &b[..4] != b"\x7fELF" || b[4] != 2 {
+        return false;
+    }
+    let u16_at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+    let phoff = u64::from_le_bytes(b[32..40].try_into().unwrap()) as usize;
+    let (phentsize, phnum) = (u16_at(54), u16_at(56));
+    (0..phnum).all(|i| {
+        let o = phoff + i * phentsize;
+        o + 4 <= b.len() && u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) != 3
+    })
 }
 
 fn prepare_dirs(spec: &ContainerSpec) -> Result<()> {
@@ -314,8 +325,19 @@ pub async fn ensure_container(spec: &ContainerSpec) -> Result<(String, RunnerCli
             }
             args.extend(
                 [
-                    "--init", "--user", "0:0", "--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN",
-                    "--cap-add=DAC_OVERRIDE", "--cap-add=KILL", "--label", "botness=1", "--entrypoint", "/usr/local/bin/botness-runner",
+                    "--init",
+                    "--user",
+                    "0:0",
+                    "--cap-drop=ALL",
+                    "--cap-add=SETUID",
+                    "--cap-add=SETGID",
+                    "--cap-add=CHOWN",
+                    "--cap-add=DAC_OVERRIDE",
+                    "--cap-add=KILL",
+                    "--label",
+                    "botness=1",
+                    "--entrypoint",
+                    "/usr/local/bin/botness-runner",
                 ]
                 .map(String::from),
             );
@@ -351,4 +373,14 @@ pub async fn stop_container(name: &str) -> Result<()> {
 
 pub async fn remove_container(name: &str) -> Result<()> {
     docker(&["rm", "-f", name]).await.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn detects_dynamic_elf() {
+        // テスト実行ファイル自身は動的リンク（gnu）
+        assert!(!super::is_static_elf(&std::env::current_exe().unwrap()));
+        assert!(!super::is_static_elf(std::path::Path::new("/nonexistent")));
+    }
 }

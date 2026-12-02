@@ -55,6 +55,17 @@ impl Home {
         self.bots_dir().join(bot)
     }
 
+    /// 永続コンテナ名。既定の ~/.botness なら botness-<bot_id>、別の場所なら場所のハッシュを挟んで衝突を避ける
+    pub fn container_name(&self, bot: &str) -> String {
+        let default = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".botness");
+        if self.root == default {
+            return format!("botness-{bot}");
+        }
+        // FNV-1a（Rust のバージョンをまたいでも値が変わらない）
+        let h = self.root.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        format!("botness-{:08x}-{bot}", h as u32)
+    }
+
     /// bots/ 以下のディレクトリ名（= bot_id）一覧
     pub fn list_bots(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.bots_dir())
@@ -317,6 +328,11 @@ mod tests {
         assert!(load_bot(&home, Some("missing")).is_err());
         assert!(load_bot(&home, Some("Bad/id")).is_err());
         assert_eq!(home.list_bots(), vec!["coder"]);
+        assert!(
+            home.container_name("coder").starts_with("botness-")
+                && home.container_name("coder").ends_with("-coder")
+                && home.container_name("coder") != "botness-coder"
+        );
         let env = load_env(&home);
         assert_eq!(expand_env("Bearer ${FOO_TEST_VAR}!", &env).unwrap(), "Bearer bar!");
         assert!(expand_env("${NOPE_NOT_SET_X}", &env).is_err());

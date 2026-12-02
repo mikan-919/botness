@@ -88,7 +88,6 @@ dependencies = [
  "anyhow",
  "botness-protocol",
  "chrono",
- "croner",
  "futures-util",
  "libc",
  "reqwest",
@@ -98,6 +97,20 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+]
+
+[[package]]
+name = "botness-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "botness-core",
+ "botness-protocol",
+ "chrono",
+ "croner",
+ "serde_json",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -127,6 +140,7 @@ dependencies = [
  "botness-core",
  "botness-protocol",
  "crossterm",
+ "libc",
  "ratatui",
  "serde_json",
  "tokio",
