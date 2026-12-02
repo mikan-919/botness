@@ -384,7 +384,9 @@ impl BotnessApp {
         let text = s.value();
         let prev = self.mention.as_ref().and_then(|m| m.candidates.get(m.selected).cloned());
         self.mention = crate::model::mention_at(&text, s.cursor()).and_then(|(at, q)| {
-            let candidates = crate::model::mention_candidates(&self.model.bots, q);
+            let mut candidates = crate::model::mention_candidates(&self.model.bots, q);
+            // 話しかけている Bot 自身は出さない
+            candidates.retain(|c| Some(c) != self.model.selected.as_ref());
             // 打ち切った名前そのものだけが残ったなら出さない
             if candidates.is_empty() || candidates == [q] {
                 return None;
