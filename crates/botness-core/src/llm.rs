@@ -1,7 +1,7 @@
 //! 薄層自作 LLM 層（仕様 10 章）。reqwest + 自前 SSE パーサで OpenAI 互換 / Anthropic Messages / Gemini を扱う。
 
 use crate::config::Provider;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use botness_protocol::DeltaKind;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -61,8 +61,10 @@ pub struct LlmResponse {
     pub usage: Usage,
     pub ttft_ms: Option<u64>,
     pub latency_ms: u64,
-    /// 出力トークンの上限で打ち切られた（思考が長いと、ツール呼び出しを書く前に切れる）
+    /// 出力トークンの上限で打ち切られたか、終わりの合図の前にストリームが切れた（ツール呼び出しを書く前に終わることがある）
     pub truncated: bool,
+    /// プロバイダが返した終わりの理由。調べるときのためにタイムラインに残す
+    pub finish_reason: Option<String>,
 }
 
 /// キャンセルで中断したことを示すエラー
@@ -95,6 +97,8 @@ pub struct Llm {
     pub tool_history_as_text: bool,
     /// Provider::max_tokens
     pub max_tokens: Option<u64>,
+    /// BOTNESS_LLM_DUMP（環境変数か ~/.botness/.env）。送った本文と受け取った生のストリームをここに残す（調査用）
+    pub dump_dir: Option<std::path::PathBuf>,
     http: reqwest::Client,
 }
 
@@ -103,7 +107,7 @@ pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 impl Llm {
     pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
-        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, http }
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, http }
     }
 
     pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
@@ -128,6 +132,7 @@ impl Llm {
         let mut llm = Llm::new(kind, p.base_url.clone().unwrap_or_else(|| default_url.into()), env.get(&key_env).cloned());
         llm.tool_history_as_text = p.tool_history_as_text;
         llm.max_tokens = p.max_tokens;
+        llm.dump_dir = env.get("BOTNESS_LLM_DUMP").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
         llm
     }
 
@@ -164,8 +169,32 @@ impl Llm {
     }
 
     /// ストリーミングで 1 回呼び出す。429 / 5xx / 接続エラーは指数バックオフで再試行し、その間も cancel を監視する
+    /// 終わりの合図（finish_reason / [DONE] など）が来る前にストリームが切れたら、最大 3 回まで送り直す。
+    /// それでも切れるなら truncated として返す（engine が続けるよう促す）
     pub async fn complete(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<LlmResponse> {
+        let mut round = 0;
+        loop {
+            round += 1;
+            let (mut r, ended) = self.complete_once(req, on_delta, cancel).await?;
+            if ended || round >= 3 {
+                r.truncated |= !ended;
+                return Ok(r);
+            }
+            tracing_warn(&format!("LLM stream ended before its finish signal (round {round}); sending the request again"));
+        }
+    }
+
+    async fn complete_once(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<(LlmResponse, bool)> {
         let started = Instant::now();
+        let dump = self.dump_dir.as_ref().map(|d| {
+            let _ = std::fs::create_dir_all(&d);
+            d.join(format!("{}-{}", crate::store::now_ms(), req.model.replace(['/', ':'], "_")))
+        });
+        if let Some(p) = &dump {
+            let body = self.build(req).build().ok().and_then(|r| r.body().and_then(|b| b.as_bytes()).map(|b| b.to_vec())).unwrap_or_default();
+            let _ = std::fs::write(p.with_extension("req.json"), body);
+        }
+        let mut raw: Vec<u8> = vec![];
         let mut wait = Duration::from_secs(1);
         let mut attempt = 0;
         let resp = loop {
@@ -201,15 +230,27 @@ impl Llm {
         let mut sse = Sse::default();
         let mut stream = resp.bytes_stream();
         let mut ttft = None;
+        let mut done = false;
         loop {
             let chunk = tokio::select! {
                 c = stream.next() => c,
                 _ = cancel.cancelled() => return Err(Cancelled.into()),
             };
             let Some(chunk) = chunk else { break };
-            let chunk = chunk.map_err(|e| anyhow!("LLM stream: {e}"))?;
+            // 途中で接続が切れたものも、そこまでの内容で 1 回分として扱う（呼び出し側が送り直す）
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing_warn(&format!("LLM stream: {e}"));
+                    break;
+                }
+            };
+            if dump.is_some() {
+                raw.extend_from_slice(&chunk);
+            }
             for (event, data) in sse.push(&chunk) {
                 if data == "[DONE]" {
+                    done = true;
                     continue;
                 }
                 let v: Value = match serde_json::from_str(&data) {
@@ -229,10 +270,15 @@ impl Llm {
                 }
             }
         }
+        if let Some(p) = &dump {
+            let _ = std::fs::write(p.with_extension("sse"), &raw);
+        }
+        // Anthropic は message_stop、Gemini は finishReason、OpenAI 互換は finish_reason か [DONE] で終わりが分かる
+        let ended = done || acc.finish_reason.is_some();
         let mut r = acc.finish();
         r.ttft_ms = ttft;
         r.latency_ms = started.elapsed().as_millis() as u64;
-        Ok(r)
+        Ok((r, ended))
     }
 }
 
@@ -295,8 +341,8 @@ struct Acc {
     /// OpenAI の tool_calls[].index / Anthropic の content block index → calls の位置
     index: HashMap<u64, usize>,
     usage: Usage,
-    /// 出力トークンの上限で打ち切られた
-    truncated: bool,
+    /// プロバイダが返した終わりの理由（finish_reason / stop_reason / finishReason）。来なければ途中で切れた
+    finish_reason: Option<String>,
 }
 
 impl Acc {
@@ -320,7 +366,8 @@ impl Acc {
             .collect();
         // 思考と同じ文を本文にも入れて返すプロバイダがある。同じなら本文は空にする
         let text = if !self.thinking.is_empty() && self.text.trim() == self.thinking.trim() { String::new() } else { self.text };
-        LlmResponse { text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0, truncated: self.truncated }
+        let truncated = matches!(self.finish_reason.as_deref(), Some("length" | "max_tokens" | "MAX_TOKENS"));
+        LlmResponse { text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0, truncated, finish_reason: self.finish_reason }
     }
 
     fn openai(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
@@ -356,8 +403,8 @@ impl Acc {
                 emit(DeltaKind::ToolCall, a);
             }
         }
-        if v["choices"][0]["finish_reason"].as_str() == Some("length") {
-            self.truncated = true;
+        if let Some(f) = v["choices"][0]["finish_reason"].as_str() {
+            self.finish_reason = Some(f.into());
         }
         let u = &v["usage"];
         if u.is_object() {
@@ -417,8 +464,8 @@ impl Acc {
                 if let Some(o) = v["usage"]["output_tokens"].as_u64() {
                     self.usage.output_tokens = o;
                 }
-                if v["delta"]["stop_reason"].as_str() == Some("max_tokens") {
-                    self.truncated = true;
+                if let Some(f) = v["delta"]["stop_reason"].as_str() {
+                    self.finish_reason = Some(f.into());
                 }
             }
             _ => {}
@@ -430,8 +477,8 @@ impl Acc {
         if let Some(e) = v.get("error") {
             bail!("LLM error: {e}");
         }
-        if v["candidates"][0]["finishReason"].as_str() == Some("MAX_TOKENS") {
-            self.truncated = true;
+        if let Some(f) = v["candidates"][0]["finishReason"].as_str() {
+            self.finish_reason = Some(f.into());
         }
         for p in v["candidates"][0]["content"]["parts"].as_array().into_iter().flatten() {
             if let Some(fc) = p.get("functionCall") {

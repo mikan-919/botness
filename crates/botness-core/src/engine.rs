@@ -113,6 +113,15 @@ fn unanswered(entries: &[Entry]) -> Option<(Entry, Vec<ToolCall>)> {
     (!calls.is_empty()).then(|| (a.clone(), calls))
 }
 
+/// 応答が出力上限で切れて、ツールを呼ぶ前に終わったときに入れるメモ
+const TRUNCATED_NOTE: &str = "[botness] Your previous reply was cut off by the output token limit before you finished. \
+Continue from where you stopped. Keep your thinking short, and if you were about to call a tool, call it now.";
+
+/// Provider::confirm_stop: ツール無しの応答のあとに 1 回だけ入れる確認
+const CONFIRM_STOP_NOTE: &str = "[botness] You replied without calling a tool, which ends your turn. \
+If the request is completely done, reply once more with your final summary and no tool call. \
+If anything is left (a file to write, a command to run, a task to queue), call that tool now instead.";
+
 /// LLM を呼ぶ必要があるか（最後のエントリが user / tool_result）
 pub fn needs_llm(entries: &[Entry]) -> bool {
     entries.iter().filter(|e| !is_compacted(e)).max_by_key(|e| e.seq).is_some_and(|e| e.role != "assistant")
@@ -530,7 +539,8 @@ impl Engine {
                 return Err(e);
             }
         };
-        let payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls});
+        // finish_reason は表示には使わない。Bot がなぜそこで止まったかを後から調べるために残す
+        let payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls, "finish_reason": r.finish_reason, "truncated": r.truncated});
         let seq = self.store.tx(|db| {
             let seq = db.insert_entry(id, &NewEntry::new(turn, "assistant", payload))?.unwrap_or(0);
             db.next_turn(id)?;
@@ -541,9 +551,19 @@ impl Engine {
         self.emit_entry(id, seq);
         // 出力上限で切れて、ツールを呼ぶ前に終わった応答は「やり終えた」ではない。続けるよう伝えて次の呼び出しへ進む
         // （max_steps_per_wake の手数に入るので、切れ続けても止まる）
-        if r.truncated && r.calls.is_empty() {
-            let note = "[botness] Your previous reply was cut off by the output token limit before you finished. \
-                        Continue from where you stopped. Keep your thinking short, and if you were about to call a tool, call it now.";
+        let note = if !r.calls.is_empty() {
+            None
+        } else if r.truncated {
+            Some(TRUNCATED_NOTE)
+        } else if bot.cfg.provider.confirm_stop {
+            // 1 つ前（今の応答の直前）が確認のメモなら、2 回続けてツール無しで返したことになるので終わりとして受け取る
+            let entries = self.store.with(|db| db.entries(id))?;
+            let confirmed = entries.iter().rev().nth(1).is_some_and(|e| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE));
+            (!confirmed).then_some(CONFIRM_STOP_NOTE)
+        } else {
+            None
+        };
+        if let Some(note) = note {
             if let Some(s) = self.store.with(|db| db.insert_entry(id, &NewEntry::new(turn, "user", json!({"text": note, "source": "system"}))))? {
                 self.emit_entry(id, s);
             }
