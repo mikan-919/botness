@@ -125,6 +125,9 @@ pub struct BotnessApp {
     form_vals: Vec<String>,
     /// サイドバーで新しい Bot の名前を入力中か、作成の返事待ちの bot_id
     adding_bot: bool,
+    /// 全体の設定画面を開いているか、削除の確認を出している Bot
+    app_settings: bool,
+    confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
     /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
@@ -320,6 +323,8 @@ impl BotnessApp {
             form_inputs,
             form_vals,
             adding_bot: false,
+            app_settings: false,
+            confirm_delete: None,
             creating: None,
             new_bot_input,
             expanded: HashSet::new(),
@@ -416,6 +421,9 @@ impl BotnessApp {
     }
 
     fn select_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Bot を選んだら全体の設定画面から会話に戻る
+        self.app_settings = false;
+        self.confirm_delete = None;
         if self.model.selected.as_deref() != Some(id.as_str()) {
             for m in self.model.select(&id) {
                 self.send(m);
@@ -799,6 +807,91 @@ impl BotnessApp {
             .when(!self.model.status.is_empty(), |d| {
                 d.child(div().px_4().py_3().border_t_1().border_color(c(pal::LINE)).text_xs().text_color(c(pal::MUTED)).child(self.model.status.clone()))
             })
+            .child(
+                div().px_2().py_2().border_t_1().border_color(c(pal::LINE)).child(
+                    div()
+                        .id("app-settings")
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(self.app_settings, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                        .when(!self.app_settings, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                        .child("Settings")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.app_settings = true;
+                            this.confirm_delete = None;
+                            this.review = None;
+                            this.settings = None;
+                            this.action = None;
+                            cx.notify();
+                        })),
+                ),
+            )
+    }
+
+    /// 全体の設定画面。今は Bot の一覧と削除だけ
+    fn render_app_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.model.bots.iter().enumerate().map(|(ix, b)| {
+            let id = b.bot_id.clone();
+            let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
+            let row = h_flex()
+                .px_4()
+                .py_3()
+                .gap_3()
+                .child(status_dot(("settings-dot", ix), b.status))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().child(id.clone()))
+                        .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("{} · {}", b.model_id, status_word(b.status)))),
+                );
+            let row = if confirming {
+                let del = id.clone();
+                row.child(
+                    button(("delete-confirm", ix), "Delete", Kind::Primary).bg(c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(TuiToDaemon::DeleteBot { bot_id: del.clone() });
+                        this.model.set_status(format!("Deleting {del}…"));
+                        this.confirm_delete = None;
+                        cx.notify();
+                    })),
+                )
+                .child(button(("delete-cancel", ix), "Cancel", Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_delete = None;
+                    cx.notify();
+                })))
+            } else {
+                row.child(button(("delete", ix), "Delete", Kind::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                    this.confirm_delete = Some(id.clone());
+                    cx.notify();
+                })))
+            };
+            v_flex()
+                .when(ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
+                .child(row)
+                .when(confirming, |d| {
+                    d.child(div().px_4().pb_3().pl(px(36.)).text_xs().text_color(c(pal::ROSE)).child(format!(
+                        "Delete {}? Its conversation, memory and container are removed, and unfinished shared tasks for it are dropped. \
+                         Its settings and workspace are moved to ~/.botness/trash/.",
+                        b.bot_id
+                    )))
+                })
+        });
+        v_flex()
+            .size_full()
+            .px_8()
+            .pt_8()
+            .gap_6()
+            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child("Settings"))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_xs().text_color(c(pal::FAINT)).child("Bots"))
+                    .child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).children(rows))
+                    .when(self.model.bots.is_empty(), |d| d.child(div().text_sm().text_color(c(pal::MUTED)).child("No bots."))),
+            )
     }
 
     // ------------------------------------------------------------------
@@ -1551,6 +1644,11 @@ impl Render for BotnessApp {
             self.prompt.update(cx, |s, cx| s.set_placeholder(text, window, cx));
         }
         let column: AnyElement = match &self.review {
+            _ if self.app_settings => h_flex()
+                .size_full()
+                .justify_center()
+                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_app_settings(cx)))
+                .into_any_element(),
             Some(r) => h_flex()
                 .size_full()
                 .justify_center()

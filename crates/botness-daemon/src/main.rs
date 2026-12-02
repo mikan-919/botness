@@ -731,6 +731,30 @@ impl Daemon {
                 let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o664));
                 let _ = tx.send(DaemonToTui::Attached { bot_id, request_id, path: format!("{}/{file}", attach::UPLOAD_DIR) });
             }
+            TuiToDaemon::DeleteBot { bot_id } => {
+                // 先に表から外して、メンションや shared task で起こされないようにする
+                let slot = self.slots.lock().unwrap().remove(&bot_id).with_context(|| format!("unknown bot `{bot_id}`"))?;
+                self.stop(&slot).await?;
+                // 止めた wake が DB に書き終えるまで待ってから消す
+                for _ in 0..300 {
+                    if !slot.worker.lock().unwrap().running {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let _ = runner::remove_container(&self.home.container_name(&bot_id)).await;
+                self.store.tx(|db| db.delete_bot(&bot_id))?;
+                // 設定とワークスペースは消さずに trash/ へ（戻したければ移し直して ReloadBot）
+                let trash = self.home.root.join("trash").join(format!("{bot_id}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                std::fs::create_dir_all(&trash)?;
+                for (src, name) in [(self.home.bot_dir(&bot_id), "bot"), (self.home.workspace(&bot_id), "workspace"), (self.home.run_dir(&bot_id), "run")] {
+                    if src.exists() {
+                        std::fs::rename(&src, trash.join(name)).with_context(|| format!("move {} to trash", src.display()))?;
+                    }
+                }
+                eprintln!("botnessd: {bot_id} deleted (files moved to {})", trash.display());
+                self.emit(self.snapshot());
+            }
             TuiToDaemon::CreateBot { bot_id } => {
                 anyhow::ensure!(config::valid_bot_id(&bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");
                 let dir = self.home.bot_dir(&bot_id);

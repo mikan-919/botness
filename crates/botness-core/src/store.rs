@@ -390,6 +390,25 @@ impl Store {
 impl Db<'_> {
     // ----- bots -----
 
+    /// Bot と、その Bot だけが使う行を消す。終わった shared task と共有ボード（shared_context）は
+    /// 他の Bot の履歴から参照されるので残し、まだ始まっていない・実行中の宛先タスクは消す
+    pub fn delete_bot(&self, bot_id: &str) -> Result<()> {
+        for sql in [
+            "DELETE FROM context_entries_fts WHERE bot_id = ?1",
+            "DELETE FROM context_entries WHERE bot_id = ?1",
+            "DELETE FROM pending_messages WHERE bot_id = ?1",
+            "DELETE FROM subagent_runs WHERE parent_bot_id = ?1",
+            "DELETE FROM bot_items WHERE bot_id = ?1",
+            "DELETE FROM tasks WHERE bot_id = ?1",
+            "DELETE FROM schedules WHERE bot_id = ?1",
+            "DELETE FROM shared_tasks WHERE target_bot = ?1 AND status IN ('open', 'claimed')",
+            "DELETE FROM bots WHERE bot_id = ?1",
+        ] {
+            self.0.execute(sql, [bot_id])?;
+        }
+        Ok(())
+    }
+
     pub fn upsert_bot(&self, bot_id: &str, name: &str, provider: &str, model_id: &str, context_window: u64) -> Result<()> {
         self.0.execute(
             "INSERT INTO bots (bot_id, name, status, model_provider, model_id, context_window, updated_at)
@@ -825,6 +844,30 @@ impl Db<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn delete_bot_keeps_other_bots_and_finished_shared_work() {
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            for b in ["a", "b"] {
+                db.upsert_bot(b, b, "p", "m", 1000)?;
+                db.insert_entry(b, &NewEntry::new(1, "user", json!({"text": "hi"})))?;
+                db.push_pending(b, "r1", "user", "x")?;
+            }
+            let done = db.create_shared_task("a", "done one", "p", &[])?;
+            let attempt = db.claim_shared_task(&done, "a", 1000)?.unwrap();
+            db.finish_shared_task(&done, attempt, "done")?;
+            db.create_shared_task("a", "queued", "p", &[])?;
+            db.delete_bot("a")?;
+            assert_eq!(db.bot_ids()?, vec!["b"]);
+            assert!(db.entries("a")?.is_empty() && db.pending("a")?.is_empty());
+            assert_eq!((db.entries("b")?.len(), db.pending("b")?.len()), (1, 1));
+            let left: Vec<String> = db.shared_tasks(None)?.into_iter().map(|t| t.scope).collect();
+            assert_eq!(left, vec!["done one"], "finished work stays for the other bots' history");
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn entries_fts_items_and_fencing() {

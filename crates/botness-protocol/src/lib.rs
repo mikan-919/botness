@@ -243,6 +243,8 @@ pub enum TuiToDaemon {
     SaveBotConfig { bot_id: String, toml: String },
     /// bots/<bot_id>/bot.toml を作って登録する（起動はしない）。成功したら BotConfig を返す
     CreateBot { bot_id: String },
+    /// Bot を止めてコンテナと DB の行を消し、bots/<id> と workspaces/<id> を trash/ に移す
+    DeleteBot { bot_id: String },
     /// workspaces/<bot_id>/ 以下のファイル一覧を WorkspaceFiles で返す（@ の候補用）
     ListWorkspaceFiles { bot_id: String },
     /// 手元のファイルを workspaces/<bot_id>/.attachments/ に置き、Attached で置いた場所を返す
