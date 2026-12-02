@@ -4,12 +4,12 @@
 
 | Bot | 役割 | イメージ |
 | --- | --- | --- |
-| `pm` | 人間の要望を受け、仕様を書き、タスクを組む | buildpack-deps:bookworm |
-| `architect` | 設計とリポジトリの骨組み、インターフェースを決める | buildpack-deps:bookworm |
-| `backend` | サーバー側の実装 | buildpack-deps:bookworm |
+| `pm` | 人間の要望を受け、仕様を書き、タスクを組む | node:22-bookworm |
+| `architect` | 設計とリポジトリの骨組み、インターフェースを決める | node:22-bookworm |
+| `backend` | サーバー側の実装 | node:22-bookworm |
 | `frontend` | UI の実装 | node:22-bookworm |
 | `qa` | 仕様の受け入れ条件を実際に動かして確かめ、判定（VERDICT）を書く。4 時間ごとに main を見回る | node:22-bookworm |
-| `reviewer` | コードレビューをして判定を書く | buildpack-deps:bookworm |
+| `reviewer` | コードレビューをして判定を書く | node:22-bookworm |
 | `release` | 承認された branch だけを main に統合し、人間に成果物として渡す | node:22-bookworm |
 
 ## 流れ
