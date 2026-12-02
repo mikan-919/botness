@@ -48,8 +48,8 @@ fn centered(child: impl IntoElement) -> Div {
     h_flex().w_full().justify_center().child(div().w_full().max_w(px(COLUMN)).min_w_0().child(child))
 }
 
-/// ツールの出力を畳んだときに見せる行数
-const OUTPUT_LINES: usize = 4;
+/// ツールの出力を開いたときに見せる最大行数
+const OUTPUT_LINES: usize = 400;
 
 /// 判断の帯やレビューで、入力欄に何を書いているか
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +173,31 @@ fn source_label(source: &str) -> &'static str {
 }
 
 /// ツール呼び出しで一番知りたい引数（パス、コマンド、名前など）
+/// 畳んだ行の動詞（`Ran ls -la` のように key_arg の前に付ける）
+fn call_verb(name: &str) -> String {
+    match name {
+        "bash" => "Ran",
+        "fs_read" => "Read",
+        "fs_edit" => "Edited",
+        "fs_write" => "Wrote",
+        "load_skill" => "Loaded skill",
+        "search_history" => "Searched history for",
+        "read_history" => "Read history",
+        "read_memory" => "Read memory",
+        "update_memory" => "Updated memory",
+        "subagent" => "Asked a subagent",
+        "create_shared_task" => "Queued a task for",
+        "publish_fact" => "Shared a fact",
+        "publish_correction" => "Posted a correction",
+        "submit_deliverable" => "Submitted",
+        "ask_user" => "Asked you",
+        "expand" => "Opened artifacts of",
+        "apply" => "Applied artifact",
+        _ => return name.strip_prefix("mcp__").map(|n| n.replacen("__", " · ", 1)).unwrap_or_else(|| name.to_string()),
+    }
+    .to_string()
+}
+
 fn key_arg(args: &Value) -> String {
     for k in ["path", "cmd", "name", "query", "prompt", "task_id", "target_bot", "title", "content"] {
         if let Some(v) = args[k].as_str() {
@@ -795,6 +820,31 @@ impl BotnessApp {
             .child(v_flex().flex_1().min_w_0().gap_1().child(who).child(body))
     }
 
+    /// 1 行に畳んだ行（アイコン・見出し・›）。クリックで key を開閉し、開いていれば body を下に出す
+    fn fold_row(&self, key: String, icon: AnyElement, label: AnyElement, body: Option<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.expanded.contains(&key);
+        let k = key.clone();
+        v_flex()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .id(SharedString::from(format!("fold-{key}")))
+                    .gap_2()
+                    .min_w_0()
+                    .py_0p5()
+                    .text_sm()
+                    .text_color(c(pal::MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(pal::TEXT)))
+                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
+                    .child(div().min_w_0().truncate().child(label))
+                    .child(div().flex_none().text_color(c(pal::FAINT)).child(if open { "⌄" } else { "›" }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
+            )
+            .when_some(body.filter(|_| open), |d, b| d.child(div().pl(px(24.)).pt_1().pb_1p5().child(b)))
+            .into_any_element()
+    }
+
     fn render_call(&self, call: &Value, cx: &mut Context<Self>) -> AnyElement {
         let id = call["id"].as_str().unwrap_or("").to_string();
         let name = call["name"].as_str().unwrap_or("").to_string();
@@ -803,66 +853,60 @@ impl BotnessApp {
             v => v.clone(),
         };
         let mono = cx.theme().mono_font_family.clone();
-        let head = h_flex()
-            .gap_2()
-            .min_w_0()
-            .child(div().flex_none().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(name.clone()))
-            .child(div().min_w_0().truncate().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(key_arg(&args)));
         let result = self.model.result_for(&id).cloned();
         let waiting = self.model.selected_bot().is_some_and(|b| b.status == BotStatus::WaitingItem);
-        let body: AnyElement = match result {
-            None if waiting => div().text_xs().text_color(c(pal::AMBER)).child("Waiting for your decision below").into_any_element(),
-            None => div()
-                .text_xs()
-                .text_color(c(pal::FAINT))
-                .child("Running")
+        let err = result.as_ref().is_some_and(|r| r.payload["is_error"].as_bool() == Some(true));
+        let icon = div()
+            .font_family(mono.clone())
+            .text_xs()
+            .text_color(if err { c(pal::ROSE) } else { c(pal::FAINT) })
+            .child(if name == "bash" { ">_" } else { "·" })
+            .into_any_element();
+        // 複数行のコマンドでも 1 行に収める
+        let what = key_arg(&args);
+        let what = match what.split_once('\n') {
+            Some((first, _)) => format!("{first} …"),
+            None => what,
+        };
+        let mut label = h_flex().gap_1p5().min_w_0().child(div().flex_none().child(call_verb(&name)));
+        if !what.is_empty() {
+            label = label.child(div().min_w_0().truncate().child(what));
+        }
+        let label: AnyElement = match &result {
+            None if waiting => label.child(div().flex_none().text_color(c(pal::AMBER)).child("· waiting for you")).into_any_element(),
+            None => label
                 .with_animation(
                     SharedString::from(format!("run-{id}")),
                     Animation::new(Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.35, 1.0)),
                     |d, t| d.opacity(t),
                 )
                 .into_any_element(),
-            Some(r) => match superseded_reason(&r) {
-                Some(reason) => div().text_xs().italic().text_color(c(pal::FAINT)).child(cleared_reason(&reason)).into_any_element(),
-                None => {
-                    let content = r.payload["content"].as_str().unwrap_or("").trim_end().to_string();
-                    let err = r.payload["is_error"].as_bool() == Some(true);
-                    let lines: Vec<&str> = content.lines().collect();
-                    let open = self.expanded.contains(&id);
-                    let shown = if open { lines.len() } else { OUTPUT_LINES.min(lines.len()) };
-                    let text = lines[..shown].join("\n");
-                    let more = lines.len().saturating_sub(OUTPUT_LINES);
-                    let key = id.clone();
-                    v_flex()
-                        .pl_3()
-                        .border_l_1()
-                        .border_color(if err { c(pal::ROSE) } else { c(pal::LINE) })
-                        .child(
-                            div()
-                                .font_family(mono)
-                                .text_xs()
-                                .line_height(relative(1.55))
-                                .text_color(if err { c(pal::ROSE) } else { c(pal::MUTED) })
-                                .child(text),
-                        )
-                        .when(more > 0, |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("more-{id}")))
-                                    .pt_1()
-                                    .text_xs()
-                                    .text_color(c(pal::FAINT))
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(c(pal::TEXT)))
-                                    .child(if open { "Show less".to_string() } else { format!("Show {more} more lines") })
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
-                            )
-                        })
-                        .into_any_element()
-                }
-            },
+            Some(_) if err => label.text_color(c(pal::ROSE)).into_any_element(),
+            Some(_) => label.into_any_element(),
         };
-        v_flex().gap_1().pt_1().child(head).child(body).into_any_element()
+        let body: Option<AnyElement> = result.map(|r| match superseded_reason(&r) {
+            Some(reason) => div().text_xs().italic().text_color(c(pal::FAINT)).child(cleared_reason(&reason)).into_any_element(),
+            None => {
+                let content = r.payload["content"].as_str().unwrap_or("").trim_end();
+                // 巨大な出力で描画が重くならないように行数を抑える
+                let lines: Vec<&str> = content.lines().collect();
+                let mut text = lines[..lines.len().min(OUTPUT_LINES)].join("\n");
+                if lines.len() > OUTPUT_LINES {
+                    text.push_str(&format!("\n… {} more lines", lines.len() - OUTPUT_LINES));
+                }
+                div()
+                    .pl_3()
+                    .border_l_1()
+                    .border_color(if err { c(pal::ROSE) } else { c(pal::LINE) })
+                    .font_family(mono)
+                    .text_xs()
+                    .line_height(relative(1.55))
+                    .text_color(if err { c(pal::ROSE) } else { c(pal::MUTED) })
+                    .child(if text.is_empty() { "(no output)".to_string() } else { text })
+                    .into_any_element()
+            }
+        });
+        self.fold_row(id, icon, label, body, cx)
     }
 
     fn render_entry(&self, e: &TimelineEntry, cx: &mut Context<Self>) -> AnyElement {
@@ -903,26 +947,27 @@ impl BotnessApp {
                 let text = e.payload["text"].as_str().unwrap_or("").trim().to_string();
                 let thinking = e.payload["thinking"].as_str().unwrap_or("").trim().to_string();
                 let calls: Vec<Value> = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
-                let key = format!("think-{}", e.seq);
-                let open = self.expanded.contains(&key);
+                let thought = (!thinking.is_empty()).then(|| {
+                    // 丸の中のチェック
+                    let icon = div()
+                        .size(px(13.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(c(pal::FAINT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(8.))
+                        .text_color(c(pal::FAINT))
+                        .child("✓")
+                        .into_any_element();
+                    let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.clone()).into_any_element();
+                    self.fold_row(format!("think-{}", e.seq), icon, div().child("Thought").into_any_element(), Some(body), cx)
+                });
                 let body = v_flex()
-                    .gap_2()
-                    .when(!thinking.is_empty(), |d| {
-                        let key = key.clone();
-                        d.child(
-                            div()
-                                .id(SharedString::from(key.clone()))
-                                .text_sm()
-                                .italic()
-                                .text_color(c(pal::FAINT))
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(c(pal::MUTED)))
-                                .when(!open, |d| d.truncate())
-                                .child(if open { thinking.clone() } else { thinking.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string() })
-                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
-                        )
-                    })
-                    .when(!text.is_empty(), |d| d.child(div().text_color(c(pal::TEXT)).child(text)))
+                    .gap_1()
+                    .children(thought)
+                    .when(!text.is_empty(), |d| d.child(div().py_0p5().text_color(c(pal::TEXT)).child(text)))
                     .children(calls.iter().map(|call| self.render_call(call, cx)));
                 Self::turn(Some(e.seq), label(bot), body).into_any_element()
             }
