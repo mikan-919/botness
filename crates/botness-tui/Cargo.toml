@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 botness-core = { path = "../botness-core" }
+botness-client = { path = "../botness-client" }
 botness-protocol = { path = "../botness-protocol" }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

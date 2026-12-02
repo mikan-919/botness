@@ -147,7 +147,7 @@ impl Model {
                 self.dirty.insert(bot_id);
             }
             DaemonToTui::SharedContextAppended { author_bot, kind, content, .. } => {
-                self.status = format!("shared {kind} by @{author_bot}: {}", botness_core::client::short(&content, 120));
+                self.status = format!("shared {kind} by @{author_bot}: {}", botness_client::short(&content, 120));
             }
             DaemonToTui::Error { message, .. } => self.status = format!("error: {message}"),
         }

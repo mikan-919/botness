@@ -1,8 +1,7 @@
 //! ratatui 製 TUI（仕様 9 章）。左: Bot と shared task、中央: タイムライン、右: 受信箱、下: 入力。
 
 use anyhow::Result;
-use botness_core::client::{entry_lines, item_detail, parse_diff, request_id, short, Client, DiffLine};
-use botness_core::config::Home;
+use botness_client::{entry_lines, item_detail, parse_diff, request_id, short, Client, DiffLine};
 use botness_protocol::{BotItemSummary, BotStatus, BotSummary, DaemonToTui, DiffLineComment, ItemDecision, SharedTaskSummary, TimelineEntry, TuiToDaemon};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -460,8 +459,7 @@ fn draw_review(f: &mut Frame, area: Rect, r: &Review) {
 }
 
 pub async fn main() -> Result<i32> {
-    let home = Home::default_location();
-    let mut c = Client::connect(&home).await?;
+    let mut c = Client::connect(&botness_client::Endpoint::from_env()?).await?;
     c.send(&TuiToDaemon::Subscribe { bot_id: None }).await?;
     let (mut w, mut lines) = c.split();
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<DaemonToTui>();

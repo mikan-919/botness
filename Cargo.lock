@@ -753,6 +753,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "botness-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "botness-protocol",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "botness-core"
 version = "0.1.0"
 dependencies = [
@@ -789,7 +799,7 @@ name = "botness-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "botness-core",
+ "botness-client",
  "botness-protocol",
  "env_logger",
  "futures",
@@ -823,6 +833,7 @@ name = "botness-tui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "botness-client",
  "botness-core",
  "botness-protocol",
  "crossterm",
@@ -2460,8 +2471,6 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "979b45cfa6ec723b6f42330915a1b3769b930d02b2d505f9697f8ca602bee707"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",

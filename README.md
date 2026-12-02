@@ -215,7 +215,42 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
   botness-desktop
 ```
 
-等幅の表示には、fontconfig が `monospace` に割り当てているフォントを使います。
+等幅の表示には、Linux では fontconfig が `monospace` に割り当てているフォント、Windows では Consolas を使います。
+
+### Windows 版
+
+`botnessd` は Linux（WSL2 を含む）でしか動きませんが、`botness-desktop` は Windows でネイティブに動かせます。WSL2 の中の daemon には TCP で接続します。WSL2 は別の仮想マシンなので、Windows のプロセスからは Linux 側の Unix ソケットに接続できないためです。
+
+1. WSL 側の `~/.botness/config.toml` に待ち受けアドレスを追加して、`botnessd` を起動し直します。
+
+   ```toml
+   daemon_tcp = "127.0.0.1:7878"
+   ```
+
+   起動すると `~/.botness/daemon.token`（0600）が作られます。TCP の接続は、最初の行でこのトークンを送らないと切断されます。Unix ソケットと違ってファイルの権限では守れないためです。WSL2 の localhost 転送により、Windows の `127.0.0.1:7878` から接続できます。
+
+2. Windows で `botness-desktop.exe` を起動します。トークンは `wsl.exe` 経由で WSL 内の `daemon.token` から読みます。
+
+接続先とトークンは環境変数で変えられます。
+
+| 環境変数 | 説明 |
+| --- | --- |
+| `BOTNESS_DAEMON` | `tcp://host:port` で TCP、パスなら Unix ソケット。Windows の既定は `tcp://127.0.0.1:7878` |
+| `BOTNESS_TOKEN` | トークンそのもの |
+| `BOTNESS_TOKEN_FILE` | トークンを書いたファイル |
+| `BOTNESS_WSL_DISTRO` | トークンを読む WSL のディストリビューション（既定のものと違う場合） |
+
+Linux の `botness`（TUI と `ctl`）も、`BOTNESS_DAEMON=tcp://127.0.0.1:7878` を指定すると TCP で接続します（トークンは `~/.botness/daemon.token` から読みます）。
+
+Windows 版は Linux からクロスコンパイルします。[cargo-xwin](https://github.com/rust-cross/cargo-xwin) が MSVC の CRT と Windows SDK のライブラリを取得します（初回に約 1 GB。Microsoft のライセンスへの同意が必要で、`XWIN_ACCEPT_LICENSE=1` で同意したことになります）。
+
+```sh
+nix develop .#windows
+XWIN_ACCEPT_LICENSE=1 cargo xwin build --release -p botness-desktop --target x86_64-pc-windows-msvc
+# → target/x86_64-pc-windows-msvc/release/botness-desktop.exe
+```
+
+gpui は Windows で DirectX 11 を使い、本来はビルド時に Windows SDK の `fxc.exe` でシェーダーをコンパイルします。Linux からのビルドではこれができないので、`vendor/gpui` に置いた gpui を直し、HLSL を実行ファイルに埋め込んで起動時に `d3dcompiler_47.dll`（Windows 10 以降に標準で入っています）でコンパイルしています。
 
 ## botness ctl
 
@@ -245,6 +280,7 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
 ├── config.toml            全体設定（プロバイダ、既定モデル、イメージなど）
 ├── .env                   秘密情報（KEY=VALUE）。mcp.json の ${VAR} から参照
 ├── daemon.sock            botnessd との通信（0600）
+├── daemon.token           daemon_tcp を使うときの認証トークン（0600）
 ├── botness.db             SQLite（WAL、FTS5）
 ├── traces/botnessd.jsonl  daemon 実行時の計測
 ├── run/<bot_id>/          runner のソケット
@@ -267,6 +303,7 @@ AGENTS.md、SOUL.md、MEMORY.md、Skill の一覧（名前と 1 行説明）は�
 
 ```toml
 runner_path = "/opt/botness/botness-runner"   # 省略可
+daemon_tcp = "127.0.0.1:7878"                 # 省略可。Windows 版デスクトップアプリからの接続用
 
 [defaults]
 model_provider = "openai_main"
@@ -494,8 +531,9 @@ cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
 | `botness-core` | エージェントループ、コンテキスト管理、LLM 層、MCP クライアント、SQLite、ツール |
 | `botness-daemon` | `botnessd`。Bot の管理、Docker の制御、shared task の割り当て、スケジューラ、IPC |
 | `botness-tui` | `botness`。TUI、ヘッドレス実行、`ctl`、`repo` |
-| `botness-desktop` | `botness-desktop`。GPUI 製のデスクトップアプリ |
+| `botness-client` | daemon へのクライアント（Unix ソケットと TCP）と表示用の関数。Windows でもビルドできる |
+| `botness-desktop` | `botness-desktop`。GPUI 製のデスクトップアプリ（Linux、Windows） |
 
 daemon を試すときは、`BOTNESS_HOME=/tmp/bnt` のように別の場所を使うと手元の設定と分けられます。Unix ドメインソケットのパスは 108 バイトまでなので、`BOTNESS_HOME` は短いパスにしてください。既定以外の `BOTNESS_HOME` では、コンテナ名に場所のハッシュが入ります（`botness-f0f0a238-alice` など）。
 
-`botness-desktop` が依存する gpui 0.2.2 は、`xattr` 0.2.3 を経由して、新しい `libc` では消えた定数 `ENOATTR` を参照しています。そのため `vendor/xattr` に 1 行だけ直した版を置き、ルートの `Cargo.toml` の `[patch.crates-io]` で差し替えています（Linux では `ENOATTR` と `ENODATA` は同じ値です）。gpui を更新してこの問題が解消したら、この差し替えは外せます。
+`botness-desktop` が依存する gpui 0.2.2 は、`xattr` 0.2.3 を経由して、新しい `libc` では消えた定数 `ENOATTR` を参照しています。そのため `vendor/xattr` に 1 行だけ直した版を置き、ルートの `Cargo.toml` の `[patch.crates-io]` で差し替えています（Linux では `ENOATTR` と `ENODATA` は同じ値です）。gpui を更新してこの問題が解消したら、この差し替えは外せます。同じく `vendor/gpui` は、Windows 向けのシェーダーを実行時にコンパイルするよう直した gpui 0.2.2 です（[Windows 版](#windows-版)）。

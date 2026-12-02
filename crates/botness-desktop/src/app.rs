@@ -2,7 +2,7 @@
 
 use crate::bridge::Incoming;
 use crate::model::{Conn, Model, Row};
-use botness_core::client::{item_detail, parse_diff, request_id, short, superseded_reason, DiffLine};
+use botness_client::{item_detail, parse_diff, request_id, short, superseded_reason, DiffLine};
 use botness_protocol::{BotItemSummary, BotStatus, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;

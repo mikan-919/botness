@@ -1,0 +1,11 @@
+[package]
+name = "botness-client"
+version = "0.1.0"
+edition.workspace = true
+
+# botnessd に接続するクライアント。Windows でもビルドできるよう botness-core には依存しない
+[dependencies]
+botness-protocol = { path = "../botness-protocol" }
+tokio = { version = "1", features = ["net", "io-util", "rt", "time", "process"] }
+serde_json = "1"
+anyhow = "1"

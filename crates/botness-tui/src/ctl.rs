@@ -1,8 +1,7 @@
 //! `botness ctl`: daemon をスクリプトから操作する CLI。
 
 use anyhow::{bail, Context, Result};
-use botness_core::client::{entry_lines, request_id, short, Client};
-use botness_core::config::Home;
+use botness_client::{entry_lines, request_id, short, Client};
 use botness_protocol::{BotStatus, DaemonToTui, DeltaKind, DiffLineComment, ItemDecision, TuiToDaemon};
 use std::io::Write;
 use std::time::Duration;
@@ -18,13 +17,16 @@ pub const USAGE: &str = "usage: botness ctl <command>
   start|stop|cancel|reload <bot>";
 
 pub async fn main(args: Vec<String>) -> Result<i32> {
-    let home = Home::default_location();
-    let mut c = Client::connect(&home).await?;
+    let mut c = Client::connect(&botness_client::Endpoint::from_env()?).await?;
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["status"] => {
             c.send(&TuiToDaemon::Subscribe { bot_id: None }).await?;
-            if let Some(DaemonToTui::Snapshot { bots, open_items, shared_tasks }) = c.recv().await? {
+            let first = c.recv().await?;
+            if let Some(DaemonToTui::Error { message, .. }) = &first {
+                bail!("{message}");
+            }
+            if let Some(DaemonToTui::Snapshot { bots, open_items, shared_tasks }) = first {
                 println!("BOTS");
                 for b in bots {
                     println!("  {:<16} {:<12} {:<24} blocking={}", b.bot_id, b.status.as_str(), b.model_id, b.open_blocking_items);

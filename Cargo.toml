@@ -10,3 +10,5 @@ license = "MIT"
 # gpui 0.2.2 が使う xattr 0.2.3 は新しい libc でビルドできないので、1 行直したものを使う
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+# Linux からの Windows クロスビルドでシェーダーを実行時にコンパイルするよう直した gpui 0.2.2
+gpui = { path = "vendor/gpui" }

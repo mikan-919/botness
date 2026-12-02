@@ -4,12 +4,14 @@ mod app;
 mod bridge;
 mod model;
 
-use botness_core::config::Home;
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode};
 
 /// fontconfig が `monospace` に割り当てているフォント（Linux では既定の DejaVu Sans Mono が無い環境がある）
 fn system_mono_font() -> Option<String> {
+    if !cfg!(target_os = "linux") {
+        return None; // macOS と Windows は gpui-component の既定（Menlo / Consolas）
+    }
     let out = std::process::Command::new("fc-match").args(["-f", "%{family[0]}", "monospace"]).output().ok()?;
     let name = String::from_utf8(out.stdout).ok()?.trim().to_string();
     (out.status.success() && !name.is_empty()).then_some(name)
@@ -17,7 +19,7 @@ fn system_mono_font() -> Option<String> {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let (cmd, events) = bridge::start(Home::default_location());
+    let (cmd, events) = bridge::start();
     Application::new().run(move |cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);

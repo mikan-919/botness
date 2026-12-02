@@ -30,6 +30,9 @@ impl Home {
     pub fn daemon_sock(&self) -> PathBuf {
         self.root.join("daemon.sock")
     }
+    pub fn daemon_token(&self) -> PathBuf {
+        self.root.join("daemon.token")
+    }
     pub fn db(&self) -> PathBuf {
         self.root.join("botness.db")
     }
@@ -110,6 +113,8 @@ pub struct GlobalConfig {
     pub providers: HashMap<String, Provider>,
     /// botness-runner（musl 静的バイナリ）の場所。省略時は実行ファイルと同じディレクトリ
     pub runner_path: Option<PathBuf>,
+    /// 指定すると daemon.sock に加えて TCP でも待ち受ける（例 "127.0.0.1:7878"）。Windows のデスクトップアプリ用
+    pub daemon_tcp: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

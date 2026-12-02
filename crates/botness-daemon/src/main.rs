@@ -17,8 +17,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
@@ -101,6 +101,16 @@ async fn run() -> Result<()> {
     let listener = UnixListener::bind(home.daemon_sock())?;
     std::fs::set_permissions(home.daemon_sock(), std::fs::Permissions::from_mode(0o600))?;
     eprintln!("botnessd: listening on {}", home.daemon_sock().display());
+    // TCP は Unix ソケットのようにファイル権限で守れないので、daemon.token による認証を必須にする
+    let tcp = match &global.daemon_tcp {
+        Some(addr) => {
+            let token = ensure_token(&home)?;
+            let l = TcpListener::bind(addr).await.with_context(|| format!("bind {addr}"))?;
+            eprintln!("botnessd: listening on tcp://{addr} (token in {})", home.daemon_token().display());
+            Some((l, token))
+        }
+        None => None,
+    };
 
     // 既存 Bot の取り込みと再開
     for id in home.list_bots() {
@@ -139,7 +149,15 @@ async fn run() -> Result<()> {
         tokio::select! {
             c = listener.accept() => {
                 if let Ok((s, _)) = c {
-                    tokio::spawn(d.clone().client(s));
+                    let (r, w) = s.into_split();
+                    tokio::spawn(d.clone().client(r, w, None));
+                }
+            }
+            c = async { tcp.as_ref().unwrap().0.accept().await }, if tcp.is_some() => {
+                if let Ok((s, _)) = c {
+                    let _ = s.set_nodelay(true);
+                    let (r, w) = s.into_split();
+                    tokio::spawn(d.clone().client(r, w, tcp.as_ref().map(|t| t.1.clone())));
                 }
             }
             _ = &mut shutdown => break,
@@ -547,8 +565,8 @@ impl Daemon {
         }
     }
 
-    async fn client(self: Arc<Self>, s: UnixStream) {
-        let (r, mut w) = s.into_split();
+    /// token が Some なら最初の行で `{"auth": token}` を要求する（TCP 接続）
+    async fn client(self: Arc<Self>, r: impl AsyncRead + Unpin + Send + 'static, mut w: impl AsyncWrite + Unpin + Send + 'static, token: Option<String>) {
         let (tx, mut rx) = mpsc::unbounded_channel::<DaemonToTui>();
         let writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
@@ -560,6 +578,21 @@ impl Daemon {
             }
         });
         let mut lines = BufReader::new(r).lines();
+        if let Some(token) = token {
+            let first = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
+            let ok = match first {
+                Ok(Ok(Some(l))) => {
+                    serde_json::from_str::<serde_json::Value>(&l).ok().and_then(|v| v["auth"].as_str().map(|t| constant_eq(t, &token))).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if !ok {
+                let _ = tx.send(DaemonToTui::Error { code: "unauthorized".into(), message: "bad or missing token".into() });
+                drop(tx);
+                let _ = writer.await;
+                return;
+            }
+        }
         let mut forward: Option<tokio::task::JoinHandle<()>> = None;
         while let Ok(Some(line)) = lines.next_line().await {
             let msg: TuiToDaemon = match serde_json::from_str(&line) {
@@ -654,6 +687,29 @@ impl Daemon {
         }
         Ok(())
     }
+}
+
+/// daemon.token が無ければ作る（0600、32 バイトの乱数を 16 進で）
+fn ensure_token(home: &Home) -> Result<String> {
+    let p = home.daemon_token();
+    if let Ok(t) = std::fs::read_to_string(&p) {
+        if !t.trim().is_empty() {
+            return Ok(t.trim().to_string());
+        }
+    }
+    let mut b = [0u8; 32];
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    let t: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p)?;
+    std::io::Write::write_all(&mut f, t.as_bytes())?;
+    Ok(t)
+}
+
+/// 比較にかかる時間が一致位置で変わらない比較
+fn constant_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn next_run(expr: &str) -> Result<i64> {

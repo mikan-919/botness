@@ -1,8 +1,7 @@
 //! daemon.sock との通信を別スレッドの tokio ランタイムで行い、GPUI 側とはチャネルでつなぐ。
 //! 切断されたら 2 秒ごとに再接続し、接続のたびに Subscribe し直す。
 
-use botness_core::client::Client;
-use botness_core::config::Home;
+use botness_client::{Client, Endpoint};
 use botness_protocol::{DaemonToTui, TuiToDaemon};
 use futures::channel::mpsc as fmpsc;
 use std::time::Duration;
@@ -15,7 +14,7 @@ pub enum Incoming {
     Event(DaemonToTui),
 }
 
-pub fn start(home: Home) -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<Incoming>) {
+pub fn start() -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<Incoming>) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TuiToDaemon>();
     let (ev_tx, ev_rx) = fmpsc::unbounded::<Incoming>();
     std::thread::Builder::new()
@@ -24,7 +23,13 @@ pub fn start(home: Home) -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::Unbounde
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
             rt.block_on(async move {
                 loop {
-                    let reason = match Client::connect(&home).await {
+                    // トークンは daemon の起動後に作られるので、接続のたびに解決し直す
+                    let ep = Endpoint::from_env();
+                    let conn = match &ep {
+                        Ok(ep) => Client::connect(ep).await,
+                        Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                    };
+                    let reason = match conn {
                         Ok(c) => {
                             let _ = ev_tx.unbounded_send(Incoming::Connected);
                             let (mut w, mut lines) = c.split();
