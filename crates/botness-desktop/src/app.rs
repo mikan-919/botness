@@ -1251,8 +1251,11 @@ impl BotnessApp {
         let p = &i.payload_json;
         let tool = p["tool_name"].as_str().map(String::from);
         let is_fuse = i.kind == "ask" && tool.is_none() && i.blocks_bot && p["question"].as_str().is_some_and(|q| q.contains("steps"));
+        // 失敗した shared task の知らせ（Approve でやり直す）
+        let failed = i.kind == "ask" && p["failed_task"].is_string();
         let mono = cx.theme().mono_font_family.clone();
         let (lead, main): (String, String) = match i.kind.as_str() {
+            "ask" if failed => (format!("{}'s shared work failed", i.bot_id), i.title.clone()),
             "approval" if tool.as_deref() == Some("propose_soul_edit") => {
                 (format!("{} wants to change its role (SOUL.md)", i.bot_id), p["args"]["reason"].as_str().unwrap_or("").to_string())
             }
@@ -1269,6 +1272,7 @@ impl BotnessApp {
             }),
             "deliverable" => p["summary"].as_str().map(String::from),
             "suggestion" => p["body"].as_str().map(String::from),
+            "ask" if failed => p["question"].as_str().map(String::from),
             _ => None,
         };
         let editing = matches!(&self.action, Some(Action::Reply(x) | Action::Deny(x) | Action::Edit(x)) if *x == id);
@@ -1290,6 +1294,7 @@ impl BotnessApp {
                     .child(button(k("edit"), "Edit arguments", Kind::Quiet).on_click(act(Action::Edit, args)))
                     .child(button(k("deny"), "Deny", Kind::Danger).on_click(act(Action::Deny, String::new())));
             }
+            "ask" if failed => actions = actions.child(button(k("retry"), "Retry", Kind::Primary).on_click(decide(ItemDecision::Approve))),
             "ask" if is_fuse => {
                 actions = actions
                     .child(button(k("continue"), "Continue", Kind::Primary).on_click(decide(ItemDecision::Approve)))

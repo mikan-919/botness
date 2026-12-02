@@ -155,6 +155,8 @@ impl Model {
                     self.live.remove(&bot_id);
                 }
             }
+            // ツール呼び出しの断片（名前と引数の JSON）は文に混ぜない。呼び出しは応答が確定すると 1 行で出る
+            DaemonToTui::StreamDelta { kind: botness_protocol::DeltaKind::ToolCall, .. } => {}
             DaemonToTui::StreamDelta { bot_id, chunk, .. } => self.live.entry(bot_id).or_default().push_str(&chunk),
             DaemonToTui::ItemCreated { item } => {
                 if item.blocks_bot {

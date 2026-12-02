@@ -160,25 +160,36 @@ pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) 
     let mut started = Vec::new();
     let mut busy: Vec<String> = Vec::new();
     for t in all.iter().filter(|t| t.status == "open") {
-        if let Some(failed) = t.depends_on.iter().find(|d| status(d) == Some("failed")) {
-            // 先行タスクの失敗は自動キャンセルせず、人間に一度だけ知らせる
-            let notified =
-                store.with(|db| Ok(db.open_items(Some(&t.target_bot))?.iter().any(|i| i.shared_task_id.as_deref() == Some(&t.task_id) && i.kind == "ask")))?;
-            if !notified {
+        let failed_deps: Vec<&SharedTask> = t.depends_on.iter().filter_map(|d| all.iter().find(|x| &x.task_id == d && x.status == "failed")).collect();
+        for failed in &failed_deps {
+            // 先行タスクの失敗は自動キャンセルせず、失敗した側の Bot に 1 件だけ知らせる（待っている側の Bot では直せない）。
+            // 人間が Retry すると失敗したタスクを最初からやり直し、待っていたタスクもそのまま続く
+            if !store.with(|db| db.failure_notified(&failed.task_id, failed.attempt_id))? {
+                let waiting = all.iter().filter(|x| x.status == "open" && x.depends_on.contains(&failed.task_id)).count();
                 let item = store.with(|db| {
                     db.create_item(
-                        &t.target_bot,
+                        &failed.target_bot,
                         "ask",
                         false,
-                        &format!("shared task {} is blocked", t.task_id),
-                        &json!({"question": format!("Dependency {failed} of shared task {} failed. The task stays queued; fix or re-create the dependency, or dismiss.", t.task_id)}),
+                        &format!("{} failed", failed.scope),
+                        &json!({
+                            "question": format!(
+                                "Shared task \"{}\" ({}) failed, so {waiting} task(s) waiting on it are on hold. \
+                                 The error is in {}'s timeline. Retry runs the task again from the start; Dismiss leaves the work on hold.",
+                                failed.scope, failed.task_id, failed.target_bot
+                            ),
+                            "failed_task": failed.task_id,
+                            "attempt": failed.attempt_id,
+                        }),
                         None,
                         None,
-                        Some(&t.task_id),
+                        Some(&failed.task_id),
                     )
                 })?;
                 host.event(DaemonToTui::ItemCreated { item: item.summary() });
             }
+        }
+        if !failed_deps.is_empty() {
             continue;
         }
         if !t.depends_on.iter().all(|d| status(d) == Some("done")) || busy.contains(&t.target_bot) || !is_idle(&t.target_bot) {
@@ -214,6 +225,43 @@ mod tests {
     fn mentions_skip_code_and_emails() {
         let t = "@coder please look.\n```\n@ignored in fence\n```\nalso `@inline` and mail a@b.com and (@rev-1).";
         assert_eq!(parse_mentions(t), vec!["coder", "rev-1"]);
+    }
+
+    #[test]
+    fn failed_dependency_notifies_its_owner_once_and_retry_reopens() {
+        use crate::channel::ChannelHost;
+        let s = Store::open_in_memory().unwrap();
+        let host = ChannelHost { channels: vec![] };
+        let (dep, a) = s
+            .with(|db| {
+                for b in ["fe", "qa", "rv"] {
+                    db.upsert_bot(b, b, "p", "m", 1)?;
+                }
+                let dep = db.create_shared_task("fe", "frontend: memo", "p", &[])?;
+                let a = db.claim_shared_task(&dep, "fe", 1000)?.unwrap();
+                db.finish_shared_task(&dep, a, "failed")?;
+                db.create_shared_task("qa", "qa: memo", "p", &[dep.clone()])?;
+                db.create_shared_task("rv", "review: memo", "p", &[dep.clone()])?;
+                Ok((dep, a))
+            })
+            .unwrap();
+        // 何度ディスパッチしても、失敗した側の Bot に 1 件だけ
+        for _ in 0..3 {
+            assert!(dispatch(&s, &host, &|_| true).unwrap().is_empty());
+        }
+        let items = s.with(|db| db.open_items(None)).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!((items[0].bot_id.as_str(), items[0].payload["failed_task"].as_str()), ("fe", Some(dep.as_str())));
+        assert!(items[0].payload["question"].as_str().unwrap().contains("2 task(s)"));
+        // Dismiss しても、同じ失敗についてはもう出さない
+        s.with(|db| db.resolve_item(&items[0].item_id, "dismissed", None)).unwrap();
+        dispatch(&s, &host, &|_| true).unwrap();
+        assert!(s.with(|db| db.open_items(None)).unwrap().is_empty());
+        assert!(s.with(|db| db.failure_notified(&dep, a)).unwrap());
+        // やり直すと open に戻り、もう一度ディスパッチされる
+        assert!(s.with(|db| db.reopen_shared_task(&dep)).unwrap());
+        let started = dispatch(&s, &host, &|_| true).unwrap();
+        assert_eq!(started.iter().map(|(b, t, _)| (b.as_str(), t.as_str())).collect::<Vec<_>>(), vec![("fe", dep.as_str())]);
     }
 
     #[test]

@@ -99,6 +99,8 @@ pub struct Llm {
     pub max_tokens: Option<u64>,
     /// BOTNESS_LLM_DUMP（環境変数か ~/.botness/.env）。送った本文と受け取った生のストリームをここに残す（調査用）
     pub dump_dir: Option<std::path::PathBuf>,
+    /// Provider::requests_per_minute（同じ base_url の Llm 全体で分け合う）
+    pub requests_per_minute: Option<u32>,
     http: reqwest::Client,
 }
 
@@ -107,7 +109,7 @@ pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 impl Llm {
     pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
-        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, http }
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, requests_per_minute: None, http }
     }
 
     pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
@@ -133,6 +135,7 @@ impl Llm {
         llm.tool_history_as_text = p.tool_history_as_text;
         llm.max_tokens = p.max_tokens;
         llm.dump_dir = env.get("BOTNESS_LLM_DUMP").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+        llm.requests_per_minute = p.requests_per_minute.filter(|n| *n > 0);
         llm
     }
 
@@ -196,31 +199,44 @@ impl Llm {
         }
         let mut raw: Vec<u8> = vec![];
         let mut wait = Duration::from_secs(1);
-        let mut attempt = 0;
+        // 429（混雑・上限）は待てば通るので、ほかの失敗とは別に数え、長めに待ち続ける
+        let (mut attempt, mut limited) = (0, 0);
         let resp = loop {
+            self.wait_for_slot(cancel).await?;
             attempt += 1;
             let sent = tokio::select! {
                 r = self.build(req).send() => r,
                 _ = cancel.cancelled() => return Err(Cancelled.into()),
             };
-            let retryable = match sent {
+            let (retryable, retry_after) = match sent {
                 Ok(r) if r.status().is_success() => break r,
                 Ok(r) => {
                     let st = r.status();
+                    let retry_after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok());
                     let body = r.text().await.unwrap_or_default();
                     if st.as_u16() != 429 && !st.is_server_error() {
                         bail!("LLM HTTP {st}: {body}");
                     }
-                    format!("HTTP {st}: {body}")
+                    if st.as_u16() == 429 {
+                        limited += 1;
+                        attempt -= 1;
+                    }
+                    (format!("HTTP {st}: {body}"), retry_after)
                 }
-                Err(e) => format!("{e}"),
+                Err(e) => (format!("{e}"), None),
             };
-            if attempt >= 6 {
-                bail!("LLM request failed after {attempt} attempts: {retryable}");
+            if attempt >= 6 || limited > 30 {
+                bail!("LLM request failed after {} attempts: {retryable}", attempt + limited);
             }
-            tracing_warn(&format!("LLM request failed ({retryable}); retrying in {wait:?}"));
+            // 429 は 1 分の枠が空くまでかかることがあるので、最低でも 10 秒は空ける
+            let pause = match retry_after {
+                Some(s) => Duration::from_secs(s.min(120)),
+                None if limited > 0 => wait.max(Duration::from_secs(10)),
+                None => wait,
+            };
+            tracing_warn(&format!("LLM request failed ({}); retrying in {pause:?}", retryable.chars().take(200).collect::<String>()));
             tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
+                _ = tokio::time::sleep(pause) => {}
                 _ = cancel.cancelled() => return Err(Cancelled.into()),
             }
             wait = (wait * 2).min(Duration::from_secs(60));
@@ -279,6 +295,37 @@ impl Llm {
         r.ttft_ms = ttft;
         r.latency_ms = started.elapsed().as_millis() as u64;
         Ok((r, ended))
+    }
+}
+
+/// base_url ごとの、直近 1 分に送ったリクエストの時刻。Bot ごとに Llm を作っても、同じプロバイダなら上限を分け合う
+static SENT: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::collections::VecDeque<Instant>>>> = std::sync::LazyLock::new(Default::default);
+
+impl Llm {
+    /// requests_per_minute が決まっていれば、直近 1 分の送信数が上限を下回るまで待ってから枠を取る
+    async fn wait_for_slot(&self, cancel: &CancellationToken) -> Result<()> {
+        let Some(rpm) = self.requests_per_minute else { return Ok(()) };
+        let minute = Duration::from_secs(60);
+        loop {
+            let wait = {
+                let mut sent = SENT.lock().unwrap();
+                let q = sent.entry(self.base_url.clone()).or_default();
+                let now = Instant::now();
+                while q.front().is_some_and(|t| now.duration_since(*t) >= minute) {
+                    q.pop_front();
+                }
+                if q.len() < rpm as usize {
+                    q.push_back(now);
+                    return Ok(());
+                }
+                // 一番古い送信が 1 分前になるまで
+                minute - now.duration_since(q[0]) + Duration::from_millis(50)
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = cancel.cancelled() => return Err(Cancelled.into()),
+            }
+        }
     }
 }
 

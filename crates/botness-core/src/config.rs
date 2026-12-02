@@ -105,6 +105,8 @@ pub struct Provider {
     /// ツールを呼ぶ直前で応答を終えてしまうモデル向け。続けてもう一度ツール無しで返したら終わりとして受け取る
     #[serde(default)]
     pub confirm_stop: bool,
+    /// 1 分あたりのリクエスト上限。この daemon でこのプロバイダを使う全 Bot で分け合う（無料枠などの上限に合わせる）
+    pub requests_per_minute: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -224,7 +226,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     let provider_name = bot.model_provider.or(d.model_provider.clone());
     let provider = match &provider_name {
         Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
-        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, max_tokens: None, confirm_stop: false },
+        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, max_tokens: None, confirm_stop: false, requests_per_minute: None },
     };
     if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
         return Err(format!("unknown provider kind `{}`", provider.kind));

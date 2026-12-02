@@ -644,7 +644,9 @@ impl Engine {
         if item.status != "open" {
             bail!("item {item_id} is already {}", item.status);
         }
-        let is_fuse = item.kind == "ask" && item.tool_call_id.is_none();
+        // 失敗した shared task の知らせ（Approve = やり直す）
+        let failed_task = item.payload["failed_task"].as_str().map(String::from);
+        let is_fuse = item.kind == "ask" && item.tool_call_id.is_none() && item.blocks_bot && failed_task.is_none();
         let (status, response) = match &decision {
             ItemDecision::Approve => ("approved", None),
             ItemDecision::EditAndApprove { args_json } => {
@@ -662,6 +664,9 @@ impl Engine {
         self.store.tx(|db| {
             db.resolve_item(item_id, status, response.as_ref())?;
             match &decision {
+                ItemDecision::Approve if failed_task.is_some() => {
+                    db.reopen_shared_task(failed_task.as_deref().unwrap())?;
+                }
                 ItemDecision::RequestChanges { line_comments, summary } => {
                     let mut msg = format!("The human requested changes on your deliverable \"{}\" ({item_id}).", item.title);
                     if let Some(s) = summary {
@@ -694,6 +699,9 @@ impl Engine {
             Ok(())
         })?;
         self.emit(DaemonToTui::ItemResolved { item_id: item_id.into(), status: status.into() });
+        if failed_task.is_some() {
+            self.host.shared_tasks_changed();
+        }
         self.host.mail(&bot_id);
         Ok(self.store.with(|db| db.item(item_id))?.unwrap())
     }

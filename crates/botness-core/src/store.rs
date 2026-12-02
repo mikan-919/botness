@@ -627,6 +627,16 @@ impl Db<'_> {
             .optional()?)
     }
 
+    /// shared task の失敗（attempt 回目）を知らせる項目を、状態を問わずもう作ったか
+    pub fn failure_notified(&self, task_id: &str, attempt: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_items WHERE shared_task_id = ?1 AND json_extract(payload_json, '$.failed_task') = ?1 \
+             AND json_extract(payload_json, '$.attempt') = ?2)",
+            params![task_id, attempt],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn open_items(&self, bot_id: Option<&str>) -> Result<Vec<Item>> {
         let mut st = self.0.prepare(&format!("SELECT {ITEM_COLS} FROM bot_items WHERE status = 'open' AND (?1 IS NULL OR bot_id = ?1) ORDER BY created_at"))?;
         let v = st.query_map([bot_id], row_item)?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -804,6 +814,14 @@ impl Db<'_> {
             "UPDATE shared_tasks SET status = ?3 WHERE task_id = ?1 AND attempt_id = ?2 AND status = 'claimed'",
             params![task_id, attempt_id, status],
         )? > 0)
+    }
+
+    /// 失敗した shared task を最初からやり直せるよう open に戻す
+    pub fn reopen_shared_task(&self, task_id: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .execute("UPDATE shared_tasks SET status = 'open', claimed_by = NULL, liveness_at = NULL WHERE task_id = ?1 AND status = 'failed'", [task_id])?
+            > 0)
     }
 
     /// リース切れの claimed を open に戻し、戻した件数を返す
