@@ -1220,6 +1220,28 @@ impl BotnessApp {
                 right = right.child(format!("↑{up} ↓{down}"));
             }
             let toggle_key = key.clone();
+            // ドロップダウン: ブランチの一覧（今のブランチも含む。1 つだけでも出す）。ブランチの行のすぐ下に出す
+            let branch_list: Vec<AnyElement> = if open {
+                let names = if r.branches.is_empty() { vec![r.branch.clone()] } else { r.branches.clone() };
+                names
+                    .into_iter()
+                    .map(|b| {
+                        let current = b == r.branch;
+                        h_flex()
+                            .h(px(28.))
+                            .pl(px(50.))
+                            .pr_5()
+                            .gap_2()
+                            .items_center()
+                            .text_sm()
+                            .child(div().w(px(14.)).flex_none().when(current, |d| d.child(ico(IconName::Check, c(pal::TEXT)))))
+                            .child(div().flex_1().min_w_0().truncate().text_color(if current { c(pal::TEXT) } else { c(pal::MUTED) }).child(b))
+                            .into_any_element()
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
             let mut sec = section()
                 .child(
                     row(SharedString::from(format!("ws-branch-{ix}")), ico(Ico::GitBranch, c(pal::MUTED)), strong(r.branch.clone()), Some(
@@ -1229,6 +1251,7 @@ impl BotnessApp {
                     .hover(|s| s.bg(c(pal::HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(toggle_key.clone(), cx))),
                 )
+                .children(branch_list)
                 .child(row(
                     SharedString::from(format!("ws-head-{ix}")),
                     ico(Ico::GitCommit, c(pal::MUTED)),
@@ -1259,23 +1282,8 @@ impl BotnessApp {
                 }))
             };
             sec = sec.child(changes);
-            // ブランチの行を押すと、ブランチの一覧（今のブランチも含む。1 つだけでも出す）と変わったファイルを並べる
+            // 開いているときは、Changes の下に変わったファイルを並べる
             if open {
-                let branches = if r.branches.is_empty() { vec![r.branch.clone()] } else { r.branches.clone() };
-                for b in branches {
-                    let current = b == r.branch;
-                    sec = sec.child(
-                        h_flex()
-                            .h(px(28.))
-                            .pl(px(50.))
-                            .pr_5()
-                            .gap_2()
-                            .items_center()
-                            .text_sm()
-                            .child(div().w(px(14.)).flex_none().when(current, |d| d.child(ico(IconName::Check, c(pal::TEXT)))))
-                            .child(div().flex_1().min_w_0().truncate().text_color(if current { c(pal::TEXT) } else { c(pal::MUTED) }).child(b)),
-                    );
-                }
                 for f in r.files.iter().take(12) {
                     sec = sec.child(
                         h_flex()
