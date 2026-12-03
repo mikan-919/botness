@@ -1112,7 +1112,6 @@ impl BotnessApp {
     }
 
     fn render_entry(&self, e: &TimelineEntry, cx: &mut Context<Self>) -> AnyElement {
-        let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
         match e.role.as_str() {
             "user" => {
                 let text = e.payload["text"].as_str().unwrap_or("").to_string();
@@ -1142,10 +1141,57 @@ impl BotnessApp {
                         .into_any_element();
                 }
                 let source = e.payload["source"].as_str().unwrap_or("user");
-                Self::turn(Some(e.seq), label(source_label(source).into()), div().text_color(c(pal::TEXT)).child(text)).into_any_element()
+                // 前に付いた共有コンテキストの更新は、発言と分けて畳んだ 1 行にする
+                let (ctx, body) = match text.strip_prefix("[shared_context updates]\n") {
+                    Some(rest) => match rest.split_once("\n\n") {
+                        Some((c, b)) => (Some(c.to_string()), b.to_string()),
+                        None => (Some(rest.to_string()), String::new()),
+                    },
+                    None => (None, text),
+                };
+                let ctx_row = ctx.map(|c| {
+                    let n = c.lines().filter(|l| l.starts_with('#')).count();
+                    self.system_row(format!("ctx-{}", e.seq), "Shared context", &format!("{n} update(s) from other bots"), &c, cx)
+                });
+                if matches!(source, "user" | "deliverable_changes") {
+                    // 人の発言は枠付きの吹き出しにして、Bot や botness の文と見分けられるようにする
+                    let bubble = (!body.trim().is_empty()).then(|| {
+                        div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(body)
+                    });
+                    let who = div().text_xs().text_color(c(pal::MUTED)).child(source_label(source));
+                    return Self::turn(Some(e.seq), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
+                }
+                // Bot への依頼や botness の注記は、小さく畳んだ 1 行にする（開くと全文）
+                let preview = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string();
+                let main = self.system_row(format!("sys-{}", e.seq), source_label(source), &preview, &body, cx);
+                Self::compact(Some(e.seq), v_flex().children(ctx_row).child(main)).into_any_element()
             }
             _ => div().into_any_element(),
         }
+    }
+
+    /// 番号の列だけ揃えた、見出しの無い詰めた行
+    fn compact(seq: Option<u64>, body: impl IntoElement) -> Div {
+        h_flex()
+            .items_start()
+            .px_8()
+            .py_1()
+            .gap_4()
+            .child(
+                div().w(px(28.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().child(seq.map(|s| s.to_string()).unwrap_or_default()),
+            )
+            .child(div().flex_1().min_w_0().child(body))
+    }
+
+    /// Bot や人ではない文（botness の注記、shared task の依頼、共有コンテキスト）を畳んだ 1 行
+    fn system_row(&self, key: String, kind: &str, preview: &str, full: &str, cx: &mut Context<Self>) -> AnyElement {
+        let icon = div().text_xs().text_color(c(pal::FAINT)).child("◇").into_any_element();
+        let parts = vec![
+            div().flex_none().text_xs().child(kind.to_string()).into_any_element(),
+            div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(preview.trim_start_matches("[botness] ").to_string()).into_any_element(),
+        ];
+        let body = div().text_xs().line_height(relative(1.55)).text_color(c(pal::MUTED)).child(full.trim().to_string()).into_any_element();
+        self.fold_row(key, icon, parts, c(pal::MUTED), false, Some(body), cx)
     }
 
     /// Bot の 1 手（思考・発言・ツール呼び出し）を作業の枠に並べる項目にする。with_text が false なら発言は除く
@@ -1173,7 +1219,8 @@ impl BotnessApp {
             out.push(self.fold_row(format!("think-{}", e.seq), icon, parts, c(pal::MUTED), false, Some(body), cx));
         }
         if with_text && !text.is_empty() {
-            out.push(div().py_0p5().text_color(c(pal::TEXT)).child(text).into_any_element());
+            // 途中の発言は作業の一部として控えめに。枠の外に出る最後の返答だけを本文の色にする
+            out.push(div().py_0p5().text_sm().text_color(c(pal::MUTED)).child(text).into_any_element());
         }
         out.extend(calls.iter().map(|call| self.render_call(call, cx)));
         out
