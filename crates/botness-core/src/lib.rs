@@ -8,6 +8,7 @@ pub mod engine;
 pub mod llm;
 pub mod mcp;
 pub mod prefix;
+pub mod routine;
 pub mod runner;
 pub mod store;
 pub mod subagent;

@@ -4,7 +4,6 @@
 use crate::bridge::Incoming;
 use crate::model::{Conn, Model, Row};
 use crate::settings;
-use gpui_component::switch::Switch;
 use botness_client::{parse_diff, request_id, short, superseded_reason, DiffLine};
 use botness_protocol::{BotItemSummary, BotStatus, DaemonToTui, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
 use futures::StreamExt;
@@ -2453,7 +2452,7 @@ impl BotnessApp {
                 for (i, f) in settings::fields().enumerate() {
                     let v = settings::read(&doc, f);
                     match f.kind {
-                        settings::Kind::Bool | settings::Kind::Choice(_) => self.form_vals[i] = v,
+                        settings::Kind::Choice(_) => self.form_vals[i] = v,
                         _ => self.form_inputs[i].update(cx, |s, cx| s.set_value(v, window, cx)),
                     }
                 }
@@ -2473,7 +2472,7 @@ impl BotnessApp {
             .enumerate()
             .map(|(i, f)| {
                 let v = match f.kind {
-                    settings::Kind::Bool | settings::Kind::Choice(_) => self.form_vals[i].clone(),
+                    settings::Kind::Choice(_) => self.form_vals[i].clone(),
                     _ => self.form_inputs[i].read(cx).value().to_string(),
                 };
                 (f, v)
@@ -2523,13 +2522,6 @@ impl BotnessApp {
                 let ix = i;
                 i += 1;
                 let control: AnyElement = match f.kind {
-                    settings::Kind::Bool => Switch::new(("form-switch", ix))
-                        .checked(self.form_vals[ix] == "true")
-                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                            this.form_vals[ix] = on.to_string();
-                            cx.notify();
-                        }))
-                        .into_any_element(),
                     settings::Kind::Choice(opts) => h_flex()
                         .gap_1()
                         .children(opts.iter().enumerate().map(|(oi, o)| {
@@ -2555,7 +2547,7 @@ impl BotnessApp {
                                 .flex_none()
                                 .gap_0p5()
                                 .child(div().text_sm().child(f.label))
-                                .when(matches!(f.kind, settings::Kind::Bool | settings::Kind::Choice(_)), |d| {
+                                .when(matches!(f.kind, settings::Kind::Choice(_)), |d| {
                                     d.child(div().text_xs().text_color(c(pal::FAINT)).child(f.hint))
                                 }),
                         )
@@ -2564,7 +2556,7 @@ impl BotnessApp {
             }
             col = col.child(sec);
         }
-        col.child(div().text_xs().text_color(c(pal::FAINT)).child("Scheduled prompts ([[routines.cron]]) and anything not shown here: use Edit as TOML."))
+        col.child(div().text_xs().text_color(c(pal::FAINT)).child("Anything not shown here: use Edit as TOML. Scheduled routines are files in routines/ next to bot.toml."))
     }
 
     /// bot.toml をフォームか TOML のまま編集する。保存すると daemon が読み直し、読めなければ元に戻す

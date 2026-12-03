@@ -537,7 +537,7 @@ impl Engine {
         let proj = context::project(&entries);
         let key = format!("{id}:llm:{turn}");
         self.store.with(|db| db.begin_task(&key, id, entries.last().map_or(0, |e| e.seq), None, None, "llm_call", "safe"))?;
-        let system = prefix::system_prompt(&self.home, id, &bot.cfg.name, mode);
+        let system = prefix::system_prompt(&self.home, id, &bot.cfg.name);
         let defs = tools::defs(tool_mode(mode), bot);
         // shared task の作業中に、ツールを呼ばずに止まって確認を受けたところ。言葉だけで返す手を塞いで、ツールを必ず呼ばせる
         // （「次は push します」と予告して止まり続けるモデルがいる。諦めるときは finish_task に BLOCKED: で書く）

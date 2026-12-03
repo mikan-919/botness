@@ -10,7 +10,8 @@ use botness_core::delm;
 use botness_core::engine::{self, BotRt, Engine, OnWait, WakeEnd};
 use botness_core::llm::Llm;
 use botness_core::mcp::McpHub;
-use botness_core::prefix::Mode;
+use botness_core::prefix::{self, Mode};
+use botness_core::routine;
 use botness_core::runner::{self, ContainerSpec};
 use botness_core::store::{now_ms, Schedule, Store};
 use botness_core::trace::Tracer;
@@ -77,6 +78,8 @@ struct Daemon {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
     runner_path: PathBuf,
     dispatch: Notify,
+    /// Bot ごとに前回 schedules へ同期したルーチン（とエラー）。変わったときだけ同期し直す
+    routines_seen: Mutex<HashMap<String, String>>,
 }
 
 #[tokio::main]
@@ -105,7 +108,7 @@ async fn run() -> Result<()> {
     let host = Arc::new(DaemonHost { tui: TuiChannel { tx: events.clone() }, ctl: ctl_tx });
     let tracer = Tracer::append_file(&home.traces().join("botnessd.jsonl")).ok().map(Arc::new);
     let engine = Engine { home: home.clone(), store: store.clone(), host, tracer };
-    let d = Arc::new(Daemon { home: home.clone(), store, engine, events, slots: Mutex::default(), runner_path, dispatch: Notify::new() });
+    let d = Arc::new(Daemon { home: home.clone(), store, engine, events, slots: Mutex::default(), runner_path, dispatch: Notify::new(), routines_seen: Mutex::default() });
 
     let _ = std::fs::remove_file(home.daemon_sock());
     let listener = UnixListener::bind(home.daemon_sock())?;
@@ -227,7 +230,7 @@ impl Daemon {
         let cfg = config::load_bot(&self.home, Some(id)).map_err(anyhow::Error::msg)?;
         let existed = self.store.with(|db| db.bot(id))?;
         self.store.with(|db| db.upsert_bot(id, &cfg.name, &cfg.provider_name, &cfg.model_id, cfg.context_window))?;
-        self.sync_schedules(&cfg)?;
+        self.sync_schedules(id, true)?;
         let slot = {
             let mut slots = self.slots.lock().unwrap();
             slots
@@ -327,7 +330,7 @@ impl Daemon {
         let slot = self.slot(id).unwrap();
         let cfg = config::load_bot(&self.home, Some(id)).map_err(anyhow::Error::msg)?;
         self.store.with(|db| db.upsert_bot(id, &cfg.name, &cfg.provider_name, &cfg.model_id, cfg.context_window))?;
-        self.sync_schedules(&cfg)?;
+        self.sync_schedules(id, true)?;
         let mut guard = slot.rt.lock().await;
         if let Some(old) = guard.as_ref() {
             let task = old.shared_task.lock().unwrap().clone();
@@ -339,42 +342,29 @@ impl Daemon {
         Ok(())
     }
 
-    /// bot.toml の [routines] を schedules に同期する
-    fn sync_schedules(&self, cfg: &BotConfig) -> Result<()> {
-        let id = &cfg.bot_id;
-        let r = &cfg.routines;
+    /// bots/<id>/routines/*.md を schedules に同期する。cron 式が変わらないものは次の実行時刻を引き継ぐ。
+    /// force でなければ、前回から変わっていないときは何もしない（scheduler が 10 秒ごとに呼ぶ）
+    fn sync_schedules(&self, id: &str, force: bool) -> Result<()> {
+        let (routines, errs) = routine::load_all(&self.home, id);
+        let seen = format!("{routines:?}{errs:?}");
+        if !force && self.routines_seen.lock().unwrap().get(id) == Some(&seen) {
+            return Ok(());
+        }
+        for e in &errs {
+            self.error(&format!("bot {id}"), &anyhow::anyhow!("{e}"));
+        }
         let mut rows = Vec::new();
-        let mut add = |sid: String, kind: &str, expr: &str, prompt: &str| -> Result<()> {
-            rows.push(Schedule {
-                schedule_id: sid,
-                bot_id: id.clone(),
-                kind: kind.into(),
-                cron_expr: expr.into(),
-                prompt: prompt.into(),
-                next_run_at: next_run(expr)?,
-            });
-            Ok(())
-        };
-        if r.look_around_enabled {
-            add(
-                format!("{id}:look_around"),
-                "look_around",
-                r.look_around_cron.as_deref().unwrap_or("0 */4 * * *"),
-                "Scheduled look-around: patrol the workspace and record suggestions.",
-            )?;
+        for r in routines.into_iter().filter(|r| r.enabled) {
+            let sid = format!("{id}:{}", r.name);
+            let next_run_at = match self.store.with(|db| db.schedule(&sid))? {
+                Some(o) if o.cron_expr == r.cron => o.next_run_at,
+                _ => routine::next_run(&r.cron)?,
+            };
+            rows.push(Schedule { schedule_id: sid, bot_id: id.into(), kind: r.mode.as_str().into(), cron_expr: r.cron, prompt: r.prompt, next_run_at });
         }
-        if r.memory_upkeep_enabled {
-            add(
-                format!("{id}:memory_upkeep"),
-                "memory_upkeep",
-                r.memory_upkeep_cron.as_deref().unwrap_or("0 23 * * *"),
-                "Nightly memory upkeep: review today and tidy MEMORY.md.",
-            )?;
-        }
-        for (i, c) in r.cron.iter().enumerate() {
-            add(format!("{id}:cron:{i}"), "cron", &c.cron, &c.prompt)?;
-        }
-        self.store.with(|db| db.replace_schedules(id, &rows))
+        self.store.with(|db| db.replace_schedules(id, &rows))?;
+        self.routines_seen.lock().unwrap().insert(id.into(), seen);
+        Ok(())
     }
 
     /// Bot の作業ループを起こす。実行中なら終わった後にもう一周させる
@@ -509,14 +499,14 @@ impl Daemon {
             match first.source.as_str() {
                 "schedule" => {
                     let sid = first.request_id.strip_prefix("schedule:").and_then(|r| r.rsplit_once(':')).map(|(s, _)| s.to_string()).unwrap_or_default();
-                    let kind = self.store.with(|db| db.schedule(&sid))?.map(|s| s.kind).unwrap_or_else(|| "cron".into());
-                    let mode = match kind.as_str() {
-                        "look_around" => Mode::LookAround,
-                        "memory_upkeep" => Mode::MemoryUpkeep,
-                        _ => Mode::Normal,
+                    // 積んだあとでファイルが消されたり無効にされたりしたら起こさない
+                    let name = sid.strip_prefix(&format!("{id}:")).unwrap_or_default();
+                    let Some(r) = routine::load(&self.home, id, name).ok().flatten().filter(|r| r.enabled) else {
+                        self.store.with(|db| db.delete_pending(first.msg_id))?;
+                        continue;
                     };
-                    // 記憶整理は稼働日（今日 0:00 以降にエントリが増えた日）だけ
-                    if mode == Mode::MemoryUpkeep {
+                    // only_on_active_days: 今日 0:00 以降にエントリが増えた日だけ
+                    if r.only_on_active_days {
                         let midnight =
                             chrono::Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap().timestamp_millis();
                         if self.store.with(|db| db.entries_since(id, midnight))? == 0 {
@@ -524,9 +514,9 @@ impl Daemon {
                             continue;
                         }
                     }
-                    self.engine.ingest(id, &first.request_id, "schedule", &first.content)?;
+                    self.engine.ingest(id, &first.request_id, "schedule", &format!("{}{}", prefix::routine_header(name, r.mode), first.content))?;
                     self.store.with(|db| db.delete_pending(first.msg_id))?;
-                    return Ok(Some(mode));
+                    return Ok(Some(r.mode));
                 }
                 "shared_task" => {
                     let parsed = first.request_id.strip_prefix("shared_task:").and_then(|r| r.rsplit_once(':'));
@@ -599,6 +589,12 @@ impl Daemon {
     async fn scheduler(self: Arc<Self>) {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
+            let ids: Vec<String> = self.slots.lock().unwrap().keys().cloned().collect();
+            for id in ids {
+                if let Err(e) = self.sync_schedules(&id, false) {
+                    self.error(&format!("bot {id} routines"), &e);
+                }
+            }
             let due = match self.store.with(|db| db.due_schedules(now_ms())) {
                 Ok(d) => d,
                 Err(e) => {
@@ -614,7 +610,7 @@ impl Daemon {
                     if !db.pending(&s.bot_id)?.iter().any(|p| p.request_id.starts_with(&prefix)) {
                         db.push_pending(&s.bot_id, &rid, "schedule", &s.prompt)?;
                     }
-                    db.set_next_run(&s.schedule_id, next_run(&s.cron_expr).unwrap_or(i64::MAX))
+                    db.set_next_run(&s.schedule_id, routine::next_run(&s.cron_expr).unwrap_or(i64::MAX))
                 });
                 match r {
                     Ok(()) => {
@@ -979,18 +975,3 @@ fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn next_run(expr: &str) -> Result<i64> {
-    let cron = croner::Cron::new(expr).parse().with_context(|| format!("bad cron `{expr}`"))?;
-    let next = cron.find_next_occurrence(&chrono::Local::now(), false).with_context(|| format!("cron `{expr}` has no next run"))?;
-    Ok(next.timestamp_millis())
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn cron_next_run_is_in_the_future() {
-        let n = super::next_run("*/5 * * * *").unwrap();
-        assert!(n > botness_core::store::now_ms());
-        assert!(super::next_run("not a cron").is_err());
-    }
-}

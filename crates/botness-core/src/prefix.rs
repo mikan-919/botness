@@ -19,6 +19,10 @@ impl Mode {
             Mode::MemoryUpkeep => "memory_upkeep",
         }
     }
+
+    pub fn parse(s: &str) -> Option<Mode> {
+        [Mode::Normal, Mode::LookAround, Mode::MemoryUpkeep].into_iter().find(|m| m.as_str() == s)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -82,16 +86,18 @@ pub fn load_skill(home: &Home, bot_id: &str, name: &str) -> Result<String> {
     Ok(std::fs::read_to_string(&s.path)?)
 }
 
-fn mode_note(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Normal => "",
-        Mode::LookAround => "\n\n# Current wake: scheduled look-around\nThis is a routine patrol. Only read-only tools are available and bash runs read-only. Inspect /workspace (git status, recent changes, failing builds or tests, TODOs). For each concrete improvement worth a human's attention, call `suggest` once. Do not try to modify anything. Finish with a one-line summary.",
-        Mode::MemoryUpkeep => "\n\n# Current wake: nightly memory upkeep\nReview today's timeline with search_history / read_history, check facts against files and `git log` (read-only bash), then rewrite MEMORY.md with update_memory: keep durable, verified facts (project layout, conventions, decisions, open threads), drop stale or wrong ones, merge duplicates. Never delete more than half of the existing text. Finish with a one-line summary of what changed.",
-    }
+/// ルーチンで起こすときのメッセージの頭。ツールの制限はシステムプロンプトでなくここで伝える（システムプロンプトを毎回同じにしてキャッシュを効かせる）
+pub fn routine_header(name: &str, mode: Mode) -> String {
+    let limits = match mode {
+        Mode::Normal => "all your usual tools are available",
+        Mode::LookAround => "only read-only tools are available and bash runs read-only; record findings with `suggest`, do not modify anything",
+        Mode::MemoryUpkeep => "only read-only tools plus update_memory are available and bash runs read-only",
+    };
+    format!("[Scheduled routine `{name}` (routines/{name}.md): {limits}. Finish with a one-line summary.]\n\n")
 }
 
 /// システムプロンプト（Prefix Zone）。MEMORY.md / SOUL.md の更新は次の呼び出しから反映される
-pub fn system_prompt(home: &Home, bot_id: &str, name: &str, mode: Mode) -> String {
+pub fn system_prompt(home: &Home, bot_id: &str, name: &str) -> String {
     let dir = home.bot_dir(bot_id);
     let mut s = format!("{BASE}\n\nYour bot_id is `{bot_id}` (name: {name}).");
     for (title, file, note) in [
@@ -113,7 +119,14 @@ pub fn system_prompt(home: &Home, bot_id: &str, name: &str, mode: Mode) -> Strin
             s.push_str(&format!("\n- {}: {}", k.name, k.description));
         }
     }
-    s.push_str(mode_note(mode));
+    let (routines, _) = crate::routine::load_all(home, bot_id);
+    s.push_str("\n\n# Routines (you are woken on these schedules; read_routine / write_routine to view, add, change or delete them)");
+    if routines.is_empty() {
+        s.push_str("\n(none)");
+    }
+    for r in routines {
+        s.push_str(&format!("\n- {}: cron `{}`, mode {}{}", r.name, r.cron, r.mode.as_str(), if r.enabled { "" } else { " (disabled)" }));
+    }
     s
 }
 
@@ -129,9 +142,11 @@ mod tests {
         std::fs::write(sk.join("deploy/SKILL.md"), "---\nname: deploy\ndescription: ship it\n---\nbody").unwrap();
         std::fs::write(sk.join("review.md"), "# Review\nCheck diffs carefully.\n").unwrap();
         std::fs::write(home.bot_dir("b").join("AGENTS.md"), "never push to main").unwrap();
-        let s = system_prompt(&home, "b", "b", Mode::LookAround);
+        std::fs::create_dir_all(home.bot_dir("b").join("routines")).unwrap();
+        std::fs::write(home.bot_dir("b").join("routines/patrol.md"), "---\ncron: 0 */4 * * *\nmode: look_around\n---\nlook").unwrap();
+        let s = system_prompt(&home, "b", "b");
         assert!(s.contains("- deploy: ship it") && s.contains("- review: Check diffs carefully."));
-        assert!(s.contains("never push to main") && s.contains("MEMORY.md") && s.contains("look-around"));
+        assert!(s.contains("never push to main") && s.contains("MEMORY.md") && s.contains("- patrol: cron `0 */4 * * *`, mode look_around"));
         assert!(!s.contains("SOUL.md (your role"), "empty SOUL.md is omitted");
         assert_eq!(load_skill(&home, "b", "deploy").unwrap(), "---\nname: deploy\ndescription: ship it\n---\nbody");
         std::fs::remove_dir_all(&home.root).unwrap();

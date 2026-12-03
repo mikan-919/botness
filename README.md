@@ -296,6 +296,7 @@ gpui は Windows で DirectX 11 を使い、本来はビルド時に Windows SDK
     ├── MEMORY.md          Bot が更新する長期記憶
     ├── memory_snapshots/  MEMORY.md の更新前の版
     ├── skills/            SKILL.md（skills/<name>/SKILL.md または skills/<name>.md）
+    ├── routines/          定期ルーチン（routines/<name>.md）。人間も Bot も書ける
     └── mcp.json           ホスト側で起動する MCP サーバー
 ```
 
@@ -314,8 +315,8 @@ context_window = 200000
 docker_image = "ubuntu:24.04"
 max_steps_per_wake = 150
 
-[defaults.routines]                    # [defaults] には bot.toml の項目を何でも書ける
-memory_upkeep_enabled = true
+[defaults.approval]                    # [defaults] には bot.toml の項目を何でも書ける
+mcp_default = "ask"
 
 [profiles.web]                         # bot.toml の extends = "web" で受け継ぐ設定の束
 docker_image = "node:22-bookworm"
@@ -347,23 +348,13 @@ context_window = 200000
 docker_image = "rust:1.85-bookworm"
 max_steps_per_wake = 200
 
-[routines]
-look_around_enabled = true
-look_around_cron = "0 */4 * * *"
-memory_upkeep_enabled = true
-memory_upkeep_cron = "0 23 * * *"
-
-[[routines.cron]]                # 任意のプロンプトを定期実行
-cron = "0 9 * * 1"
-prompt = "依存パッケージの更新を確認して"
-
 [approval]
 mcp_default = "ask"              # MCP ツールの既定: "ask" | "allow" | "deny"
 allow = ["mcp__github__get_*", "mcp__github__list_*"]
 deny = []                        # 名前が一致したツールは常に拒否（組み込みツールにも効く）
 ```
 
-値の優先順位は、コマンドラインの引数、`bot.toml`、`extends` で指定した `config.toml` の `[profiles.<名前>]`、`config.toml` の `[defaults]`、組み込みの既定値の順です。表（`[routines]` や `[approval]`）は項目ごとに重なり、配列（`allow` など）は丸ごと置き換わります。`name` は既定から受け継ぎません。
+値の優先順位は、コマンドラインの引数、`bot.toml`、`extends` で指定した `config.toml` の `[profiles.<名前>]`、`config.toml` の `[defaults]`、組み込みの既定値の順です。表（`[approval]` など）は項目ごとに重なり、配列（`allow` など）は丸ごと置き換わります。`name` は既定から受け継ぎません。
 
 | 項目 | 既定値 | 説明 |
 | --- | --- | --- |
@@ -371,10 +362,28 @@ deny = []                        # 名前が一致したツールは常に拒否
 | `context_window` | `200000` | Compaction の判定に使うトークン数 |
 | `docker_image` | `ubuntu:24.04` | コンテナのイメージ。bash が無ければ `/bin/sh` を使う |
 | `max_steps_per_wake` | `150` | 1 回の作業での LLM 呼び出し回数の上限。超えると受信箱に報告して止まる |
-| `look_around_cron` | `0 */4 * * *` | 見回り（読取専用で巡回し、提案を受信箱に積む） |
-| `memory_upkeep_cron` | `0 23 * * *` | 記憶整理（その日に動いた日だけ、履歴を振り返って MEMORY.md を整理する） |
 
-cron 式は 5 項目（分 時 日 月 曜日）で、ローカル時刻で解釈します。
+### routines/<name>.md
+
+決まった時刻に Bot を起こすルーチンです。フロントマターに時刻と使えるツールの組を書き、本文が起こすときに Bot へ届くメッセージになります。ファイルを置く、書き換える、消すと、daemon が 10 秒以内に予定へ反映します。Bot も `write_routine` で自分のルーチンを足したり変えたりできます。
+
+```markdown
+---
+cron: 0 23 * * *             # 必須。5 項目（分 時 日 月 曜日）、ローカル時刻
+mode: memory_upkeep          # normal（既定）| look_around | memory_upkeep
+only_on_active_days: true    # その日に Bot が動いていなければ起こさない（既定 false）
+enabled: true                # 既定 true
+---
+Review today's timeline and tidy MEMORY.md with update_memory.
+```
+
+| mode | 使えるツール |
+| --- | --- |
+| `normal` | 通常の作業と同じ |
+| `look_around` | 読取専用のツールと `suggest`（見回り。提案を受信箱に積む） |
+| `memory_upkeep` | 読取専用のツールと `update_memory`（記憶整理。半分以上を消す書き換えは差し戻す） |
+
+`examples/software-factory/common/routines/memory-upkeep.md`（記憶整理）と `examples/software-factory/bots/qa/routines/look-around.md`（見回り）が例です。
 
 ### mcp.json
 
@@ -409,6 +418,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `load_skill` | ホスト | 不要 | Skill の本文を読み込む |
 | `search_history` / `read_history` | ホスト | 不要 | 全タイムラインの全文検索、元の内容の取得 |
 | `read_memory` / `update_memory` | ホスト | 不要 | MEMORY.md の読み書き（書く前に版を保存） |
+| `read_routine` / `write_routine` | ホスト | 不要 | 自分のルーチンファイルの読み書き（書く前に中身を検査する。空で消す） |
 | `propose_soul_edit` | ホスト | 常に必要 | SOUL.md の変更提案 |
 | `ask_user` | ホスト | 返答待ち | 人間への質問 |
 | `submit_deliverable` | ホスト | 待たない | ブランチ名、diff、成果物のパスを受信箱に載せる（マージはしない） |
@@ -416,10 +426,10 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `publish_fact` / `publish_correction` | ホスト | 不要 | shared context への投稿 |
 | `create_shared_task` | ホスト | 不要 | 他の Bot へのタスク登録 |
 | `expand` / `apply` | ホスト＋コンテナ | 不要 | `/artifacts/<task_id>/` の読込、`/workspace` への複製 |
-| `suggest` | ホスト | 待たない | 見回りのときだけ使える提案の登録 |
+| `suggest` | ホスト | 待たない | `look_around` のルーチンでだけ使える提案の登録 |
 | `mcp__*` | ホスト | `mcp_default` | MCP ツール |
 
-見回り、記憶整理、読取専用のサブエージェントでは、MCP ツールを公開せず、`bash` をカーネルで書込禁止にした状態で実行します。
+`look_around` と `memory_upkeep` のルーチン、読取専用のサブエージェントでは、MCP ツールを公開せず、`bash` をカーネルで書込禁止にした状態で実行します。
 
 ## Bot 間の協調
 
@@ -520,7 +530,7 @@ git log botness/coder/feature-x
 - MCP は stdio と streamable HTTP のツール呼び出しに対応しています。リソースやプロンプトの機能、サーバーからの要求（ping 以外）は扱いません。
 - `bash` で起動したバックグラウンドプロセスは、そのコマンドの終了時に止まります。
 - `bash` でファイルを書き換えても Supersede は発生しません（次の `fs_edit` は sha256 の不一致で拒否されるので、読み直しが必要になります）。
-- 見回りや記憶整理の途中で daemon が落ちた場合、再開後は通常モードで続きます。
+- `look_around` や `memory_upkeep` のルーチンの途中で daemon が落ちた場合、再開後は通常モードで続きます。
 - ネットワークが開いているため、プロンプトインジェクション（読み込んだ外部の文章に埋め込まれた指示に従ってしまう攻撃）で `/workspace` の内容が外部に送られる経路は残ります。
 - `--on-wait auto-approve` では承認が必要なツールもすべて実行されます。
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ソフトウェアファクトリーの Bot 7 体を BOTNESS_HOME（既定 ~/.botness）に入れ、起動中の botnessd に登録する。
-# 既にある Bot は上書きしない（--force で bot.toml / AGENTS.md / SOUL.md / skills を置き換える。MEMORY.md は残す）。
+# 既にある Bot は上書きしない（--force で bot.toml / AGENTS.md / SOUL.md / skills / routines を置き換える。MEMORY.md は残す）。
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 home="${BOTNESS_HOME:-$HOME/.botness}"
@@ -22,11 +22,13 @@ for src in "$here"/bots/*/; do
     echo "skip $id (exists; use --force to overwrite)"
     continue
   fi
-  mkdir -p "$dst/skills"
+  mkdir -p "$dst/skills" "$dst/routines"
   cp "$src/bot.toml" "$src/SOUL.md" "$dst/"
   cp "$here/common/AGENTS.md" "$dst/"
   cp "$here"/common/skills/*.md "$dst/skills/"
   cp "$src"/skills/*.md "$dst/skills/" 2>/dev/null || true
+  cp "$here"/common/routines/*.md "$dst/routines/"
+  cp "$src"/routines/*.md "$dst/routines/" 2>/dev/null || true
   [ -e "$dst/MEMORY.md" ] || : > "$dst/MEMORY.md"
   installed+=("$id")
   echo "installed $id"

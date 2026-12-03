@@ -107,7 +107,7 @@ pub struct Provider {
 
 #[derive(Debug, Default, Clone, Deserialize)]
 pub struct GlobalConfig {
-    /// 全 Bot の既定。bot.toml と同じ形で書く（[defaults.routines] なども可）
+    /// 全 Bot の既定。bot.toml と同じ形で書く（[defaults.approval] なども可）
     #[serde(default)]
     pub defaults: toml::Table,
     /// 名前付きの設定の束。bot.toml の `extends = "<名前>"` で受け継ぐ。[defaults] の上、bot.toml の下に重なる
@@ -119,25 +119,6 @@ pub struct GlobalConfig {
     pub runner_path: Option<PathBuf>,
     /// 指定すると daemon.sock に加えて TCP でも待ち受ける（例 "127.0.0.1:7878"）。Windows のデスクトップアプリ用
     pub daemon_tcp: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CronRoutine {
-    pub cron: String,
-    pub prompt: String,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
-pub struct Routines {
-    #[serde(default)]
-    pub look_around_enabled: bool,
-    pub look_around_cron: Option<String>,
-    #[serde(default)]
-    pub memory_upkeep_enabled: bool,
-    pub memory_upkeep_cron: Option<String>,
-    /// 任意プロンプトの定期実行（schedules.kind = 'cron'）
-    #[serde(default)]
-    pub cron: Vec<CronRoutine>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,8 +153,6 @@ pub struct BotToml {
     pub color: Option<String>,
     pub icon: Option<String>,
     #[serde(default)]
-    pub routines: Routines,
-    #[serde(default)]
     pub approval: Approval,
 }
 
@@ -190,7 +169,6 @@ pub struct BotConfig {
     pub max_steps_per_wake: usize,
     pub color: Option<String>,
     pub icon: Option<String>,
-    pub routines: Routines,
     pub approval: Approval,
 }
 
@@ -245,7 +223,6 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         max_steps_per_wake: bot.max_steps_per_wake.unwrap_or(150),
         color: bot.color,
         icon: bot.icon,
-        routines: bot.routines,
         approval: bot.approval,
     })
 }
@@ -343,7 +320,7 @@ mod tests {
         std::fs::write(
             home.config_toml(),
             "[defaults]\nmodel_provider = \"a\"\nmodel_id = \"m1\"\ndocker_image = \"img\"\n\
-             [defaults.routines]\nmemory_upkeep_enabled = true\nlook_around_cron = \"0 1 * * *\"\n\
+             [defaults.approval]\nmcp_default = \"deny\"\n\
              [profiles.web]\ndocker_image = \"node\"\n[profiles.web.approval]\nallow = [\"mcp__w__*\"]\n\
              [providers.a]\nkind = \"openai_compat\"\nbase_url = \"http://a/v1\"\n\
              [providers.b]\nkind = \"anthropic\"\napi_key_env = \"K\"\n",
@@ -351,18 +328,15 @@ mod tests {
         .unwrap();
         std::fs::write(
             home.bot_dir("coder").join("bot.toml"),
-            "name = \"coder\"\nmodel_provider = \"b\"\nmodel_id = \"m2\"\n[routines]\nlook_around_enabled = true\n[approval]\nallow = [\"mcp__x__*\"]\n",
+            "name = \"coder\"\nmodel_provider = \"b\"\nmodel_id = \"m2\"\n[approval]\nallow = [\"mcp__x__*\"]\n",
         )
         .unwrap();
         std::fs::write(home.env_file(), "# c\nFOO_TEST_VAR=\"bar\"\n").unwrap();
 
         let c = load_bot(&home, Some("coder")).unwrap();
         assert_eq!((c.model_id.as_str(), c.docker_image.as_str(), c.provider.kind.as_str()), ("m2", "img", "anthropic"));
-        assert!(c.routines.look_around_enabled);
-        // [routines] は丸ごとではなく項目ごとに既定と重なる
-        assert!(c.routines.memory_upkeep_enabled);
-        assert_eq!(c.routines.look_around_cron.as_deref(), Some("0 1 * * *"));
-        assert_eq!(c.approval.mcp_default, "ask");
+        // [approval] は丸ごとではなく項目ごとに既定と重なる
+        assert_eq!((c.approval.mcp_default.as_str(), c.approval.allow.as_slice()), ("deny", ["mcp__x__*".to_string()].as_slice()));
         std::fs::create_dir_all(home.bot_dir("web1")).unwrap();
         std::fs::write(home.bot_dir("web1").join("bot.toml"), "extends = \"web\"\nmodel_id = \"m3\"\n").unwrap();
         let w = load_bot(&home, Some("web1")).unwrap();

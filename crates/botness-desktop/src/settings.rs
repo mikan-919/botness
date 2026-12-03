@@ -6,14 +6,13 @@ use toml_edit::{value, Array, DocumentMut, Item, Table};
 pub enum Kind {
     Text,
     Int,
-    Bool,
     /// カンマ区切りの文字列配列
     List,
     Choice(&'static [&'static str]),
 }
 
 pub struct Field {
-    /// "routines.look_around_cron" のように . で表をたどる
+    /// "approval.mcp_default" のように . で表をたどる
     pub path: &'static str,
     pub label: &'static str,
     pub hint: &'static str,
@@ -45,15 +44,6 @@ pub const SECTIONS: &[(&str, &[Field])] = &[
     ),
     ("Container", &[f("docker_image", "Docker image", "Used the next time the container is created", Kind::Text)]),
     (
-        "Routines",
-        &[
-            f("routines.look_around_enabled", "Look around", "Patrol the workspace read-only and leave suggestions", Kind::Bool),
-            f("routines.look_around_cron", "Look-around schedule", "cron; default 0 */4 * * *", Kind::Text),
-            f("routines.memory_upkeep_enabled", "Memory upkeep", "Tidy MEMORY.md at night on days the bot worked", Kind::Bool),
-            f("routines.memory_upkeep_cron", "Memory-upkeep schedule", "cron; default 0 23 * * *", Kind::Text),
-        ],
-    ),
-    (
         "Approval",
         &[
             f("approval.mcp_default", "MCP tools", "What to do with MCP tools not listed below", Kind::Choice(&["ask", "allow", "deny"])),
@@ -74,7 +64,7 @@ fn split(path: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// フォームに出す文字列。未設定は空、Bool は "true" / "false"、Choice は既定の先頭
+/// フォームに出す文字列。未設定は空、Choice は既定の先頭
 pub fn read(doc: &DocumentMut, f: &Field) -> String {
     let (table, key) = split(f.path);
     let item = match table {
@@ -83,7 +73,6 @@ pub fn read(doc: &DocumentMut, f: &Field) -> String {
     };
     let Some(v) = item.and_then(|i| i.as_value()) else {
         return match f.kind {
-            Kind::Bool => "false".into(),
             Kind::Choice(c) => c[0].into(),
             _ => String::new(),
         };
@@ -95,7 +84,7 @@ pub fn read(doc: &DocumentMut, f: &Field) -> String {
     }
 }
 
-/// 空文字は項目を消す（config.toml の既定に戻す）。Bool は false も書く（既定が true でも切れるように）
+/// 空文字は項目を消す（config.toml の既定に戻す）。
 pub fn write(doc: &mut DocumentMut, f: &Field, v: &str) -> Result<(), String> {
     let v = v.trim();
     let (table, key) = split(f.path);
@@ -108,22 +97,17 @@ pub fn write(doc: &mut DocumentMut, f: &Field, v: &str) -> Result<(), String> {
         }
         None => doc.as_table_mut(),
     };
-    let off = match f.kind {
-        Kind::Bool => false,
-        _ => v.is_empty(),
-    };
-    if off {
+    if v.is_empty() {
         t.remove(key);
         return Ok(());
     }
     let item = match f.kind {
         Kind::Text | Kind::Choice(_) => value(v),
-        Kind::Bool => value(v == "true"),
         Kind::Int => value(v.parse::<i64>().ok().filter(|n| *n > 0).ok_or_else(|| format!("{} must be a positive whole number", f.label))?),
         Kind::List => value(v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Array>()),
     };
     t.insert(key, item);
-    // [[routines.cron]] だけがあると [routines] は暗黙の表になり、ここで入れた値が書き出されない
+    // [approval.x] のような下位の表だけがあると [approval] は暗黙の表になり、ここで入れた値が書き出されない
     t.set_implicit(false);
     Ok(())
 }
@@ -150,10 +134,9 @@ mod tests {
 
     #[test]
     fn round_trip_keeps_unknown_keys_and_comments() {
-        let src = "# coder\nname = \"coder\"\nmodel_id = \"m1\"\n\n[[routines.cron]]\ncron = \"0 9 * * *\"\nprompt = \"hi\"\n";
+        let src = "# coder\nname = \"coder\"\nmodel_id = \"m1\"\n\n[approval.extra]\nnote = \"hi\"\n";
         let doc: DocumentMut = src.parse().unwrap();
         assert_eq!(read(&doc, field("model_id")), "m1");
-        assert_eq!(read(&doc, field("routines.look_around_enabled")), "false");
         assert_eq!(read(&doc, field("approval.mcp_default")), "ask");
 
         let out = apply(
@@ -161,21 +144,16 @@ mod tests {
             &[
                 (field("model_id"), "".into()),
                 (field("context_window"), "100000".into()),
-                (field("routines.look_around_enabled"), "true".into()),
                 (field("approval.allow"), "mcp__a__*, mcp__b__get".into()),
                 // 変えていない項目は書かない
-                (field("routines.memory_upkeep_enabled"), "false".into()),
                 (field("approval.mcp_default"), "ask".into()),
             ],
         )
         .unwrap();
-        assert!(!out.contains("memory_upkeep_enabled") && !out.contains("mcp_default"), "{out}");
-        let off = apply(&out, &[(field("routines.look_around_enabled"), "false".into())]).unwrap();
-        assert!(off.contains("look_around_enabled = false"), "{off}");
+        assert!(!out.contains("mcp_default"), "{out}");
         assert!(out.starts_with("# coder\n"), "{out}");
-        assert!(!out.contains("model_id") && out.contains("context_window = 100000") && out.contains("prompt = \"hi\""), "{out}");
+        assert!(!out.contains("model_id") && out.contains("context_window = 100000") && out.contains("note = \"hi\""), "{out}");
         let doc: DocumentMut = out.parse().unwrap();
-        assert_eq!(read(&doc, field("routines.look_around_enabled")), "true");
         assert_eq!(read(&doc, field("approval.allow")), "mcp__a__*, mcp__b__get");
         assert!(apply(src, &[(field("context_window"), "lots".into())]).is_err());
         assert!(apply("x = [", &[]).is_err());

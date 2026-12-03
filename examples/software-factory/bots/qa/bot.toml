@@ -5,8 +5,3 @@ model_id = "inkling-2-mini"
 docker_image = "node:22-bookworm"
 max_steps_per_wake = 120
 
-[routines]
-# Every 4 hours, read-only: check that main still builds and its tests pass
-look_around_enabled = true
-look_around_cron = "0 */4 * * *"
-memory_upkeep_enabled = true

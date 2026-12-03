@@ -76,6 +76,12 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "read_history" => def("read_history", "Read the original content of timeline entry `seq` (e.g. one replaced by a superseded stub).", obj(json!({"seq": i}), &["seq"])),
         "read_memory" => def("read_memory", "Read your MEMORY.md.", obj(json!({}), &[])),
         "update_memory" => def("update_memory", "Replace MEMORY.md with new content. The old version is snapshotted.", obj(json!({"content": s}), &["content"])),
+        "read_routine" => def("read_routine", "Read one of your routine files (the list is in your system prompt).", obj(json!({"name": s}), &["name"])),
+        "write_routine" => def(
+            "write_routine",
+            "Create or replace your routine file routines/<name>.md, which wakes you on a schedule. content is the whole file: front matter between --- lines with `cron:` (5 fields, local time, required), `mode:` (normal | look_around | memory_upkeep; default normal), `only_on_active_days:` (true skips days you did not work; default false) and `enabled:` (default true), then the body, which is the message you receive when it fires. Empty content deletes the routine.",
+            obj(json!({"name": s, "content": s}), &["name", "content"]),
+        ),
         "propose_soul_edit" => def("propose_soul_edit", "Propose new content for SOUL.md (your role). A human must approve it.", obj(json!({"content": s, "reason": s}), &["content", "reason"])),
         "ask_user" => def("ask_user", "Ask the human a question and wait for the answer.", obj(json!({"title": s, "question": s}), &["title", "question"])),
         "submit_deliverable" => def(
@@ -124,6 +130,8 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "read_history",
             "read_memory",
             "update_memory",
+            "read_routine",
+            "write_routine",
             "propose_soul_edit",
             "ask_user",
             "submit_deliverable",
@@ -175,7 +183,7 @@ pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
 pub fn replay_policy(name: &str) -> &'static str {
     match name {
         // mention は tool_call_id ごとに一度しか配達されないので、再実行しても重ならない
-        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "ask_user" | "subagent" | "expand" | "mention" => "safe",
+        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "ask_user" | "subagent" | "expand" | "mention" => "safe",
         _ => "unsafe",
     }
 }
@@ -458,6 +466,18 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             Ok(ToolOutput::text(if m.trim().is_empty() { "(MEMORY.md is empty)".into() } else { m }))
         }
         "update_memory" => update_memory(ctx, str_arg(a, "content")?),
+        "read_routine" => {
+            let n = str_arg(a, "name")?;
+            let p = crate::routine::dir(ctx.home, bot_id).join(format!("{n}.md"));
+            match std::fs::read_to_string(&p) {
+                Ok(t) if crate::config::valid_bot_id(n) => Ok(ToolOutput::text(t)),
+                _ => Ok(ToolOutput::error(format!("no routine `{n}`"))),
+            }
+        }
+        "write_routine" => {
+            let msg = crate::routine::write(ctx.home, bot_id, str_arg(a, "name")?, str_arg(a, "content")?)?;
+            Ok(ToolOutput::text(msg))
+        }
         "propose_soul_edit" => {
             // engine が承認後にだけ呼ぶ
             std::fs::write(ctx.home.bot_dir(bot_id).join("SOUL.md"), str_arg(a, "content")?)?;
