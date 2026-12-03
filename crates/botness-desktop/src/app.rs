@@ -211,18 +211,20 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) 
     .child(label.into())
 }
 
-/// 状態の点。実行中だけゆっくり明滅する
+/// 状態の印。処理中は回るアイコン、判断待ちは挙手、エラーは警告。待機中と停止中は何も出さない（幅だけ取る）
 fn status_dot(id: impl Into<ElementId>, s: BotStatus) -> AnyElement {
-    let dot = div().size(px(7.)).rounded_full().flex_none();
+    let slot = div().w(px(16.)).flex_none().flex().justify_center();
     match s {
-        BotStatus::Running => dot
-            .bg(c(pal::TEXT))
-            .with_animation(id, Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.25, 1.0)), |d, t| d.opacity(t))
+        BotStatus::Running => slot
+            .child(Icon::new(IconName::LoaderCircle).size_3p5().text_color(c(pal::MUTED)).with_animation(
+                id,
+                Animation::new(Duration::from_millis(900)).repeat(),
+                |i, t| i.transform(Transformation::rotate(percentage(t))),
+            ))
             .into_any_element(),
-        BotStatus::WaitingItem => dot.bg(c(pal::AMBER)).into_any_element(),
-        BotStatus::Error => dot.bg(c(pal::ROSE)).into_any_element(),
-        BotStatus::Idle => dot.bg(c(pal::FAINT)).into_any_element(),
-        BotStatus::Stopped => dot.border_1().border_color(c(pal::FAINT)).into_any_element(),
+        BotStatus::WaitingItem => slot.child(ico(Ico::Hand, c(pal::AMBER))).into_any_element(),
+        BotStatus::Error => slot.child(ico(IconName::TriangleAlert, c(pal::ROSE))).into_any_element(),
+        BotStatus::Idle | BotStatus::Stopped => slot.into_any_element(),
     }
 }
 

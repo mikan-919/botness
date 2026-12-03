@@ -27,6 +27,7 @@ own_icons! {
     Power = "power.svg",
     Play = "play.svg",
     Stop = "circle-stop.svg",
+    Hand = "hand.svg",
     Package = "package.svg",
     Brain = "brain.svg",
     FilePen = "file-pen-line.svg",
