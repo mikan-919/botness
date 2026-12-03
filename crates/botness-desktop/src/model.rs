@@ -203,7 +203,11 @@ impl Model {
             }
             DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
             // 設定の編集画面（app.rs）が受け取る
-            DaemonToTui::BotConfig { .. } | DaemonToTui::GlobalConfig { .. } | DaemonToTui::Attached { .. } => {}
+            DaemonToTui::BotConfig { .. }
+            | DaemonToTui::GlobalConfig { .. }
+            | DaemonToTui::Workspace { .. }
+            | DaemonToTui::RepoDiff { .. }
+            | DaemonToTui::Attached { .. } => {}
             DaemonToTui::WorkspaceFiles { bot_id, paths } => {
                 self.files.insert(bot_id, (std::time::Instant::now(), paths));
             }

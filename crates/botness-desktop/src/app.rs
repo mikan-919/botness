@@ -34,6 +34,8 @@ pub mod pal {
     pub const ROSE: u32 = 0xD7727C;
     pub const ADD_BG: u32 = 0x1D2620;
     pub const DEL_BG: u32 = 0x2A1E21;
+    /// 差分の追加行数（削除は ROSE）
+    pub const GREEN: u32 = 0x8FBF8A;
 }
 
 pub fn c(hex: u32) -> Hsla {
@@ -90,6 +92,16 @@ pub struct Review {
     pub title: String,
     pub lines: Vec<DiffLine>,
     pub comments: Vec<DiffLineComment>,
+    /// ワークスペースの差分を見るだけ（コメントも差し戻しもしない）
+    pub read_only: bool,
+}
+
+pub struct WsView {
+    pub bot_id: String,
+    pub host_root: String,
+    pub repos: Vec<botness_protocol::RepoStatus>,
+    pub artifacts_root: String,
+    pub artifacts: Vec<botness_protocol::ArtifactDir>,
 }
 
 pub struct Mention {
@@ -121,6 +133,10 @@ pub struct BotnessApp {
     global_input: Entity<InputState>,
     /// 全体の設定画面で config.toml を開いている
     app_config: bool,
+    /// ヘッダーのワークスペース欄を開いている
+    ws_open: bool,
+    /// 選択中の Bot のワークスペースの状態（最後に受け取ったもの）
+    ws: Option<WsView>,
     /// TOML をそのまま編集しているか（false ならフォーム）
     settings_raw: bool,
     /// 最後に読んだ bot.toml。フォームの値はこれに重ねて保存する
@@ -360,6 +376,8 @@ impl BotnessApp {
             settings_input,
             global_input,
             app_config: false,
+            ws_open: false,
+            ws: None,
             settings_raw: false,
             settings_src: String::new(),
             form_inputs,
@@ -420,6 +438,20 @@ impl BotnessApp {
                 self.model.status.clear();
             }
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
+            Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts }) => {
+                if self.model.selected.as_ref() == Some(&bot_id) {
+                    self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts });
+                }
+            }
+            Incoming::Event(DaemonToTui::RepoDiff { bot_id, repo, diff }) => {
+                if self.model.selected.as_ref() == Some(&bot_id) {
+                    let title = format!("{bot_id} · {repo}");
+                    self.review = Some(Review { item_id: String::new(), title, lines: parse_diff(&diff), comments: vec![], read_only: true });
+                    self.ws_open = false;
+                    self.settings = None;
+                    self.app_settings = false;
+                }
+            }
             Incoming::Event(DaemonToTui::Attached { bot_id, path, .. }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
                     self.insert_attachment(&path, window, cx);
@@ -471,6 +503,7 @@ impl BotnessApp {
     fn select_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         // Bot を選んだら全体の設定画面から会話に戻る
         self.app_settings = false;
+        self.ws_open = false;
         self.confirm_delete = None;
         if self.model.selected.as_deref() != Some(id.as_str()) {
             for m in self.model.select(&id) {
@@ -988,6 +1021,7 @@ impl BotnessApp {
             return h_flex().px_8().pl(px(32. + GUTTER)).pt_8().pb_4().child(div().text_color(c(pal::MUTED)).child(msg));
         };
         let id = b.bot_id.clone();
+        let ws_toggle = self.render_ws_toggle(&id, cx);
         let act = |key: &'static str, label: &'static str, msg: fn(String) -> TuiToDaemon| {
             let id = id.clone();
             button(key, label, Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
@@ -1022,6 +1056,7 @@ impl BotnessApp {
             .child(
                 h_flex()
                     .gap_1()
+                    .child(ws_toggle)
                     .when(b.status == BotStatus::Running, |d| d.child(act("interrupt", "Interrupt", |b| TuiToDaemon::CancelBot { bot_id: b })))
                     .when(matches!(b.status, BotStatus::Stopped | BotStatus::Error), |d| {
                         d.child(act("start", "Start", |b| TuiToDaemon::StartBot { bot_id: b }))
@@ -1032,6 +1067,201 @@ impl BotnessApp {
                         this.open_settings(b.bot_id.clone(), window, cx)
                     }))),
             )
+    }
+
+    /// ヘッダーの Workspace ボタンと、押すと開くワークスペース欄（git の状態と受け渡し場所）
+    fn render_ws_toggle(&self, bot: &str, cx: &mut Context<Self>) -> AnyElement {
+        let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
+        // ボタンにも変更の量を出す（開かなくても作業が進んでいるか分かるように）
+        let (added, removed) = ws.map_or((0, 0), |w| w.repos.iter().flat_map(|r| &r.files).fold((0, 0), |(a, r), f| (a + f.added, r + f.removed)));
+        let open = self.ws_open;
+        let id = bot.to_string();
+        let toggle = h_flex()
+            .id("ws-toggle")
+            .px_3()
+            .py_1()
+            .gap_2()
+            .rounded(px(6.))
+            .text_sm()
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_color(c(pal::MUTED))
+            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+            .when(open, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+            .child("Workspace")
+            .when(added + removed > 0, |d| {
+                d.child(div().text_xs().text_color(c(pal::GREEN)).child(format!("+{added}"))).child(div().text_xs().text_color(c(pal::ROSE)).child(format!("−{removed}")))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.ws_open = !this.ws_open;
+                if this.ws_open {
+                    this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
+                }
+                cx.notify();
+            }));
+        div()
+            .relative()
+            .child(toggle)
+            .when(open, |d| {
+                let panel = self.render_ws_panel(bot, cx);
+                d.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .child(deferred(anchored().anchor(Corner::TopRight).snap_to_window_with_margin(px(8.)).child(div().mt_2().child(panel))).with_priority(1)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_ws_panel(&self, bot: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let section = || v_flex().px_4().py_3().gap_2().border_t_1().border_color(c(pal::LINE));
+        let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
+        let copy_row = |key: String, icon: &'static str, text: String, copy: String| {
+            let t = copy;
+            h_flex()
+                .id(SharedString::from(key))
+                .gap_2()
+                .min_w_0()
+                .cursor_pointer()
+                .text_color(c(pal::MUTED))
+                .hover(|s| s.text_color(c(pal::TEXT)))
+                .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child(icon))
+                .child(div().min_w_0().truncate().text_sm().child(text))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+                    this.model.set_status(format!("Copied {t}"));
+                    cx.notify();
+                }))
+        };
+        let id = bot.to_string();
+        let head = h_flex()
+            .px_4()
+            .pt_3()
+            .pb_2()
+            .gap_2()
+            .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{bot} workspace")))
+            .child(button("ws-refresh", "Refresh", Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
+                this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
+                cx.notify();
+            })))
+            .child(button("ws-close", "Close", Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                this.ws_open = false;
+                cx.notify();
+            })));
+        let Some(ws) = self.ws.as_ref().filter(|w| w.bot_id == bot) else {
+            return v_flex().w(px(420.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(12.)).shadow_lg().child(head)
+                .child(section().child(label("Loading…".into()))).into_any_element();
+        };
+        let mut col = v_flex().w(px(420.)).max_h(px(560.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(12.)).shadow_lg().child(head);
+        // 場所。クリックでパスを写す
+        col = col.child(
+            section()
+                .child(copy_row("ws-root".into(), "▣", ws.host_root.clone(), ws.host_root.clone()))
+                .child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).child("Seen by the bot as /workspace. Click a path to copy it.")),
+        );
+        // リポジトリごとの git の状態
+        let mut repos = section().child(label("Git".into()));
+        if ws.repos.is_empty() {
+            repos = repos.child(div().text_sm().text_color(c(pal::MUTED)).child("No git repository in the workspace."));
+        }
+        for (ix, r) in ws.repos.iter().enumerate() {
+            let (a, d) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
+            let where_ = if r.path == "." { "/workspace".to_string() } else { format!("/workspace/{}", r.path) };
+            let mut block = v_flex()
+                .gap_1()
+                .when(ix > 0, |d| d.pt_2())
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child("⑂"))
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(r.branch.clone()))
+                        .child(div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(where_))
+                        .when_some(r.ahead_behind.filter(|(a, b)| a + b > 0), |d, (a, b)| d.child(div().text_xs().text_color(c(pal::MUTED)).child(format!("↑{a} ↓{b}")))),
+                )
+                .when(!r.head.is_empty(), |d| {
+                    d.child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(c(pal::MUTED))
+                            .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child("◦"))
+                            .child(div().min_w_0().truncate().child(r.head.clone())),
+                    )
+                });
+            if r.files.is_empty() {
+                block = block.child(h_flex().gap_2().text_sm().text_color(c(pal::FAINT)).child(div().w(px(16.)).flex_none()).child("No uncommitted changes"));
+            } else {
+                let (bot, repo) = (bot.to_string(), r.path.clone());
+                block = block.child(
+                    h_flex()
+                        .id(("ws-changes", ix))
+                        .gap_2()
+                        .px_1()
+                        .mx(px(-4.))
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_sm()
+                        .hover(|s| s.bg(c(pal::HOVER)))
+                        .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child("±"))
+                        .child(div().flex_1().child(format!("Changes · {} file(s), uncommitted", r.files.len())))
+                        .child(div().text_xs().text_color(c(pal::GREEN)).child(format!("+{a}")))
+                        .child(div().text_xs().text_color(c(pal::ROSE)).child(format!("−{d}")))
+                        .child(div().text_xs().text_color(c(pal::FAINT)).child("›"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
+                            this.model.set_status("Loading the diff…".into());
+                            cx.notify();
+                        })),
+                );
+                for f in r.files.iter().take(8) {
+                    block = block.child(
+                        h_flex()
+                            .gap_2()
+                            .pl(px(24.))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .text_color(c(pal::MUTED))
+                            .child(div().w(px(12.)).flex_none().text_color(c(pal::FAINT)).child(f.status.clone()))
+                            .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
+                            .child(div().text_color(c(pal::GREEN)).child(format!("+{}", f.added)))
+                            .child(div().text_color(c(pal::ROSE)).child(format!("−{}", f.removed))),
+                    );
+                }
+                if r.files.len() > 8 {
+                    block = block.child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).child(format!("… {} more", r.files.len() - 8)));
+                }
+            }
+            repos = repos.child(block);
+        }
+        col = col.child(repos);
+        // shared task の受け渡し場所
+        let mut arts = section().child(label("Artifacts".into()));
+        if ws.artifacts.is_empty() {
+            arts = arts.child(div().text_sm().text_color(c(pal::MUTED)).child("No shared tasks for this bot yet."));
+        }
+        for (ix, a) in ws.artifacts.iter().take(6).enumerate() {
+            let path = format!("{}/{}", ws.artifacts_root, a.task_id);
+            arts = arts.child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(copy_row(format!("ws-art-{ix}"), "▤", a.scope.clone(), path.clone())))
+                            .child(div().text_xs().text_color(c(pal::FAINT)).child(a.status.clone())),
+                    )
+                    .child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).truncate().child(if a.files.is_empty() {
+                        format!("/artifacts/{} · empty", a.task_id)
+                    } else {
+                        a.files.join(", ")
+                    }))
+            );
+        }
+        col.child(arts).overflow_y_scrollbar().into_any_element()
     }
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
@@ -1486,7 +1716,7 @@ impl BotnessApp {
                 if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
                     let (rid, title, diff) = (id.clone(), i.title.clone(), diff.to_string());
                     actions = actions.child(button(k("review"), "Review changes", Kind::Primary).on_click(cx.listener(move |this, _, _, cx| {
-                        this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![] });
+                        this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![], read_only: false });
                         this.action = None;
                         cx.notify();
                     })));
@@ -1760,7 +1990,7 @@ impl BotnessApp {
                             .when(!meta, |d| d.text_color(c(pal::TEXT)))
                             .child(div().w(px(44.)).flex_none().pr_3().text_right().text_color(c(pal::FAINT)).child(gutter))
                             .child(div().flex_1().min_w_0().pr_3().child(l.text.clone()))
-                            .when_some(target.clone(), |d, (path, line)| {
+                            .when_some(target.clone().filter(|_| !r.read_only), |d, (path, line)| {
                                 let prefill = note.clone().unwrap_or_default();
                                 d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, window, cx| {
                                     this.start_action(Action::Comment { path: path.clone(), line }, prefill.clone(), window, cx)
@@ -1791,6 +2021,7 @@ impl BotnessApp {
                             .gap_1()
                             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(r.title.clone()))
                             .child(div().text_sm().text_color(c(pal::MUTED)).child(match r.comments.len() {
+                                _ if r.read_only => "Uncommitted changes in the workspace, including untracked files. Read only.".to_string(),
                                 0 => "Click a line to leave a comment.".to_string(),
                                 1 => "1 comment".to_string(),
                                 n => format!("{n} comments"),
@@ -1805,9 +2036,11 @@ impl BotnessApp {
             .child(div().flex_1().min_h_0().child(
                 v_flex().px_8().pb_4().child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
             ))
-            .child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
-                button("request-changes", "Request changes", Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
-            ))
+            .when(!r.read_only, |d| {
+                d.child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
+                    button("request-changes", "Request changes", Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
+                ))
+            })
     }
 }
 

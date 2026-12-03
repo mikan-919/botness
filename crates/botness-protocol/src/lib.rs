@@ -224,6 +224,38 @@ pub struct SharedTaskSummary {
     pub scope: String,
 }
 
+/// ワークスペースの中の git リポジトリ 1 つの状態
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RepoStatus {
+    /// ワークスペースからの相対パス（ワークスペース自体なら "."）
+    pub path: String,
+    pub branch: String,
+    /// 最新のコミット（短い sha と件名）。まだ無ければ空
+    pub head: String,
+    /// 上流より何コミット進んでいるか / 遅れているか（上流が無ければ None）
+    pub ahead_behind: Option<(u32, u32)>,
+    /// コミットしていない変更
+    pub files: Vec<FileChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FileChange {
+    pub path: String,
+    /// "M" 変更 / "A" 追加 / "D" 削除 / "?" 未追跡
+    pub status: String,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// この Bot が受けた shared task の受け渡し場所（/artifacts/<task_id>/）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ArtifactDir {
+    pub task_id: String,
+    pub scope: String,
+    pub status: String,
+    pub files: Vec<String>,
+}
+
 /// TUI → Daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -253,6 +285,10 @@ pub enum TuiToDaemon {
     ListWorkspaceFiles { bot_id: String },
     /// 手元のファイルを workspaces/<bot_id>/.attachments/ に置き、Attached で置いた場所を返す
     AttachFile { bot_id: String, request_id: String, name: String, data_base64: String },
+    /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
+    GetWorkspace { bot_id: String },
+    /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
+    GetRepoDiff { bot_id: String, repo: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +319,9 @@ pub enum DaemonToTui {
     /// ワークスペースからの相対パス
     WorkspaceFiles { bot_id: String, paths: Vec<String> },
     Attached { bot_id: String, request_id: String, path: String },
+    /// host_root はホスト側の場所。Bot からは /workspace に見える
+    Workspace { bot_id: String, host_root: String, repos: Vec<RepoStatus>, artifacts_root: String, artifacts: Vec<ArtifactDir> },
+    RepoDiff { bot_id: String, repo: String, diff: String },
     Error { code: String, message: String },
 }
 
@@ -296,6 +335,8 @@ impl DaemonToTui {
             | DaemonToTui::ContextSuperseded { bot_id, .. }
             | DaemonToTui::BotConfig { bot_id, .. }
             | DaemonToTui::WorkspaceFiles { bot_id, .. }
+            | DaemonToTui::Workspace { bot_id, .. }
+            | DaemonToTui::RepoDiff { bot_id, .. }
             | DaemonToTui::Attached { bot_id, .. } => Some(bot_id),
             DaemonToTui::ItemCreated { item } => Some(&item.bot_id),
             _ => None,

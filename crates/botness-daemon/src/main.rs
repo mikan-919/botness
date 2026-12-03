@@ -1,6 +1,7 @@
 //! botnessd: Bot 管理、Docker 制御、ホスト側 MCP、DeLM 基板、TUI IPC（仕様 2・7・8・9 章）。
 
 mod attach;
+mod workspace;
 
 use anyhow::{bail, Context, Result};
 use botness_core::channel::{ExternalChannel, Host, TuiChannel};
@@ -796,6 +797,35 @@ impl Daemon {
                 let root = self.home.workspace(&bot_id);
                 let paths = tokio::task::spawn_blocking(move || attach::list_files(&root)).await?;
                 let _ = tx.send(DaemonToTui::WorkspaceFiles { bot_id, paths });
+            }
+            TuiToDaemon::GetWorkspace { bot_id } => {
+                known(&bot_id)?;
+                let root = self.home.workspace(&bot_id);
+                let host_root = root.display().to_string();
+                let repos = tokio::task::spawn_blocking(move || workspace::find_repos(&root).iter().map(|r| workspace::status(&root, r)).collect()).await?;
+                // この Bot が受けた shared task の受け渡し場所（新しい順）
+                let art = self.home.artifacts();
+                let mut tasks: Vec<_> = self.store.with(|db| db.shared_tasks(None))?.into_iter().filter(|t| t.target_bot == bot_id).collect();
+                tasks.reverse();
+                let artifacts = tasks
+                    .into_iter()
+                    .map(|t| {
+                        let mut files: Vec<String> =
+                            std::fs::read_dir(art.join(&t.task_id)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                        files.sort();
+                        botness_protocol::ArtifactDir { task_id: t.task_id, scope: t.scope, status: t.status, files }
+                    })
+                    .collect();
+                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts });
+            }
+            TuiToDaemon::GetRepoDiff { bot_id, repo } => {
+                known(&bot_id)?;
+                let root = self.home.workspace(&bot_id);
+                // 見つけたリポジトリ以外（.. など）は読まない
+                anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
+                let r = repo.clone();
+                let diff = tokio::task::spawn_blocking(move || workspace::diff(&root, &r)).await?;
+                let _ = tx.send(DaemonToTui::RepoDiff { bot_id, repo, diff });
             }
             TuiToDaemon::AttachFile { bot_id, request_id, name, data_base64 } => {
                 use base64::Engine as _;
