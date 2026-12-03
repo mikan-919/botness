@@ -157,6 +157,11 @@ pub struct BotnessApp {
     ws: Option<WsView>,
     /// ワークスペース欄の Changes から開いた差分（開いている間はワークスペース欄の代わりに右に出す）
     diff_pane: Option<DiffPane>,
+    /// サイドバーで開いた共有タスクのプレビュー（task_id と、受け取った中身）
+    task_preview: Option<String>,
+    task_detail: Option<botness_protocol::SharedTaskDetail>,
+    /// 外を押してプレビューを閉じた時刻と項目。同じ項目の行を押して閉じたときに、続く click で開き直さないため
+    task_closed: Option<(String, std::time::Instant)>,
     /// TOML をそのまま編集しているか（false ならフォーム）
     settings_raw: bool,
     /// 最後に読んだ bot.toml。フォームの値はこれに重ねて保存する
@@ -391,6 +396,9 @@ impl BotnessApp {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_secs(WS_REFRESH_SECS)).await;
             let alive = this.update(cx, |this, _| {
+                if let Some(t) = this.task_preview.clone() {
+                    this.send(TuiToDaemon::GetSharedTask { task_id: t });
+                }
                 if let (true, Some(id)) = (this.ws_open, this.model.selected.clone()) {
                     this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
                     // 差分を開いていれば、それも取り直す
@@ -440,6 +448,9 @@ impl BotnessApp {
             ws_open: true,
             ws: None,
             diff_pane: None,
+            task_preview: None,
+            task_detail: None,
+            task_closed: None,
             settings_raw: false,
             settings_src: String::new(),
             form_inputs,
@@ -503,6 +514,11 @@ impl BotnessApp {
             Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
                     self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts });
+                }
+            }
+            Incoming::Event(DaemonToTui::SharedTaskDetail { detail }) => {
+                if self.task_preview.as_ref() == Some(&detail.task_id) {
+                    self.task_detail = Some(detail);
                 }
             }
             Incoming::Event(DaemonToTui::RepoDiff { bot_id, repo, diff }) => {
@@ -874,14 +890,38 @@ impl BotnessApp {
                 .when(b.open_blocking_items > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(format!("{}", b.open_blocking_items))))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
         });
-        let tasks = self.model.tasks.iter().rev().take(12).map(|t| {
+        let tasks = self.model.tasks.iter().rev().take(12).enumerate().map(|(ix, t)| {
             let state = match t.status.as_str() {
                 "done" => "done",
                 "failed" => "failed",
                 "claimed" => "in progress",
                 _ => "queued",
             };
-            v_flex().px_4().py_1().child(div().text_sm().text_color(c(pal::MUTED)).truncate().child(t.scope.clone())).child(
+            let id = t.task_id.clone();
+            let picked = self.task_preview.as_ref() == Some(&t.task_id);
+            v_flex()
+                .id(("shared-task", ix))
+                .mx_2()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(picked, |d| d.bg(c(pal::SURFACE)))
+                .when(!picked, |d| d.hover(|s| s.bg(c(pal::HOVER))))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    // 同じ項目をもう一度押したら閉じる（押した瞬間に外の押下で閉じていれば、そのまま閉じておく）
+                    let just_closed = this.task_closed.take().is_some_and(|(c, at)| c == id && at.elapsed() < std::time::Duration::from_millis(500));
+                    if just_closed {
+                    } else if this.task_preview.as_ref() == Some(&id) {
+                        this.task_preview = None;
+                    } else {
+                        this.task_preview = Some(id.clone());
+                        this.task_detail = None;
+                        this.send(TuiToDaemon::GetSharedTask { task_id: id.clone() });
+                    }
+                    cx.notify();
+                }))
+                .child(div().text_sm().text_color(c(pal::MUTED)).truncate().child(t.scope.clone())).child(
                 h_flex()
                     .gap_2()
                     .text_xs()
@@ -1443,6 +1483,133 @@ impl BotnessApp {
             .child(head)
             .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()))
             .into_any_element()
+    }
+
+    /// サイドバーで押した共有タスクを、サイドバーの右に重ねたカードで見せる。外を押すか × で閉じる
+    fn render_task_preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.task_preview.clone()?;
+        let height = f32::from(window.viewport_size().height) - 2. * WS_MARGIN;
+        let status_of = |s: &str| match s {
+            "done" => ("done", c(pal::GREEN)),
+            "failed" => ("failed", c(pal::ROSE)),
+            "claimed" => ("in progress", c(pal::AMBER)),
+            _ => ("queued", c(pal::FAINT)),
+        };
+        let heading = |s: &'static str| div().px_5().pt_3().pb_1().text_xs().text_color(c(pal::FAINT)).child(s);
+        let section = || v_flex().pb_3().border_t_1().border_color(c(pal::LINE));
+        let mut card = v_flex()
+            .id("task-preview")
+            .w(px(460.))
+            .max_h(px(height))
+            .bg(c(pal::SURFACE))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .rounded(px(14.))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if let Some(id) = this.task_preview.take() {
+                    this.task_closed = Some((id, std::time::Instant::now()));
+                }
+                cx.notify();
+            }));
+        let Some(t) = self.task_detail.as_ref().filter(|t| t.task_id == id) else {
+            card = card.child(div().px_5().py_4().text_sm().text_color(c(pal::MUTED)).child("Loading…"));
+            return Some(deferred(anchored().position(point(px(240.), px(WS_MARGIN))).child(card)).with_priority(2).into_any_element());
+        };
+        let (word, color) = status_of(&t.status);
+        let head = v_flex()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(t.scope.clone()))
+                    .child(
+                        div()
+                            .id("task-preview-close")
+                            .p_1()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_color(c(pal::MUTED))
+                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                            .child(Icon::new(IconName::Close).size_4())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.task_preview = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().text_color(color).child(word))
+                    .child(div().text_color(c(pal::FAINT)).child("·"))
+                    .child(ico(IconName::Bot, c(pal::MUTED)))
+                    .child(div().text_color(c(pal::MUTED)).child(t.target_bot.clone()))
+                    .child(div().text_color(c(pal::FAINT)).child("·"))
+                    .child(div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::FAINT)).child(t.task_id.clone())),
+            );
+        // 待っているタスク・待たれているタスク
+        let link_rows = |list: &[botness_protocol::SharedTaskSummary]| -> Vec<AnyElement> {
+            list.iter()
+                .map(|d| {
+                    let (w, col) = status_of(&d.status);
+                    h_flex()
+                        .h(px(28.))
+                        .px_5()
+                        .gap_3()
+                        .items_center()
+                        .text_sm()
+                        .child(div().size(px(7.)).flex_none().rounded_full().bg(col))
+                        .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(d.scope.clone()))
+                        .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("{} · {w}", d.target_bot)))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let mut body = v_flex();
+        if !t.depends_on.is_empty() {
+            body = body.child(section().child(heading("Waits for")).children(link_rows(&t.depends_on)));
+        }
+        if !t.dependents.is_empty() {
+            body = body.child(section().child(heading("Unblocks")).children(link_rows(&t.dependents)));
+        }
+        body = body.child(
+            section()
+                .child(heading("Request"))
+                .child(div().px_5().text_sm().text_color(c(pal::MUTED)).child(md(format!("task-prompt-{}", t.task_id), &t.prompt, window, cx))),
+        );
+        if let Some(s) = &t.summary {
+            body = body.child(section().child(heading("SUMMARY.md")).child(div().px_5().text_sm().child(md(format!("task-summary-{}", t.task_id), s, window, cx))));
+        }
+        if !t.artifacts.is_empty() {
+            let files = t.artifacts.iter().map(|f| {
+                div().px_2().py_0p5().rounded(px(5.)).bg(c(pal::HOVER)).text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::MUTED)).child(f.clone())
+            });
+            body = body.child(
+                section()
+                    .child(heading("Artifacts"))
+                    .child(h_flex().px_5().gap_1p5().flex_wrap().child(ico(Ico::Package, c(pal::FAINT))).children(files)),
+            );
+        }
+        if !t.events.is_empty() {
+            let rows = t.events.iter().rev().take(10).map(|e| {
+                let first: String = e.content.lines().take(3).collect::<Vec<_>>().join("\n");
+                v_flex()
+                    .px_5()
+                    .py_1()
+                    .gap_0p5()
+                    .child(h_flex().gap_2().text_xs().child(div().text_color(c(pal::TEXT)).child(format!("@{}", e.author_bot))).child(div().text_color(c(pal::FAINT)).child(e.kind.clone())))
+                    .child(div().text_xs().text_color(c(pal::MUTED)).line_height(relative(1.5)).child(first))
+            });
+            body = body.child(section().child(heading("Activity")).children(rows));
+        }
+        card = card.child(head).child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()));
+        Some(deferred(anchored().position(point(px(240.), px(WS_MARGIN))).child(card)).with_priority(2).into_any_element())
     }
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
@@ -2312,7 +2479,14 @@ impl Render for BotnessApp {
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
             }
         };
-        h_flex().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(self.render_sidebar(cx)).child(div().flex_1().h_full().min_w_0().child(column))
+        let preview = self.render_task_preview(window, cx);
+        h_flex()
+            .size_full()
+            .bg(c(pal::BG))
+            .text_color(c(pal::TEXT))
+            .child(self.render_sidebar(cx))
+            .child(div().flex_1().h_full().min_w_0().child(column))
+            .children(preview)
     }
 }
 

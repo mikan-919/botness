@@ -207,6 +207,7 @@ impl Model {
             | DaemonToTui::GlobalConfig { .. }
             | DaemonToTui::Workspace { .. }
             | DaemonToTui::RepoDiff { .. }
+            | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. } => {}
             DaemonToTui::WorkspaceFiles { bot_id, paths } => {
                 self.files.insert(bot_id, (std::time::Instant::now(), paths));

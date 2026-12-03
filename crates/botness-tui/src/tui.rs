@@ -147,6 +147,7 @@ impl App {
             | DaemonToTui::WorkspaceFiles { .. }
             | DaemonToTui::Workspace { .. }
             | DaemonToTui::RepoDiff { .. }
+            | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. } => {}
         }
         out

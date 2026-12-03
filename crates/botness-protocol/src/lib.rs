@@ -215,7 +215,7 @@ pub struct BotItemSummary {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SharedTaskSummary {
     pub task_id: String,
     pub target_bot: String,
@@ -259,6 +259,33 @@ pub struct ArtifactDir {
     pub files: Vec<String>,
 }
 
+/// サイドバーの共有タスクのプレビュー用の中身
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SharedTaskDetail {
+    pub task_id: String,
+    pub target_bot: String,
+    pub status: String,
+    pub scope: String,
+    pub prompt: String,
+    /// このタスクが待っているタスク
+    pub depends_on: Vec<SharedTaskSummary>,
+    /// このタスクを待っているタスク
+    pub dependents: Vec<SharedTaskSummary>,
+    /// /artifacts/<task_id>/ のファイル名
+    pub artifacts: Vec<String>,
+    /// /artifacts/<task_id>/SUMMARY.md（長ければ先頭だけ）
+    pub summary: Option<String>,
+    /// 共有コンテキストに出た、このタスクについての記録（古い順）
+    pub events: Vec<TaskEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskEvent {
+    pub author_bot: String,
+    pub kind: String,
+    pub content: String,
+}
+
 /// TUI → Daemon
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -288,6 +315,8 @@ pub enum TuiToDaemon {
     ListWorkspaceFiles { bot_id: String },
     /// 手元のファイルを workspaces/<bot_id>/.attachments/ に置き、Attached で置いた場所を返す
     AttachFile { bot_id: String, request_id: String, name: String, data_base64: String },
+    /// 共有タスク 1 つの中身を SharedTaskDetail で返す
+    GetSharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
     GetWorkspace { bot_id: String },
     /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
@@ -325,6 +354,7 @@ pub enum DaemonToTui {
     /// host_root はホスト側の場所。Bot からは /workspace に見える
     Workspace { bot_id: String, host_root: String, repos: Vec<RepoStatus>, artifacts_root: String, artifacts: Vec<ArtifactDir> },
     RepoDiff { bot_id: String, repo: String, diff: String },
+    SharedTaskDetail { detail: SharedTaskDetail },
     Error { code: String, message: String },
 }
 

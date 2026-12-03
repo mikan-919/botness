@@ -798,6 +798,40 @@ impl Daemon {
                 let paths = tokio::task::spawn_blocking(move || attach::list_files(&root)).await?;
                 let _ = tx.send(DaemonToTui::WorkspaceFiles { bot_id, paths });
             }
+            TuiToDaemon::GetSharedTask { task_id } => {
+                let all = self.store.with(|db| db.shared_tasks(None))?;
+                let t = all.iter().find(|t| t.task_id == task_id).ok_or_else(|| anyhow::anyhow!("unknown shared task `{task_id}`"))?;
+                let depends_on = t.depends_on.iter().filter_map(|d| all.iter().find(|x| &x.task_id == d)).map(|x| x.summary()).collect();
+                let dependents = all.iter().filter(|x| x.depends_on.contains(&task_id)).map(|x| x.summary()).collect();
+                let dir = self.home.artifacts().join(&task_id);
+                let mut artifacts: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                artifacts.sort();
+                // 画面が重くならないように先頭だけ
+                let summary = std::fs::read_to_string(dir.join("SUMMARY.md")).ok().map(|s| match s.char_indices().nth(8000) {
+                    Some((i, _)) => format!("{}\n\n…", &s[..i]),
+                    None => s,
+                });
+                let events = self
+                    .store
+                    .with(|db| db.shared_context_since(0))?
+                    .into_iter()
+                    .filter(|e| e.task_id.as_deref() == Some(task_id.as_str()))
+                    .map(|e| botness_protocol::TaskEvent { author_bot: e.author_bot, kind: e.kind, content: e.content })
+                    .collect();
+                let detail = botness_protocol::SharedTaskDetail {
+                    task_id: t.task_id.clone(),
+                    target_bot: t.target_bot.clone(),
+                    status: t.status.clone(),
+                    scope: t.scope.clone(),
+                    prompt: t.prompt.clone(),
+                    depends_on,
+                    dependents,
+                    artifacts,
+                    summary,
+                    events,
+                };
+                let _ = tx.send(DaemonToTui::SharedTaskDetail { detail });
+            }
             TuiToDaemon::GetWorkspace { bot_id } => {
                 known(&bot_id)?;
                 let root = self.home.workspace(&bot_id);
