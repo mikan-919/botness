@@ -62,6 +62,8 @@ const WS_WIDTH: f32 = 320.;
 const DIFF_WIDTH: f32 = 560.;
 /// 差分の欄で 1 ファイルに出す最大の行数
 const DIFF_FILE_LINES: usize = 400;
+/// 処理中の表示で「何も届いていない」と出すまでの秒数
+const QUIET_SECS: u64 = 20;
 /// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
 const TOOLBAR_TOP: f32 = 14.;
 const SIDE_TOP: f32 = 58.;
@@ -312,6 +314,19 @@ fn source_label(source: &str) -> &'static str {
 
 /// ツール呼び出しで一番知りたい引数（パス、コマンド、名前など）
 /// 畳んだ行の動詞（`Ran ls -la` のように key_arg の前に付ける）
+/// 処理中の表示の動詞（今していること）
+fn active_verb(name: &str) -> String {
+    match name {
+        "bash" => "Running".into(),
+        "fs_read" => "Reading".into(),
+        "fs_edit" => "Editing".into(),
+        "fs_write" => "Writing".into(),
+        "subagent" => "Waiting for a subagent".into(),
+        "ask_user" => "Asking you".into(),
+        _ => format!("Using {}", name.strip_prefix("mcp__").map(|n| n.replacen("__", " · ", 1)).unwrap_or_else(|| name.to_string())),
+    }
+}
+
 fn call_verb(name: &str) -> String {
     match name {
         "bash" => "Ran",
@@ -1150,6 +1165,53 @@ impl BotnessApp {
                     .child(div().text_sm().text_color(status_color).child(status_word(b.status)))
                     .child(div().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(b.model_id.clone())),
             )
+    }
+
+    /// 処理中の表示。入力欄の上に、回るアイコン・今していること・経過時間を出す。
+    /// しばらく何も届いていなければ、それも出す（送信の順番待ちや再試行で止まって見えるとき）
+    fn render_activity(&self) -> Option<AnyElement> {
+        let b = self.model.selected_bot().filter(|b| b.status == BotStatus::Running)?;
+        let id = b.bot_id.as_str();
+        let what = match self.model.activity(id) {
+            crate::model::Activity::Tool(call) => {
+                let name = call["name"].as_str().unwrap_or("").to_string();
+                let args = match &call["arguments"] {
+                    Value::String(s) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
+                    v => v.clone(),
+                };
+                let arg = key_arg(&args);
+                let arg = arg.lines().next().unwrap_or("").to_string();
+                format!("{} {arg}", active_verb(&name))
+            }
+            crate::model::Activity::Thinking => "Thinking".to_string(),
+            crate::model::Activity::Writing => "Writing a reply".to_string(),
+            crate::model::Activity::Calling => "Preparing a tool call".to_string(),
+            crate::model::Activity::Waiting => "Waiting for the model".to_string(),
+        };
+        let since = |m: &HashMap<String, std::time::Instant>| m.get(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        let fmt = |s: u64| if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) };
+        let total = since(&self.model.running_since);
+        let quiet = since(&self.model.last_output);
+        let spinner = Icon::new(IconName::LoaderCircle).size_4().text_color(c(pal::AMBER)).with_animation(
+            "activity-spin",
+            Animation::new(Duration::from_millis(900)).repeat(),
+            |icon, t| icon.transform(Transformation::rotate(percentage(t))),
+        );
+        Some(
+            h_flex()
+                .pl(px(32. + GUTTER))
+                .pr_8()
+                .pb_2()
+                .gap_2()
+                .items_center()
+                .text_sm()
+                .child(spinner)
+                .child(div().text_color(c(pal::TEXT)).child(format!("{} is working", self.model.name_of(id))))
+                .child(div().min_w_0().truncate().text_color(c(pal::MUTED)).child(what))
+                .child(div().flex_none().text_color(c(pal::FAINT)).child(fmt(total)))
+                .when(quiet >= QUIET_SECS, |d| d.child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(format!("· no output for {}", fmt(quiet)))))
+                .into_any_element(),
+        )
     }
 
     /// 右上のアイコンのボタンの並び（選んでいる Bot の操作）。名前は吹き出しで出す
@@ -2427,6 +2489,7 @@ impl Render for BotnessApp {
                     .size_full()
                     .child(self.render_header())
                     .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
+                    .children(self.render_activity().map(centered))
                     .child(centered(v_flex().children(decisions)))
                     .when(sel.is_some(), |d| {
                         d.child(centered(

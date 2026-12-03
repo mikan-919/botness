@@ -36,6 +36,24 @@ pub struct Model {
     pub touched: bool,
     /// @ の候補に出すワークスペースのファイル（取得時刻と相対パス）
     pub files: HashMap<String, (std::time::Instant, Vec<String>)>,
+    /// 処理中になった時刻（処理中の表示に経過時間を出す）
+    pub running_since: HashMap<String, std::time::Instant>,
+    /// 最後に届いたストリームの種類と、最後に何か届いた時刻（止まっているように見えるかを出す）
+    pub live_kind: HashMap<String, botness_protocol::DeltaKind>,
+    pub last_output: HashMap<String, std::time::Instant>,
+}
+
+/// 処理中の Bot が今していること
+#[derive(Debug, Clone, PartialEq)]
+pub enum Activity {
+    /// ツールを実行している（呼び出し）
+    Tool(serde_json::Value),
+    Thinking,
+    Writing,
+    /// ツールの呼び出しを書いている
+    Calling,
+    /// モデルの応答を待っている（送信の順番待ちや再試行を含む）
+    Waiting,
 }
 
 pub fn timeline_req(bot: &str) -> TuiToDaemon {
@@ -57,6 +75,9 @@ impl Model {
             dirty: HashSet::new(),
             touched: false,
             files: HashMap::new(),
+            running_since: HashMap::new(),
+            live_kind: HashMap::new(),
+            last_output: HashMap::new(),
         }
     }
 
@@ -81,6 +102,25 @@ impl Model {
     }
 
     /// ツール呼び出しの結果（同じ Bot のタイムラインから tool_call_id で引く）
+    /// 処理中の Bot が今していること。答えの来ていないツールの呼び出しがあれば実行中、無ければ最後に届いたストリームの種類
+    pub fn activity(&self, id: &str) -> Activity {
+        let tl = self.timelines.get(id);
+        let last = tl.and_then(|tl| tl.iter().rev().find(|e| e.role == "assistant"));
+        for call in last.and_then(|e| e.payload["tool_calls"].as_array()).into_iter().flatten() {
+            let cid = call["id"].as_str().unwrap_or("");
+            let answered = tl.is_some_and(|tl| tl.iter().any(|e| e.role == "tool_result" && e.payload["tool_call_id"].as_str() == Some(cid)));
+            if !answered {
+                return Activity::Tool(call.clone());
+            }
+        }
+        match self.live_kind.get(id) {
+            Some(botness_protocol::DeltaKind::Thinking) => Activity::Thinking,
+            Some(botness_protocol::DeltaKind::Text) => Activity::Writing,
+            Some(botness_protocol::DeltaKind::ToolCall) => Activity::Calling,
+            _ => Activity::Waiting,
+        }
+    }
+
     pub fn result_for(&self, call_id: &str) -> Option<&TimelineEntry> {
         let id = self.selected.as_deref()?;
         self.timelines.get(id)?.iter().find(|e| e.role == "tool_result" && e.payload["tool_call_id"].as_str() == Some(call_id))
@@ -119,6 +159,12 @@ impl Model {
         match ev {
             DaemonToTui::Snapshot { bots, open_items, shared_tasks } => {
                 self.bots = bots;
+                // 起動したときにもう処理中だった Bot も、ここから数える
+                let now = std::time::Instant::now();
+                for b in self.bots.iter().filter(|b| b.status == BotStatus::Running) {
+                    self.running_since.entry(b.bot_id.clone()).or_insert(now);
+                    self.last_output.entry(b.bot_id.clone()).or_insert(now);
+                }
                 self.items = open_items;
                 self.tasks = shared_tasks;
                 let keep = self.selected.as_ref().is_some_and(|s| self.bots.iter().any(|b| &b.bot_id == s));
@@ -135,7 +181,9 @@ impl Model {
                 for e in entries {
                     if e.role == "assistant" {
                         self.live.remove(&bot_id);
+                        self.live_kind.remove(&bot_id);
                     }
+                    self.last_output.insert(bot_id.clone(), std::time::Instant::now());
                     match tl.iter_mut().find(|x| x.seq == e.seq) {
                         Some(x) => {
                             if selected && (x.lifecycle != e.lifecycle || x.payload != e.payload) {
@@ -158,13 +206,25 @@ impl Model {
                 if let Some(b) = self.bots.iter_mut().find(|b| b.bot_id == bot_id) {
                     b.status = status;
                 }
-                if status != BotStatus::Running {
+                if status == BotStatus::Running {
+                    let now = std::time::Instant::now();
+                    self.running_since.entry(bot_id.clone()).or_insert(now);
+                    self.last_output.entry(bot_id.clone()).or_insert(now);
+                } else {
                     self.live.remove(&bot_id);
+                    self.live_kind.remove(&bot_id);
+                    self.running_since.remove(&bot_id);
+                    self.last_output.remove(&bot_id);
                 }
             }
             // ツール呼び出しの断片（名前と引数の JSON）は文に混ぜない。呼び出しは応答が確定すると 1 行で出る
-            DaemonToTui::StreamDelta { kind: botness_protocol::DeltaKind::ToolCall, .. } => {}
-            DaemonToTui::StreamDelta { bot_id, chunk, .. } => self.live.entry(bot_id).or_default().push_str(&chunk),
+            DaemonToTui::StreamDelta { bot_id, kind, chunk } => {
+                self.live_kind.insert(bot_id.clone(), kind);
+                self.last_output.insert(bot_id.clone(), std::time::Instant::now());
+                if kind != botness_protocol::DeltaKind::ToolCall {
+                    self.live.entry(bot_id).or_default().push_str(&chunk);
+                }
+            }
             DaemonToTui::ItemCreated { item } => {
                 if item.blocks_bot {
                     if let Some(b) = self.bots.iter_mut().find(|b| b.bot_id == item.bot_id) {
@@ -398,6 +458,24 @@ mod tests {
         assert_eq!((f[0].path.as_str(), f[0].status, f[0].added, f[0].removed), ("a.txt", "M", 1, 0));
         assert_eq!(f[0].lines, vec!["@@ -1 +1,2 @@", " one", "+two"]);
         assert_eq!((f[1].path.as_str(), f[1].status, f[1].added), ("new.txt", "A", 1));
+    }
+
+    #[test]
+    fn activity_follows_pending_calls_and_stream_kind() {
+        let mut m = Model::new();
+        m.apply(DaemonToTui::Snapshot { bots: vec![bot("a")], open_items: vec![], shared_tasks: vec![] });
+        m.apply(DaemonToTui::BotStatusChanged { bot_id: "a".into(), status: BotStatus::Running });
+        assert!(m.running_since.contains_key("a"));
+        assert_eq!(m.activity("a"), Activity::Waiting);
+        m.apply(DaemonToTui::StreamDelta { bot_id: "a".into(), kind: botness_protocol::DeltaKind::Thinking, chunk: "hm".into() });
+        assert_eq!(m.activity("a"), Activity::Thinking);
+        let call = json!({"id": "c1", "name": "bash", "arguments": {"cmd": "ls"}});
+        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(1, "assistant", json!({"text": "", "tool_calls": [call.clone()]}))] });
+        assert_eq!(m.activity("a"), Activity::Tool(call));
+        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(2, "tool_result", json!({"tool_call_id": "c1", "content": "ok"}))] });
+        assert_eq!(m.activity("a"), Activity::Waiting, "after the result the next model call starts");
+        m.apply(DaemonToTui::BotStatusChanged { bot_id: "a".into(), status: BotStatus::Idle });
+        assert!(!m.running_since.contains_key("a"));
     }
 
     #[test]
