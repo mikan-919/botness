@@ -27,8 +27,14 @@ pub const USAGE: &str = "usage: botness run --headless [--ephemeral] (--prompt <
   --quiet                 do not stream model output to stderr
   --no-supersede          A/B: keep superseded tool output in the context
   --edit-mode <mode>      A/B: anchor (default) | old_string
-  --bench-jsonl <file>    one task per line: {\"id\": .., \"prompt\": .., \"workspace\"?: .., \"image\"?: ..};
-                          prints one result line per task to stdout
+  --no-condense           A/B: no condense tool or [context] nudges; automatic compaction at 75% (the old behavior)
+  --context-window <n>    override the bot's context_window (tokens)
+  --as-root               with --ephemeral: run the bot's commands as root with Docker's default capabilities
+  --timeout <secs>        cancel the agent after this many seconds
+  --bench-jsonl <file>    one task per line: {\"id\": .., \"prompt\": .., \"workspace\"?: .., \"image\"?: ..,
+                          \"timeout_sec\"?: .., \"check\"?: <shell run as root in the container after the agent>,
+                          \"check_files\"?: <host dir copied to /tests before the check>, \"check_timeout_sec\"?: ..};
+                          prints one result line per task to stdout (\"passed\" is the check's exit status)
 exit: 0 done, 1 error or max_steps_per_wake reached, 2 stopped on a wait (--on-wait fail)";
 
 #[derive(Default)]
@@ -47,6 +53,13 @@ struct Opts {
     quiet: bool,
     no_supersede: bool,
     old_string: bool,
+    no_condense: bool,
+    context_window: Option<u64>,
+    as_root: bool,
+    timeout: Option<u64>,
+    check: Option<String>,
+    check_files: Option<PathBuf>,
+    check_timeout: Option<u64>,
 }
 
 pub async fn main(args: Vec<String>) -> Result<i32> {
@@ -59,6 +72,10 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             "--ephemeral" => o.ephemeral = true,
             "--quiet" => o.quiet = true,
             "--no-supersede" => o.no_supersede = true,
+            "--no-condense" => o.no_condense = true,
+            "--as-root" => o.as_root = true,
+            "--context-window" => o.context_window = Some(val()?.parse().context("--context-window")?),
+            "--timeout" => o.timeout = Some(val()?.parse().context("--timeout")?),
             "--edit-mode" => {
                 o.old_string = match val()?.as_str() {
                     "anchor" => false,
@@ -115,19 +132,29 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
                 model: o.model.clone(),
                 base_url: o.base_url.clone(),
                 trace: None,
+                timeout: t["timeout_sec"].as_f64().map(|s| s as u64).or(o.timeout),
+                check: t["check"].as_str().map(String::from),
+                check_files: t["check_files"].as_str().map(PathBuf::from),
+                check_timeout: t["check_timeout_sec"].as_f64().map(|s| s as u64),
                 ..o
             };
-            let (code, text) = match run_one(&task_opts, tracer.clone()).await {
+            let started = std::time::Instant::now();
+            let (code, text, check) = match run_one(&task_opts, tracer.clone()).await {
                 Ok(r) => r,
-                Err(e) => (1, format!("error: {e:#}")),
+                Err(e) => (1, format!("error: {e:#}"), None),
             };
-            println!("{}", json!({"id": id, "exit_code": code, "final": text}));
+            let mut line = json!({"id": id, "exit_code": code, "final": text, "seconds": started.elapsed().as_secs()});
+            if let Some((passed, out)) = check {
+                line["passed"] = json!(passed);
+                line["check_output"] = json!(out);
+            }
+            println!("{line}");
             worst = worst.max(code);
         }
         return Ok(worst);
     }
     match run_one(&o, tracer).await {
-        Ok((code, text)) => {
+        Ok((code, text, _)) => {
             println!("{text}");
             Ok(code)
         }
@@ -138,7 +165,8 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
     }
 }
 
-async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)> {
+/// 戻り値は (終了コード, 最後の返答, check の (成否, 出力の末尾))
+async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, Option<(bool, String)>)> {
     let prompt = o.prompt.clone().context("--prompt is required")?;
     let home = Home::default_location();
     let mut cfg = config::load_bot(&home, o.bot.as_deref()).map_err(anyhow::Error::msg)?;
@@ -150,6 +178,9 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
     }
     if let Some(s) = o.max_steps {
         cfg.max_steps_per_wake = s;
+    }
+    if let Some(w) = o.context_window {
+        cfg.context_window = w;
     }
     if let Some(u) = &o.base_url {
         cfg.provider.base_url = Some(u.clone());
@@ -173,6 +204,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
                 artifacts: t.join("artifacts"),
                 runner_path,
                 ephemeral: true,
+                as_root: o.as_root,
             };
             (Store::open(&t.join("botness.db"))?, spec)
         }
@@ -191,6 +223,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
                 artifacts: home.artifacts(),
                 runner_path,
                 ephemeral: false,
+                as_root: false,
             };
             (Store::open(&home.db())?, spec)
         }
@@ -223,7 +256,11 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
             shared_task: Mutex::new(None),
             task_summary: Mutex::new(None),
             nudged: Mutex::new(0),
-            opts: RunOpts { supersede: !o.no_supersede, edit_mode: if o.old_string { EditMode::OldString } else { EditMode::Anchor } },
+            opts: RunOpts {
+                supersede: !o.no_supersede,
+                edit_mode: if o.old_string { EditMode::OldString } else { EditMode::Anchor },
+                condense: !o.no_condense,
+            },
         };
         let engine = Engine {
             home: home.clone(),
@@ -243,16 +280,30 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
                 }
             });
         }
+        if let Some(secs) = o.timeout {
+            let c = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+                eprintln!("\nbotness: timed out after {secs}s");
+                c.cancel();
+            });
+        }
         let end = engine.wake(&rt, Mode::Normal, o.on_wait.unwrap_or(OnWait::AutoApprove), &cancel).await;
         if !o.quiet {
             eprintln!();
         }
-        Ok::<_, anyhow::Error>(match end? {
+        let (code, text) = match end? {
             WakeEnd::Done(text) => (0, text),
             WakeEnd::Fuse => (1, format!("max_steps_per_wake ({}) reached", cfg.max_steps_per_wake)),
             WakeEnd::WaitFail | WakeEnd::Waiting => (2, "stopped: waiting for a human decision (--on-wait fail)".into()),
-            WakeEnd::Cancelled => (1, "cancelled".into()),
-        })
+            WakeEnd::Cancelled => (1, "cancelled or timed out".into()),
+        };
+        // 途中で止まっても、そこまでの状態を採点する
+        let check = match &o.check {
+            Some(cmd) => Some(run_check(&spec.name, cmd, o.check_files.as_deref(), o.check_timeout.unwrap_or(900)).await),
+            None => None,
+        };
+        Ok::<_, anyhow::Error>((code, text, check))
     }
     .await;
 
@@ -264,4 +315,27 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
         }
     }
     result
+}
+
+/// 採点: check_files を /tests に入れ、check を root でコンテナ内で実行する。成否は終了コード
+async fn run_check(container: &str, cmd: &str, files: Option<&std::path::Path>, timeout_secs: u64) -> (bool, String) {
+    let docker = |args: Vec<String>| async move { tokio::process::Command::new("docker").args(&args).output().await };
+    if let Some(dir) = files {
+        let _ = docker(vec!["exec".into(), container.into(), "mkdir".into(), "-p".into(), "/tests".into()]).await;
+        match docker(vec!["cp".into(), format!("{}/.", dir.display()), format!("{container}:/tests")]).await {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => return (false, format!("docker cp: {}", String::from_utf8_lossy(&out.stderr))),
+            Err(e) => return (false, format!("docker cp: {e}")),
+        }
+    }
+    let run = docker(vec!["exec".into(), "-u".into(), "0".into(), container.into(), "bash".into(), "-c".into(), cmd.into()]);
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run).await {
+        Ok(Ok(out)) => {
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let tail: String = text.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+            (out.status.success(), tail)
+        }
+        Ok(Err(e)) => (false, format!("docker exec: {e}")),
+        Err(_) => (false, format!("check timed out after {timeout_secs}s")),
+    }
 }

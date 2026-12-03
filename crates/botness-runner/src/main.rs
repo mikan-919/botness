@@ -60,8 +60,10 @@ fn env_u32(k: &str) -> u32 {
 fn main() {
     let host_uid = env_u32("BOTNESS_HOST_UID");
     let host_gid = env_u32("BOTNESS_HOST_GID");
-    let exec_uid = if host_uid == 10002 { 10003 } else { 10002 };
-    let ids = Ids { host_gid, exec_uid };
+    // ベンチマーク用の使い捨てコンテナ（BOTNESS_EXEC_ROOT=1）では、タスクが root を前提にするので root で実行する
+    let root = std::env::var("BOTNESS_EXEC_ROOT").as_deref() == Ok("1");
+    let exec_uid = if root { 0 } else if host_uid == 10002 { 10003 } else { 10002 };
+    let ids = Ids { host_gid: if root { 0 } else { host_gid }, exec_uid };
     unsafe { libc::umask(0o002) };
 
     // /workspace は EXEC_UID:HOST_GID 2775。HOME はその下に置く
@@ -271,6 +273,7 @@ fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: b
         .stderr(Stdio::piped())
         .env_remove("BOTNESS_HOST_UID")
         .env_remove("BOTNESS_HOST_GID")
+        .env_remove("BOTNESS_EXEC_ROOT")
         .env("HOME", format!("{WORKSPACE}/.botness-home"))
         .env("USER", "bot")
         // 所有者の異なるリポジトリで git が dubious ownership を出さないようにする

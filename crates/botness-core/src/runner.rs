@@ -234,6 +234,8 @@ pub struct ContainerSpec {
     pub runner_path: PathBuf,
     /// true なら --rm 付きの使い捨て
     pub ephemeral: bool,
+    /// ベンチマーク用: Docker の既定の権限で起動し、Bot のコマンドを root で実行する
+    pub as_root: bool,
 }
 
 impl ContainerSpec {
@@ -323,17 +325,16 @@ pub async fn ensure_container(spec: &ContainerSpec) -> Result<(String, RunnerCli
             if spec.ephemeral {
                 args.push("--rm".into());
             }
+            if !spec.as_root {
+                args.extend(["--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=KILL"].map(String::from));
+            } else {
+                args.extend(["-e", "BOTNESS_EXEC_ROOT=1"].map(String::from));
+            }
             args.extend(
                 [
                     "--init",
                     "--user",
                     "0:0",
-                    "--cap-drop=ALL",
-                    "--cap-add=SETUID",
-                    "--cap-add=SETGID",
-                    "--cap-add=CHOWN",
-                    "--cap-add=DAC_OVERRIDE",
-                    "--cap-add=KILL",
                     "--label",
                     "botness=1",
                     "--entrypoint",

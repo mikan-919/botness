@@ -47,11 +47,13 @@ pub enum EditMode {
 pub struct RunOpts {
     pub supersede: bool,
     pub edit_mode: EditMode,
+    /// false で condense と促す注記を止め、自動の Compaction を 75% で動かす（condense を入れる前の動き）
+    pub condense: bool,
 }
 
 impl Default for RunOpts {
     fn default() -> Self {
-        RunOpts { supersede: true, edit_mode: EditMode::Anchor }
+        RunOpts { supersede: true, edit_mode: EditMode::Anchor, condense: true }
     }
 }
 
@@ -276,7 +278,7 @@ impl Engine {
             let window = bot.cfg.context_window as f64;
             let level = NUDGE_LEVELS.iter().filter(|l| est >= window * **l).count();
             let prev = *bot.nudged.lock().unwrap();
-            if level > prev && mode == Mode::Normal {
+            if level > prev && mode == Mode::Normal && bot.opts.condense {
                 let text = format!(
                     "[context] Your context is about {}k of {}k tokens ({}%). Condense finished or stale turns with `condense` now; at {}% the oldest turns are summarized automatically.",
                     (est / 1000.0).round(),
@@ -291,7 +293,7 @@ impl Engine {
             if level > prev || last_usage.is_some() {
                 *bot.nudged.lock().unwrap() = level;
             }
-            if est >= window * COMPACT_RATIO {
+            if est >= window * if bot.opts.condense { COMPACT_RATIO } else { 0.75 } {
                 self.compact(bot, turn - 1, cancel).await?;
             }
             if let (Some(t), Some(s)) = (&self.tracer, stats.take()) {
@@ -560,7 +562,7 @@ impl Engine {
         let proj = context::project(&entries);
         let key = format!("{id}:llm:{turn}");
         self.store.with(|db| db.begin_task(&key, id, entries.last().map_or(0, |e| e.seq), None, None, "llm_call", "safe"))?;
-        let system = prefix::system_prompt(&self.home, id, &bot.cfg.name);
+        let system = prefix::system_prompt(&self.home, id, &bot.cfg.name, bot.opts.condense);
         let defs = tools::defs(tool_mode(mode), bot);
         // shared task の作業中に、ツールを呼ばずに止まって確認を受けたところ。言葉だけで返す手を塞いで、ツールを必ず呼ばせる
         // （「次は push します」と予告して止まり続けるモデルがいる。諦めるときは finish_task に BLOCKED: で書く）
@@ -619,6 +621,7 @@ impl Engine {
             ok: true,
             model: bot.cfg.model_id.clone(),
             supersede: bot.opts.supersede,
+            condense: bot.opts.condense,
             edit_mode: if bot.opts.edit_mode == EditMode::OldString { "old_string" } else { "anchor" },
         };
         Ok((r.usage, proj.chars, stats))

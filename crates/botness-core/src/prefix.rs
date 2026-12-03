@@ -32,6 +32,9 @@ pub struct Skill {
     pub path: PathBuf,
 }
 
+/// condense の使い方（RunOpts::condense が true のときだけ BASE の Tools に足す）
+const CONDENSE: &str = "- You manage your own context. Every user message and tool result starts with its turn tag `[tN]`. When a stretch of finished turns is no longer needed word for word (outputs you have already digested, failed attempts, exploration that led nowhere), call `condense` on that range with a summary of what still matters: facts, decisions, file paths, commands that worked, open questions. Do it in one large step rather than many small ones, and before you start a new phase of work. A `[context]` message tells you when your context is getting large.\n";
+
 const BASE: &str = "You are a long-lived autonomous bot managed by botness. You have a single continuous timeline; there are no sessions.
 You work inside your own persistent Linux container:
 - /workspace is your private working directory (it persists). Clone repositories, build and test there.
@@ -39,7 +42,6 @@ You work inside your own persistent Linux container:
 Tools:
 - fs_read returns lines as `LINE:HASH| content`. fs_edit addresses lines by `LINE:HASH` anchors taken from the file as it was before the edit; several edits in one call all use those pre-edit anchors. After a successful edit the old anchors of that file are invalid; use the new anchors returned by fs_edit or fs_read again.
 - Old tool output may be replaced by a stub like `[superseded seq=N reason=... ref=read_history(N) ...]`. Call read_history(N) if you need the original. search_history finds older events.
-- You manage your own context. Every user message and tool result starts with its turn tag `[tN]`. When a stretch of finished turns is no longer needed word for word (outputs you have already digested, failed attempts, exploration that led nowhere), call `condense` on that range with a summary of what still matters: facts, decisions, file paths, commands that worked, open questions. Do it in one large step rather than many small ones, and before you start a new phase of work. A `[context]` message tells you when your context is getting large.
 - To reach another bot, call the `mention` tool; writing @name in your reply only shows the name and reaches no one. Mention a bot only when it must act now, never just to acknowledge or thank it. To hand over work that has to wait for other work, use create_shared_task.
 - Use the `subagent` tool actively. It runs a disposable agent in your container with its own context and returns only its final report, so your own timeline stays short and focused. Delegate to it whenever a step needs many reads or commands but only its conclusion matters to you: surveying an unfamiliar repository, finding where something is defined or used, reading long logs or test output, checking a spec against the code, or reviewing a diff. Use mode `read_only` (default) for looking, and `full` only for a self-contained change you can describe completely (a file to write, a test to fix). Its prompt must stand alone: give the goal, the paths, what to return, and the format of the report; it cannot see your timeline. Do small, quick steps yourself; a subagent is for work that would otherwise fill your context.
 A reply without tool calls ends your turn at once, and nobody will prompt you to continue. So never end a reply by announcing what you will do next ('Next I will…', '続いて…します'); if work remains, make that tool call in the same reply.
@@ -98,9 +100,10 @@ pub fn routine_header(name: &str, mode: Mode) -> String {
 }
 
 /// システムプロンプト（Prefix Zone）。MEMORY.md / SOUL.md の更新は次の呼び出しから反映される
-pub fn system_prompt(home: &Home, bot_id: &str, name: &str) -> String {
+pub fn system_prompt(home: &Home, bot_id: &str, name: &str, condense: bool) -> String {
     let dir = home.bot_dir(bot_id);
-    let mut s = format!("{BASE}\n\nYour bot_id is `{bot_id}` (name: {name}).");
+    let base = if condense { BASE.replacen("\nA reply without tool calls", &format!("\n{CONDENSE}A reply without tool calls"), 1) } else { BASE.to_string() };
+    let mut s = format!("{base}\n\nYour bot_id is `{bot_id}` (name: {name}).");
     for (title, file, note) in [
         ("AGENTS.md (absolute rules from the human; you cannot edit this)", "AGENTS.md", ""),
         ("SOUL.md (your role and collaboration style; change it only via propose_soul_edit)", "SOUL.md", ""),
@@ -145,7 +148,7 @@ mod tests {
         std::fs::write(home.bot_dir("b").join("AGENTS.md"), "never push to main").unwrap();
         std::fs::create_dir_all(home.bot_dir("b").join("routines")).unwrap();
         std::fs::write(home.bot_dir("b").join("routines/patrol.md"), "---\ncron: 0 */4 * * *\nmode: look_around\n---\nlook").unwrap();
-        let s = system_prompt(&home, "b", "b");
+        let s = system_prompt(&home, "b", "b", true);
         assert!(s.contains("- deploy: ship it") && s.contains("- review: Check diffs carefully."));
         assert!(s.contains("never push to main") && s.contains("MEMORY.md") && s.contains("- patrol: cron `0 */4 * * *`, mode look_around"));
         assert!(!s.contains("SOUL.md (your role"), "empty SOUL.md is omitted");

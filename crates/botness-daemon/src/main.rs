@@ -259,6 +259,7 @@ impl Daemon {
             artifacts: self.home.artifacts(),
             runner_path: self.runner_path.clone(),
             ephemeral: false,
+            as_root: false,
         }
     }
 

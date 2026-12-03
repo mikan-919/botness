@@ -163,6 +163,7 @@ pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
     let mut v: Vec<ToolDef> = tool_names(mode)
         .iter()
         .filter_map(|n| match *n {
+            "condense" if !bot.opts.condense => None,
             "fs_edit" if old => Some(def(
                 "fs_edit",
                 "Replace an exact string in a file. old_string must match exactly once unless replace_all is true. Include enough surrounding lines to make it unique.",
@@ -183,7 +184,7 @@ pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
 }
 
 pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
-    tool_names(mode).contains(&name) || (mode == ToolMode::Normal && bot.mcp.has(name))
+    (tool_names(mode).contains(&name) && (name != "condense" || bot.opts.condense)) || (mode == ToolMode::Normal && bot.mcp.has(name))
 }
 
 pub fn replay_policy(name: &str) -> &'static str {
