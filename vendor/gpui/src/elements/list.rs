@@ -71,7 +71,14 @@ struct StateInner {
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
     measuring_behavior: ListMeasuringBehavior,
+    /// botness: マウスホイール（行単位）のスクロールを数フレームかけて動かす
+    smooth: bool,
+    /// まだ動かしていないスクロール量（正で上へ戻る、ホイールの delta と同じ向き）
+    smooth_pending: Pixels,
 }
+
+/// 1 フレームで残りのスクロール量のうち動かす割合
+const SMOOTH_STEP: f32 = 0.25;
 
 /// Whether the list is scrolling from top to bottom or bottom to top.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,9 +232,17 @@ impl ListState {
             reset: false,
             scrollbar_drag_start_height: None,
             measuring_behavior: ListMeasuringBehavior::default(),
+            smooth: false,
+            smooth_pending: px(0.),
         })));
         this.splice(0..0, item_count);
         this
+    }
+
+    /// botness: マウスホイールのスクロールをなめらかにする（トラックパッドの画素単位のスクロールはそのまま）
+    pub fn smooth_scroll(self) -> Self {
+        self.0.borrow_mut().smooth = true;
+        self
     }
 
     /// Set the list to measure all items in the list in the first layout phase.
@@ -248,6 +263,7 @@ impl ListState {
             state.measuring_behavior.reset();
             state.logical_scroll_top = None;
             state.scrollbar_drag_start_height = None;
+            state.smooth_pending = px(0.);
             state.items.summary().count
         };
 
@@ -354,6 +370,7 @@ impl ListState {
         }
 
         state.logical_scroll_top = Some(scroll_top);
+        state.smooth_pending = px(0.);
     }
 
     /// Scroll the list to the given item, such that the item is fully visible.
@@ -436,6 +453,7 @@ impl ListState {
 
     /// Set the offset from the scrollbar
     pub fn set_offset_from_scrollbar(&self, point: Point<Pixels>) {
+        self.0.borrow_mut().smooth_pending = px(0.);
         self.0.borrow_mut().set_offset_from_scrollbar(point);
     }
 
@@ -1077,9 +1095,32 @@ impl Element for List {
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
+        // botness: 残っているホイールのスクロールを、このフレームの分だけ動かす
+        {
+            let state = &mut *self.state.0.borrow_mut();
+            let pending = state.smooth_pending;
+            if pending != px(0.) {
+                let step = if pending.abs() < px(1.) { pending } else { pending * SMOOTH_STEP };
+                state.smooth_pending = pending - step;
+                state.scroll(&scroll_top, height, point(px(0.), step), current_view, window, cx);
+                window.request_animation_frame();
+            }
+        }
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+                let mut state = list_state.0.borrow_mut();
+                if state.smooth && matches!(event.delta, ScrollDelta::Lines(_)) {
+                    // 逆向きに回したら残りを捨てて、すぐ向きを変える
+                    let add = event.delta.pixel_delta(px(20.)).y;
+                    if add.signum() != state.smooth_pending.signum() {
+                        state.smooth_pending = px(0.);
+                    }
+                    state.smooth_pending += add;
+                    window.refresh();
+                    return;
+                }
+                drop(state);
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(

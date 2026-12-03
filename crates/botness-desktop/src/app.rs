@@ -326,7 +326,7 @@ impl BotnessApp {
         BotnessApp {
             model: Model::new(),
             cmd,
-            list: ListState::new(0, ListAlignment::Bottom, px(2000.)),
+            list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
             rows: vec![],
             prompt,
             action_input,
