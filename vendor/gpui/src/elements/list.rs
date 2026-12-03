@@ -75,10 +75,12 @@ struct StateInner {
     smooth: bool,
     /// まだ動かしていないスクロール量（正で上へ戻る、ホイールの delta と同じ向き）
     smooth_pending: Pixels,
+    /// 前にスクロールを進めたフレームの時刻（フレームの間隔によらず同じ速さで近づけるため）
+    smooth_last: Option<std::time::Instant>,
 }
 
-/// 1 フレームで残りのスクロール量のうち動かす割合
-const SMOOTH_STEP: f32 = 0.25;
+/// 60fps の 1 フレームで、残りのスクロール量のうち動かす割合（LERP の係数）。小さいほど長く尾を引く
+const SMOOTH_STEP: f32 = 0.12;
 
 /// Whether the list is scrolling from top to bottom or bottom to top.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,6 +236,7 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             smooth: false,
             smooth_pending: px(0.),
+            smooth_last: None,
         })));
         this.splice(0..0, item_count);
         this
@@ -1100,8 +1103,13 @@ impl Element for List {
             let state = &mut *self.state.0.borrow_mut();
             let pending = state.smooth_pending;
             if pending != px(0.) {
-                let step = if pending.abs() < px(1.) { pending } else { pending * SMOOTH_STEP };
+                // 前のフレームからの経過時間で係数を補正する（60fps で SMOOTH_STEP、120fps ならその半分ほど）
+                let now = std::time::Instant::now();
+                let frames = state.smooth_last.map_or(1., |t| (now - t).as_secs_f32().min(0.1) * 60.);
+                let k = 1. - (1. - SMOOTH_STEP).powf(frames);
+                let step = if pending.abs() < px(0.5) { pending } else { pending * k };
                 state.smooth_pending = pending - step;
+                state.smooth_last = (state.smooth_pending != px(0.)).then_some(now);
                 state.scroll(&scroll_top, height, point(px(0.), step), current_view, window, cx);
                 window.request_animation_frame();
             }
@@ -1113,8 +1121,10 @@ impl Element for List {
                 if state.smooth && matches!(event.delta, ScrollDelta::Lines(_)) {
                     // 逆向きに回したら残りを捨てて、すぐ向きを変える
                     let add = event.delta.pixel_delta(px(20.)).y;
-                    if add.signum() != state.smooth_pending.signum() {
+                    if state.smooth_pending == px(0.) || add.signum() != state.smooth_pending.signum() {
                         state.smooth_pending = px(0.);
+                        // 止まっていたところからの 1 フレーム目は 60fps の 1 コマ分として動かす
+                        state.smooth_last = None;
                     }
                     state.smooth_pending += add;
                     window.refresh();
