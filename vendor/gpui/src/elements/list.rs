@@ -80,7 +80,7 @@ struct StateInner {
 }
 
 /// 60fps の 1 フレームで、残りのスクロール量のうち動かす割合（LERP の係数）。小さいほど長く尾を引く
-const SMOOTH_STEP: f32 = 0.12;
+const SMOOTH_STEP: f32 = 0.05;
 
 /// Whether the list is scrolling from top to bottom or bottom to top.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1101,7 +1101,13 @@ impl Element for List {
         // botness: 残っているホイールのスクロールを、このフレームの分だけ動かす
         {
             let state = &mut *self.state.0.borrow_mut();
-            let pending = state.smooth_pending;
+            // 端までの残りより多くは動かさない。端を目標にして減速しながら着くようにする
+            // （上限を付けないと、速いまま端で急に止まる）。正の量は上へ戻る向き
+            let top = state.scroll_top(&scroll_top);
+            let padding = state.last_padding.unwrap_or_default();
+            let max = (state.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+            let pending = state.smooth_pending.max(top - max).min(top);
+            state.smooth_pending = pending;
             if pending != px(0.) {
                 // 前のフレームからの経過時間で係数を補正する（60fps で SMOOTH_STEP、120fps ならその半分ほど）
                 let now = std::time::Instant::now();
