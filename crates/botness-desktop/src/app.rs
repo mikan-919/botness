@@ -1183,7 +1183,16 @@ impl BotnessApp {
         }));
         let id = b.bot_id.clone();
         let settings = tool("tb-settings", Icon::new(IconName::Settings), "Edit settings", self.settings.is_some())
-            .on_click(cx.listener(move |this, _, window, cx| this.open_settings(id.clone(), window, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // 設定を開いていればもう一度押して閉じる
+                if this.settings.is_some() {
+                    this.settings = None;
+                    this.saving = false;
+                    cx.notify();
+                } else {
+                    this.open_settings(id.clone(), window, cx)
+                }
+            }));
         Some(
             h_flex()
                 .gap_1()
@@ -2250,7 +2259,7 @@ impl BotnessApp {
             .child(
                 h_flex()
                     .px_8()
-                    .pt_6()
+                    .pt(px(SIDE_TOP))
                     .pb_4()
                     .gap_4()
                     .items_end()
@@ -2339,7 +2348,7 @@ impl BotnessApp {
             .child(
                 h_flex()
                     .px_8()
-                    .pt_6()
+                    .pt(px(SIDE_TOP))
                     .pb_4()
                     .gap_4()
                     .items_end()
