@@ -58,6 +58,8 @@ const STEPS_HEIGHT: f32 = 260.;
 const STEPS_FADE: f32 = 28.;
 /// 1 フレームで残りの距離のどれだけ進むか（0〜1。大きいほど速く追いつく）
 const STEPS_LERP: f32 = 0.18;
+/// 作業の枠をホイールで動かすときの LERP の係数（60fps の 1 フレームあたり）。タイムライン全体と同じ値
+const STEPS_WHEEL_STEP: f32 = 0.12;
 /// ストリーム出力のうち枠に入れておく末尾の行数
 const LIVE_KEEP_LINES: usize = 200;
 
@@ -77,6 +79,10 @@ pub struct StepsScroll {
     size: (usize, usize),
     /// 一番下へ送っている途中か。中身が増えた直後は寸法の計測が 1 フレーム遅れるので、数フレームは続ける
     follow: u8,
+    /// ホイールで回したうち、まだ動かしていない量（正で上へ戻る、スクロールの offset と同じ向き）
+    pending: f32,
+    /// 前に pending を進めたフレームの時刻
+    last: Option<std::time::Instant>,
 }
 
 pub struct Review {
@@ -1290,7 +1296,7 @@ impl BotnessApp {
         }
         let key = seqs.first().copied().unwrap_or(u64::MAX);
         let size = (items.len(), live_text.len());
-        let steps = (!items.is_empty()).then(|| self.steps_box(key, last, size, items, window));
+        let steps = (!items.is_empty()).then(|| self.steps_box(key, last, size, items, window, cx));
         let answer = answer.map(|t| div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &t, window, cx)));
         let body = v_flex().gap_1().children(steps).children(answer);
         Self::turn(seqs.first().copied(), div().text_xs().text_color(c(pal::FAINT)).child(bot), body).into_any_element()
@@ -1298,7 +1304,7 @@ impl BotnessApp {
 
     /// 上下がぼやける、高さに上限のある枠。中身の量（size）が変わったら一番下へ毎フレーム少しずつ近づける（LERP）。
     /// 変わっていない間は手でスクロールした位置を保つ（途中の項目を開いても下へ戻されない）
-    fn steps_box(&mut self, key: u64, last: bool, size: (usize, usize), items: Vec<AnyElement>, window: &mut Window) -> AnyElement {
+    fn steps_box(&mut self, key: u64, last: bool, size: (usize, usize), items: Vec<AnyElement>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // まだ手順の無いストリームの枠（key = MAX）に最初の手順が届くと key が番号に変わる。
         // 状態を引き継がないと、新しい枠として先頭から描き直されて表示が跳ぶ
         if last && key != u64::MAX && !self.steps_scroll.contains_key(&key) {
@@ -1310,7 +1316,7 @@ impl BotnessApp {
             // 初めて描く枠は、同じフレームのうちに一番下へ合わせる（先頭が一瞬見えてから跳ばないように）
             let handle = ScrollHandle::new();
             handle.scroll_to_bottom();
-            StepsScroll { handle, size, follow: 0 }
+            StepsScroll { handle, size, follow: 0, pending: 0., last: None }
         });
         // どちらも前のフレームで計測した値。actual は GPUI が範囲内に収めた、実際に見えている位置
         let target = f32::from(st.handle.max_offset().height);
@@ -1329,6 +1335,19 @@ impl BotnessApp {
                 target
             };
             st.handle.set_offset(point(px(0.), px(-next)));
+            st.pending = 0.;
+            window.request_animation_frame();
+        } else if st.pending != 0. {
+            // ホイールで回した分を LERP で動かす。端までの残りで切り詰めて、端にも減速しながら着く
+            let off = -actual;
+            let pending = st.pending.clamp(-target - off, -off);
+            let now = std::time::Instant::now();
+            let frames = st.last.map_or(1., |t| (now - t).as_secs_f32().min(0.1) * 60.);
+            let k = 1. - (1. - STEPS_WHEEL_STEP).powf(frames);
+            let step = if pending.abs() < 0.5 { pending } else { pending * k };
+            st.pending = pending - step;
+            st.last = (st.pending != 0.).then_some(now);
+            st.handle.set_offset(point(px(0.), px(off + step)));
             window.request_animation_frame();
         }
         let overflow = target > 0.5;
@@ -1350,20 +1369,31 @@ impl BotnessApp {
                     .max_h(px(STEPS_HEIGHT))
                     .overflow_y_scroll()
                     .track_scroll(&st.handle)
-                    .on_scroll_wheel({
-                        // 枠の中でまだ動ける向きなら、タイムライン全体には伝えない。枠の端に着いていたら全体を動かす
-                        let handle = st.handle.clone();
-                        move |ev: &ScrollWheelEvent, window, cx| {
-                            let dy = ev.delta.pixel_delta(window.line_height()).y;
-                            // この枠のスクロールは先に済んでいるので、動かす前の位置に戻して比べる
-                            let before = -(f32::from(handle.offset().y) - f32::from(dy));
-                            let max = f32::from(handle.max_offset().height);
-                            let dy = f32::from(dy);
-                            if (dy > 0. && before > 0.5) || (dy < 0. && before < max - 0.5) {
-                                cx.stop_propagation();
-                            }
+                    .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, window, cx| {
+                        let Some(st) = this.steps_scroll.get_mut(&key) else { return };
+                        let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
+                        // GPUI がこの枠を動かしたあと（範囲に収める前）に呼ばれるので、動かす前の位置に戻して比べる
+                        let before = f32::from(st.handle.offset().y) - dy;
+                        let max = f32::from(st.handle.max_offset().height);
+                        // まだ動かしていない分も足した行き先で、枠の中でまだ動ける向きかを見る
+                        let dest = before + st.pending;
+                        if !((dy > 0. && dest < -0.5) || (dy < 0. && dest > -max + 0.5)) {
+                            // 枠の端に着いている。タイムライン全体を動かす
+                            return;
                         }
-                    })
+                        cx.stop_propagation();
+                        if matches!(ev.delta, ScrollDelta::Lines(_)) {
+                            // マウスホイールは GPUI が一度に動かした分を戻し、LERP で動かす（トラックパッドはそのまま）
+                            st.handle.set_offset(point(px(0.), px(before)));
+                            if st.pending == 0. || st.pending.signum() != dy.signum() {
+                                st.pending = 0.;
+                                st.last = None;
+                            }
+                            st.pending += dy;
+                            st.follow = 0;
+                            cx.notify();
+                        }
+                    }))
                     .gap_1()
                     .children(items),
             )
