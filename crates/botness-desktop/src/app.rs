@@ -1131,23 +1131,23 @@ impl BotnessApp {
             BotStatus::Running => c(pal::TEXT),
             _ => c(pal::MUTED),
         };
+        // 右上の操作ボタンと同じ高さ・同じ段に 1 行で並べる
         h_flex()
             .px_8()
             .pl(px(32. + GUTTER))
-            .pt_8()
-            .pb_5()
-            .gap_4()
-            .items_end()
+            .pt(px(TOOLBAR_TOP))
+            .pb(px(TOOLBAR_TOP))
             .border_b_1()
             .border_color(c(pal::LINE))
             .child(
-                v_flex().flex_1().gap_1().child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(b.bot_id.clone())).child(
-                    h_flex()
-                        .gap_3()
-                        .text_sm()
-                        .child(div().text_color(status_color).child(status_word(b.status)))
-                        .child(div().text_color(c(pal::FAINT)).child(b.model_id.clone())),
-                ),
+                h_flex()
+                    .h(px(30.))
+                    .gap_3()
+                    .items_center()
+                    .min_w_0()
+                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(b.bot_id.clone()))
+                    .child(div().text_sm().text_color(status_color).child(status_word(b.status)))
+                    .child(div().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(b.model_id.clone())),
             )
     }
 
