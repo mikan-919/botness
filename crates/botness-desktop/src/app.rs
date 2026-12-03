@@ -1131,14 +1131,11 @@ impl BotnessApp {
             BotStatus::Running => c(pal::TEXT),
             _ => c(pal::MUTED),
         };
-        // 右上の操作ボタンと同じ高さ・同じ段に 1 行で並べる
+        // 右上の操作ボタンと同じ高さ・同じ段に 1 行で並べ、会話の列の左端に寄せる（右のボタンと同じ余白）
         h_flex()
-            .px_8()
-            .pl(px(32. + GUTTER))
+            .px(px(WS_MARGIN))
             .pt(px(TOOLBAR_TOP))
             .pb(px(TOOLBAR_TOP))
-            .border_b_1()
-            .border_color(c(pal::LINE))
             .child(
                 h_flex()
                     .h(px(30.))
@@ -2414,7 +2411,7 @@ impl Render for BotnessApp {
                     .collect();
                 let convo = v_flex()
                     .size_full()
-                    .child(centered(self.render_header()))
+                    .child(self.render_header())
                     .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
                     .child(centered(v_flex().children(decisions)))
                     .when(sel.is_some(), |d| {
