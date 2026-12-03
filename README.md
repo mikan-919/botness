@@ -314,6 +314,12 @@ context_window = 200000
 docker_image = "ubuntu:24.04"
 max_steps_per_wake = 150
 
+[defaults.routines]                    # [defaults] には bot.toml の項目を何でも書ける
+memory_upkeep_enabled = true
+
+[profiles.web]                         # bot.toml の extends = "web" で受け継ぐ設定の束
+docker_image = "node:22-bookworm"
+
 [providers.openai_main]
 kind = "openai_compat"                 # "openai_compat" | "anthropic" | "gemini"
 base_url = "https://api.openai.com/v1"
@@ -334,6 +340,7 @@ API キーが見つからない場合は認証ヘッダを付けずに送りま�
 
 ```toml
 name = "coder"
+extends = "web"                  # 省略可。config.toml の [profiles.web] を受け継ぐ
 model_provider = "openai_main"   # 省略時は config.toml の [defaults]
 model_id = "gpt-5"
 context_window = 200000
@@ -356,7 +363,7 @@ allow = ["mcp__github__get_*", "mcp__github__list_*"]
 deny = []                        # 名前が一致したツールは常に拒否（組み込みツールにも効く）
 ```
 
-値の優先順位は、コマンドラインの引数、`bot.toml`、`config.toml` の `[defaults]`、組み込みの既定値の順です。
+値の優先順位は、コマンドラインの引数、`bot.toml`、`extends` で指定した `config.toml` の `[profiles.<名前>]`、`config.toml` の `[defaults]`、組み込みの既定値の順です。表（`[routines]` や `[approval]`）は項目ごとに重なり、配列（`allow` など）は丸ごと置き換わります。`name` は既定から受け継ぎません。
 
 | 項目 | 既定値 | 説明 |
 | --- | --- | --- |

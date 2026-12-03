@@ -110,18 +110,13 @@ pub struct Provider {
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
-pub struct Defaults {
-    pub model_provider: Option<String>,
-    pub model_id: Option<String>,
-    pub context_window: Option<u64>,
-    pub docker_image: Option<String>,
-    pub max_steps_per_wake: Option<usize>,
-}
-
-#[derive(Debug, Default, Clone, Deserialize)]
 pub struct GlobalConfig {
+    /// 全 Bot の既定。bot.toml と同じ形で書く（[defaults.routines] なども可）
     #[serde(default)]
-    pub defaults: Defaults,
+    pub defaults: toml::Table,
+    /// 名前付きの設定の束。bot.toml の `extends = "<名前>"` で受け継ぐ。[defaults] の上、bot.toml の下に重なる
+    #[serde(default)]
+    pub profiles: HashMap<String, toml::Table>,
     #[serde(default)]
     pub providers: HashMap<String, Provider>,
     /// botness-runner（musl 静的バイナリ）の場所。省略時は実行ファイルと同じディレクトリ
@@ -213,17 +208,23 @@ pub fn load_global(home: &Home) -> Result<GlobalConfig, String> {
 /// bot_id が None なら bot.toml を使わずに config.toml だけで組み立てる（ヘッドレス実行用）
 pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> {
     let g = load_global(home)?;
-    let bot: BotToml = match bot_id {
-        Some(id) => {
-            if !valid_bot_id(id) {
-                return Err(format!("bad bot_id `{id}`: only [a-z0-9_-] allowed"));
-            }
-            read_toml(&home.bot_dir(id).join("bot.toml"), true)?
+    // [defaults] → [profiles.<extends>] → bot.toml の順に重ねる
+    let mut merged = g.defaults.clone();
+    merged.remove("name");
+    if let Some(id) = bot_id {
+        if !valid_bot_id(id) {
+            return Err(format!("bad bot_id `{id}`: only [a-z0-9_-] allowed"));
         }
-        None => BotToml::default(),
-    };
-    let d = &g.defaults;
-    let provider_name = bot.model_provider.or(d.model_provider.clone());
+        let mut own: toml::Table = read_toml(&home.bot_dir(id).join("bot.toml"), true)?;
+        if let Some(p) = own.remove("extends") {
+            let p = p.as_str().ok_or("bot.toml: extends must be a string")?;
+            let profile = g.profiles.get(p).ok_or_else(|| format!("profile `{p}` not defined in config.toml"))?;
+            merge(&mut merged, profile.clone());
+        }
+        merge(&mut merged, own);
+    }
+    let bot: BotToml = merged.try_into().map_err(|e| format!("bot config: {e}"))?;
+    let provider_name = bot.model_provider;
     let provider = match &provider_name {
         Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
         None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, max_tokens: None, confirm_stop: false, requests_per_minute: None },
@@ -237,13 +238,25 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         bot_id: id,
         provider_name: provider_name.unwrap_or_else(|| "default".into()),
         provider,
-        model_id: bot.model_id.or(d.model_id.clone()).unwrap_or_else(|| "gpt-5".into()),
-        context_window: bot.context_window.or(d.context_window).unwrap_or(200_000),
-        docker_image: bot.docker_image.or(d.docker_image.clone()).unwrap_or_else(|| "ubuntu:24.04".into()),
-        max_steps_per_wake: bot.max_steps_per_wake.or(d.max_steps_per_wake).unwrap_or(150),
+        model_id: bot.model_id.unwrap_or_else(|| "gpt-5".into()),
+        context_window: bot.context_window.unwrap_or(200_000),
+        docker_image: bot.docker_image.unwrap_or_else(|| "ubuntu:24.04".into()),
+        max_steps_per_wake: bot.max_steps_per_wake.unwrap_or(150),
         routines: bot.routines,
         approval: bot.approval,
     })
+}
+
+/// over で base を上書きする。テーブルは中身ごとに重ね、それ以外（配列も）は丸ごと置き換える
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
 }
 
 /// `.env`（KEY=VALUE 行）とプロセス環境変数。プロセス側が優先
@@ -327,6 +340,8 @@ mod tests {
         std::fs::write(
             home.config_toml(),
             "[defaults]\nmodel_provider = \"a\"\nmodel_id = \"m1\"\ndocker_image = \"img\"\n\
+             [defaults.routines]\nmemory_upkeep_enabled = true\nlook_around_cron = \"0 1 * * *\"\n\
+             [profiles.web]\ndocker_image = \"node\"\n[profiles.web.approval]\nallow = [\"mcp__w__*\"]\n\
              [providers.a]\nkind = \"openai_compat\"\nbase_url = \"http://a/v1\"\n\
              [providers.b]\nkind = \"anthropic\"\napi_key_env = \"K\"\n",
         )
@@ -341,7 +356,18 @@ mod tests {
         let c = load_bot(&home, Some("coder")).unwrap();
         assert_eq!((c.model_id.as_str(), c.docker_image.as_str(), c.provider.kind.as_str()), ("m2", "img", "anthropic"));
         assert!(c.routines.look_around_enabled);
+        // [routines] は丸ごとではなく項目ごとに既定と重なる
+        assert!(c.routines.memory_upkeep_enabled);
+        assert_eq!(c.routines.look_around_cron.as_deref(), Some("0 1 * * *"));
         assert_eq!(c.approval.mcp_default, "ask");
+        std::fs::create_dir_all(home.bot_dir("web1")).unwrap();
+        std::fs::write(home.bot_dir("web1").join("bot.toml"), "extends = \"web\"\nmodel_id = \"m3\"\n").unwrap();
+        let w = load_bot(&home, Some("web1")).unwrap();
+        assert_eq!((w.model_id.as_str(), w.docker_image.as_str(), w.name.as_str()), ("m3", "node", "web1"));
+        assert_eq!(w.approval.allow, vec!["mcp__w__*"]);
+        std::fs::write(home.bot_dir("web1").join("bot.toml"), "extends = \"nope\"\n").unwrap();
+        assert!(load_bot(&home, Some("web1")).is_err());
+        std::fs::remove_dir_all(home.bot_dir("web1")).unwrap();
         assert_eq!(load_bot(&home, None).unwrap().model_id, "m1");
         assert!(load_bot(&home, Some("missing")).is_err());
         assert!(load_bot(&home, Some("Bad/id")).is_err());

@@ -88,7 +88,7 @@ pub fn read(doc: &DocumentMut, f: &Field) -> String {
     }
 }
 
-/// 空文字は項目を消す（config.toml の既定に戻す）
+/// 空文字は項目を消す（config.toml の既定に戻す）。Bool は false も書く（既定が true でも切れるように）
 pub fn write(doc: &mut DocumentMut, f: &Field, v: &str) -> Result<(), String> {
     let v = v.trim();
     let (table, key) = split(f.path);
@@ -102,7 +102,7 @@ pub fn write(doc: &mut DocumentMut, f: &Field, v: &str) -> Result<(), String> {
         None => doc.as_table_mut(),
     };
     let off = match f.kind {
-        Kind::Bool => v != "true",
+        Kind::Bool => false,
         _ => v.is_empty(),
     };
     if off {
@@ -111,7 +111,7 @@ pub fn write(doc: &mut DocumentMut, f: &Field, v: &str) -> Result<(), String> {
     }
     let item = match f.kind {
         Kind::Text | Kind::Choice(_) => value(v),
-        Kind::Bool => value(true),
+        Kind::Bool => value(v == "true"),
         Kind::Int => value(v.parse::<i64>().ok().filter(|n| *n > 0).ok_or_else(|| format!("{} must be a positive whole number", f.label))?),
         Kind::List => value(v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Array>()),
     };
@@ -121,10 +121,13 @@ pub fn write(doc: &mut DocumentMut, f: &Field, v: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 元の TOML にフォームの値を重ねる
+/// 元の TOML にフォームの値を重ねる。変えていない項目は書かない（[defaults] や extends の値を受け継いだままにする）
 pub fn apply(toml: &str, values: &[(&'static Field, String)]) -> Result<String, String> {
     let mut doc: DocumentMut = toml.parse().map_err(|e| format!("bot.toml: {e}"))?;
     for (f, v) in values {
+        if read(&doc, f) == v.trim() {
+            continue;
+        }
         write(&mut doc, f, v)?;
     }
     Ok(doc.to_string())
@@ -153,9 +156,15 @@ mod tests {
                 (field("context_window"), "100000".into()),
                 (field("routines.look_around_enabled"), "true".into()),
                 (field("approval.allow"), "mcp__a__*, mcp__b__get".into()),
+                // 変えていない項目は書かない
+                (field("routines.memory_upkeep_enabled"), "false".into()),
+                (field("approval.mcp_default"), "ask".into()),
             ],
         )
         .unwrap();
+        assert!(!out.contains("memory_upkeep_enabled") && !out.contains("mcp_default"), "{out}");
+        let off = apply(&out, &[(field("routines.look_around_enabled"), "false".into())]).unwrap();
+        assert!(off.contains("look_around_enabled = false"), "{off}");
         assert!(out.starts_with("# coder\n"), "{out}");
         assert!(!out.contains("model_id") && out.contains("context_window = 100000") && out.contains("prompt = \"hi\""), "{out}");
         let doc: DocumentMut = out.parse().unwrap();
