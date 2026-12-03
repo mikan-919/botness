@@ -1,6 +1,7 @@
 //! botness-desktop: botnessd に接続する GPUI 製のデスクトップクライアント。
 
 mod app;
+mod assets;
 mod bridge;
 mod model;
 mod settings;
@@ -54,7 +55,7 @@ fn apply_theme(cx: &mut App) {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let (cmd, events) = bridge::start();
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             log::warn!("could not load the bundled fonts: {e:#}");
         }

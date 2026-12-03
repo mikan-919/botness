@@ -13,6 +13,8 @@ use gpui::*;
 use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::text::{TextView, TextViewStyle};
+use gpui_component::{Icon, IconName};
+use crate::assets::Ico;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -234,6 +236,30 @@ fn split_context(text: &str, context_len: Option<u64>) -> (Option<String>, Strin
     };
     let ctx = text[..at].trim_start_matches("[shared_context updates]\n").trim_end().to_string();
     (Some(ctx), text[at..].to_string())
+}
+
+/// 行の頭に置く小さいアイコン（Lucide、文字と同じ高さ）
+fn ico(i: impl Into<Icon>, color: Hsla) -> Icon {
+    Icon::new(i).size_3p5().text_color(color)
+}
+
+/// ツールの種類ごとのアイコン
+fn tool_icon(name: &str) -> Icon {
+    match name {
+        "bash" => IconName::SquareTerminal.into(),
+        "fs_read" | "expand" => Ico::FileText.into(),
+        "fs_write" | "fs_edit" | "apply" => Ico::FilePen.into(),
+        "load_skill" => IconName::BookOpen.into(),
+        "search_history" | "read_history" => IconName::Search.into(),
+        "read_memory" | "update_memory" => Ico::Brain.into(),
+        "mention" => Ico::AtSign.into(),
+        "create_shared_task" => Ico::Package.into(),
+        "finish_task" => IconName::CircleCheck.into(),
+        "ask_user" | "suggest" => IconName::Inbox.into(),
+        "publish_fact" | "publish_correction" => IconName::Globe.into(),
+        "submit_deliverable" => IconName::Star.into(),
+        _ => Ico::Wrench.into(),
+    }
 }
 
 /// botness の注記を 1 行で言うと何か
@@ -657,7 +683,7 @@ impl BotnessApp {
             let row = h_flex().id(("mention", i)).px_3().py_1p5().gap_2p5().rounded(px(6.)).cursor_pointer().when(i == m.selected, |d| d.bg(c(pal::HOVER)));
             let row = if cand.is_file {
                 let (dir, name) = cand.text.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), cand.text.clone()));
-                row.child(div().w(px(7.)).flex_none().text_xs().text_color(c(pal::FAINT)).child("·"))
+                row.child(ico(IconName::File, c(pal::FAINT)))
                     .child(div().font_family(mono.clone()).text_sm().child(name))
                     .child(div().min_w_0().truncate().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(dir))
             } else {
@@ -873,7 +899,7 @@ impl BotnessApp {
                                 .text_color(c(pal::FAINT))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                .child("+ New bot")
+                                .gap_2().child(ico(IconName::Plus, c(pal::FAINT))).child("New bot")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.adding_bot = true;
                                     window.focus(&this.new_bot_input.focus_handle(cx));
@@ -1088,6 +1114,7 @@ impl BotnessApp {
             .text_color(c(pal::MUTED))
             .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
             .when(open, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+            .child(ico(Ico::GitBranch, c(pal::FAINT)))
             .child("Workspace")
             .when(added + removed > 0, |d| {
                 d.child(div().text_xs().text_color(c(pal::GREEN)).child(format!("+{added}"))).child(div().text_xs().text_color(c(pal::ROSE)).child(format!("−{removed}")))
@@ -1119,7 +1146,7 @@ impl BotnessApp {
         let mono = cx.theme().mono_font_family.clone();
         let section = || v_flex().px_4().py_3().gap_2().border_t_1().border_color(c(pal::LINE));
         let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
-        let copy_row = |key: String, icon: &'static str, text: String, copy: String| {
+        let copy_row = |key: String, icon: Icon, text: String, copy: String| {
             let t = copy;
             h_flex()
                 .id(SharedString::from(key))
@@ -1128,7 +1155,7 @@ impl BotnessApp {
                 .cursor_pointer()
                 .text_color(c(pal::MUTED))
                 .hover(|s| s.text_color(c(pal::TEXT)))
-                .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child(icon))
+                .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
                 .child(div().min_w_0().truncate().text_sm().child(text))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
@@ -1159,7 +1186,7 @@ impl BotnessApp {
         // 場所。クリックでパスを写す
         col = col.child(
             section()
-                .child(copy_row("ws-root".into(), "▣", ws.host_root.clone(), ws.host_root.clone()))
+                .child(copy_row("ws-root".into(), ico(IconName::FolderOpen, c(pal::FAINT)), ws.host_root.clone(), ws.host_root.clone()))
                 .child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).child("Seen by the bot as /workspace. Click a path to copy it.")),
         );
         // リポジトリごとの git の状態
@@ -1176,7 +1203,7 @@ impl BotnessApp {
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child("⑂"))
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(ico(Ico::GitBranch, c(pal::FAINT))))
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(r.branch.clone()))
                         .child(div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(where_))
                         .when_some(r.ahead_behind.filter(|(a, b)| a + b > 0), |d, (a, b)| d.child(div().text_xs().text_color(c(pal::MUTED)).child(format!("↑{a} ↓{b}")))),
@@ -1187,7 +1214,7 @@ impl BotnessApp {
                             .gap_2()
                             .text_sm()
                             .text_color(c(pal::MUTED))
-                            .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child("◦"))
+                            .child(div().w(px(16.)).flex_none().flex().justify_center().child(ico(Ico::GitCommit, c(pal::FAINT))))
                             .child(div().min_w_0().truncate().child(r.head.clone())),
                     )
                 });
@@ -1206,11 +1233,11 @@ impl BotnessApp {
                         .cursor_pointer()
                         .text_sm()
                         .hover(|s| s.bg(c(pal::HOVER)))
-                        .child(div().w(px(16.)).flex_none().text_color(c(pal::FAINT)).child("±"))
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(ico(Ico::FileDiff, c(pal::FAINT))))
                         .child(div().flex_1().child(format!("Changes · {} file(s), uncommitted", r.files.len())))
                         .child(div().text_xs().text_color(c(pal::GREEN)).child(format!("+{a}")))
                         .child(div().text_xs().text_color(c(pal::ROSE)).child(format!("−{d}")))
-                        .child(div().text_xs().text_color(c(pal::FAINT)).child("›"))
+                        .child(ico(IconName::ChevronRight, c(pal::FAINT)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
                             this.model.set_status("Loading the diff…".into());
@@ -1251,7 +1278,7 @@ impl BotnessApp {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().child(copy_row(format!("ws-art-{ix}"), "▤", a.scope.clone(), path.clone())))
+                            .child(div().flex_1().min_w_0().child(copy_row(format!("ws-art-{ix}"), ico(Ico::Package, c(pal::FAINT)), a.scope.clone(), path.clone())))
                             .child(div().text_xs().text_color(c(pal::FAINT)).child(a.status.clone())),
                     )
                     .child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).truncate().child(if a.files.is_empty() {
@@ -1304,7 +1331,7 @@ impl BotnessApp {
             .hover(|s| s.text_color(c(pal::TEXT)))
             .child(div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(icon))
             .children(parts)
-            .child(div().flex_none().text_color(c(pal::FAINT)).child(if open { "⌄" } else { "›" }))
+            .child(ico(if open { IconName::ChevronDown } else { IconName::ChevronRight }, c(pal::FAINT)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)));
         let row = if pulse {
             row.with_animation(
@@ -1335,12 +1362,7 @@ impl BotnessApp {
         let result = self.model.result_for(&id).cloned();
         let waiting = self.model.selected_bot().is_some_and(|b| b.status == BotStatus::WaitingItem);
         let err = result.as_ref().is_some_and(|r| r.payload["is_error"].as_bool() == Some(true));
-        let icon = div()
-            .font_family(mono.clone())
-            .text_xs()
-            .text_color(if err { c(pal::ROSE) } else { c(pal::FAINT) })
-            .child(if name == "bash" { ">_" } else { "·" })
-            .into_any_element();
+        let icon = ico(tool_icon(&name), if err { c(pal::ROSE) } else { c(pal::FAINT) }).into_any_element();
         // 複数行のコマンドでも 1 行に収める
         let what = key_arg(&args);
         let what = match what.split_once('\n') {
@@ -1453,7 +1475,7 @@ impl BotnessApp {
 
     /// Bot や人ではない文（botness の注記、shared task の依頼、共有コンテキスト）を畳んだ 1 行
     fn system_row(&self, key: String, kind: &str, preview: &str, full: &str, cx: &mut Context<Self>) -> AnyElement {
-        let icon = div().text_xs().text_color(c(pal::FAINT)).child("◇").into_any_element();
+        let icon = ico(IconName::Info, c(pal::FAINT)).into_any_element();
         let parts = vec![
             div().flex_none().text_xs().child(kind.to_string()).into_any_element(),
             div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(preview.trim_start_matches("[botness] ").to_string()).into_any_element(),
@@ -1469,19 +1491,7 @@ impl BotnessApp {
         let calls: Vec<Value> = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
         let mut out = vec![];
         if !thinking.is_empty() {
-            // 丸の中のチェック
-            let icon = div()
-                .size(px(13.))
-                .rounded_full()
-                .border_1()
-                .border_color(c(pal::FAINT))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(8.))
-                .text_color(c(pal::FAINT))
-                .child("✓")
-                .into_any_element();
+            let icon = ico(Ico::Brain, c(pal::FAINT)).into_any_element();
             let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.clone()).into_any_element();
             // 何を考えたかの書き出しを薄く添える
             let first = thinking.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
