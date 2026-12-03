@@ -269,6 +269,39 @@ fn split_context(text: &str, context_len: Option<u64>) -> (Option<String>, Strin
     (Some(ctx), text[at..].to_string())
 }
 
+/// bot.toml に color が無い Bot の色。bot_id から決め、同じ Bot はいつも同じ色になる
+const BOT_COLORS: [u32; 8] = [0x6CA0DC, 0x8FBF8A, 0xB48EDB, 0x5FB8B0, 0xD7727C, 0xD99A62, 0xD9C26C, 0x9AA7B8];
+
+/// Bot の色: bot.toml の "#rrggbb"、無ければ bot_id のハッシュで BOT_COLORS から選ぶ
+pub fn bot_color(id: &str, color: Option<&str>) -> Hsla {
+    if let Some(hex) = color.map(|s| s.trim().trim_start_matches('#')).filter(|s| s.len() == 6).and_then(|s| u32::from_str_radix(s, 16).ok()) {
+        return c(hex);
+    }
+    // FNV-1a（Rust のバージョンをまたいでも値が変わらない）
+    let h = id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    c(BOT_COLORS[(h % BOT_COLORS.len() as u64) as usize])
+}
+
+/// Bot のアバター。角の丸い四角に、その Bot の色を薄く敷き、アイコン（絵文字など）か名前の頭文字を置く
+fn avatar(color: Hsla, icon: Option<&str>, name: &str, size: f32) -> Div {
+    let mark = match icon.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(i) => i.to_string(),
+        None => name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default(),
+    };
+    div()
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(size * 0.3))
+        .bg(color.opacity(0.2))
+        .text_color(color)
+        .text_size(px(size * 0.56))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(mark)
+}
+
 /// 行の頭に置く小さいアイコン（Lucide、文字と同じ高さ）
 fn ico(i: impl Into<Icon>, color: Hsla) -> Icon {
     Icon::new(i).size_3p5().text_color(color)
@@ -761,7 +794,7 @@ impl BotnessApp {
                     .child(div().min_w_0().truncate().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(dir))
             } else {
                 let status = self.model.bots.iter().find(|b| b.bot_id == cand.text).map(|b| b.status).unwrap_or(BotStatus::Stopped);
-                row.child(status_dot(("mention-dot", i), status))
+                row.child(self.bot_avatar(&cand.text, 18.)).child(status_dot(("mention-dot", i), status))
                     .child(div().text_sm().child(self.model.name_of(&cand.text)))
                     .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{} · {}", cand.text, status_word(status))))
             };
@@ -953,7 +986,7 @@ impl BotnessApp {
                                 .gap_1p5()
                                 .items_center()
                                 .text_xs()
-                                .child(ico(IconName::Bot, c(pal::FAINT)))
+                                .child(self.bot_avatar(&t.target_bot, 14.))
                                 .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(self.model.name_of(&t.target_bot)))
                                 .child(icon)
                                 .child(div().text_color(color).child(word)),
@@ -1000,7 +1033,25 @@ impl BotnessApp {
         )
     }
 
+    /// bot_id の Bot のアバター（一覧に無ければ bot_id から色と頭文字を決める）
+    fn bot_avatar(&self, id: &str, size: f32) -> Div {
+        let b = self.model.bots.iter().find(|b| b.bot_id == id);
+        avatar(bot_color(id, b.and_then(|b| b.color.as_deref())), b.and_then(|b| b.icon.as_deref()), &self.model.name_of(id), size)
+    }
+
+    /// タイムラインの発言者: 小さいアバターと名前（名前もその Bot の色）
+    fn bot_label(&self, id: &str) -> Div {
+        let b = self.model.bots.iter().find(|b| b.bot_id == id);
+        h_flex()
+            .gap_1p5()
+            .items_center()
+            .text_xs()
+            .child(self.bot_avatar(id, 14.))
+            .child(div().text_color(bot_color(id, b.and_then(|b| b.color.as_deref()))).child(self.model.name_of(id)))
+    }
+
     fn section(title: &'static str) -> Div {
+
 
         div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
     }
@@ -1041,9 +1092,10 @@ impl BotnessApp {
                 .cursor_pointer()
                 .when(is_sel, |d| d.bg(c(pal::SURFACE)))
                 .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .child(status_dot(("dot", ix), b.status))
+                .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.))
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(b.name.clone()))
                 .when(b.open_blocking_items > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(format!("{}", b.open_blocking_items))))
+                .child(status_dot(("dot", ix), b.status))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
         });
         let conn = match &self.model.conn {
@@ -1257,6 +1309,7 @@ impl BotnessApp {
                     .gap_3()
                     .items_center()
                     .min_w_0()
+                    .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 24.))
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(b.name.clone()))
                     .child(div().text_sm().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id)))
                     .child(div().text_sm().text_color(status_color).child(status_word(b.status)))
@@ -1806,7 +1859,7 @@ impl BotnessApp {
                     .text_xs()
                     .child(div().text_color(color).child(word))
                     .child(div().text_color(c(pal::FAINT)).child("·"))
-                    .child(ico(IconName::Bot, c(pal::MUTED)))
+                    .child(self.bot_avatar(&t.target_bot, 14.))
                     .child(div().text_color(c(pal::MUTED)).child(self.model.name_of(&t.target_bot)))
                     .child(div().text_color(c(pal::FAINT)).child("·"))
                     .child(div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::FAINT)).child(t.task_id.clone())),
@@ -2128,7 +2181,7 @@ impl BotnessApp {
         let steps = (!items.is_empty()).then(|| self.steps_box(key, last, size, items, window, cx));
         let answer = answer.map(|t| div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &t, window, cx)));
         let body = v_flex().gap_1().children(steps).children(answer);
-        Self::turn(seqs.first().copied(), div().text_xs().text_color(c(pal::FAINT)).child(self.model.name_of(&bot)), body).into_any_element()
+        Self::turn(seqs.first().copied(), self.bot_label(&bot), body).into_any_element()
     }
 
     /// 上下がぼやける、高さに上限のある枠。中身の量（size）が変わったら一番下へ毎フレーム少しずつ近づける（LERP）。
@@ -2756,7 +2809,14 @@ impl Render for BotnessApp {
 
 #[cfg(test)]
 mod tests {
-    use super::split_context;
+    use super::{bot_color, c, split_context};
+
+    #[test]
+    fn bot_color_uses_hex_or_a_stable_palette_pick() {
+        assert_eq!(bot_color("x", Some("#112233")), c(0x112233));
+        assert_eq!(bot_color("x", Some("nope")), bot_color("x", None), "bad hex falls back");
+        assert_eq!(bot_color("backend", None), bot_color("backend", None));
+    }
 
     #[test]
     fn split_context_uses_recorded_length_even_with_blank_lines_inside() {

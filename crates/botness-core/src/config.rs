@@ -168,6 +168,9 @@ pub struct BotToml {
     pub context_window: Option<u64>,
     pub docker_image: Option<String>,
     pub max_steps_per_wake: Option<usize>,
+    /// 画面での色（"#rrggbb"）とアイコン（絵文字や 1〜2 文字）。省略時は bot_id から色を決め、名前の頭文字を出す
+    pub color: Option<String>,
+    pub icon: Option<String>,
     #[serde(default)]
     pub routines: Routines,
     #[serde(default)]
@@ -185,6 +188,8 @@ pub struct BotConfig {
     pub context_window: u64,
     pub docker_image: String,
     pub max_steps_per_wake: usize,
+    pub color: Option<String>,
+    pub icon: Option<String>,
     pub routines: Routines,
     pub approval: Approval,
 }
@@ -238,6 +243,8 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         context_window: bot.context_window.unwrap_or(200_000),
         docker_image: bot.docker_image.unwrap_or_else(|| "ubuntu:24.04".into()),
         max_steps_per_wake: bot.max_steps_per_wake.unwrap_or(150),
+        color: bot.color,
+        icon: bot.icon,
         routines: bot.routines,
         approval: bot.approval,
     })

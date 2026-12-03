@@ -191,6 +191,11 @@ pub struct BotSummary {
     pub status: BotStatus,
     pub model_id: String,
     pub open_blocking_items: usize,
+    /// bot.toml の color（"#rrggbb"）と icon。無ければ画面が決める
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

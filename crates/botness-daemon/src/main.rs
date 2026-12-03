@@ -180,7 +180,9 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-fn summary(store: &Store, id: &str) -> Option<BotSummary> {
+fn summary(home: &Home, store: &Store, id: &str) -> Option<BotSummary> {
+    // 色とアイコンは DB に持たず、bot.toml から読む（読めなければ画面の既定）
+    let look = config::load_bot(home, Some(id)).ok();
     store
         .with(|db| {
             Ok(db.bot(id)?.map(|b| BotSummary {
@@ -189,6 +191,8 @@ fn summary(store: &Store, id: &str) -> Option<BotSummary> {
                 status: b.status,
                 model_id: b.model_id,
                 open_blocking_items: db.open_blocking(id).unwrap_or(0),
+                color: look.as_ref().and_then(|c| c.color.clone()),
+                icon: look.as_ref().and_then(|c| c.icon.clone()),
             }))
         })
         .ok()
@@ -208,7 +212,7 @@ impl Daemon {
     fn snapshot(&self) -> DaemonToTui {
         let ids = self.store.with(|db| db.bot_ids()).unwrap_or_default();
         DaemonToTui::Snapshot {
-            bots: ids.iter().filter_map(|id| summary(&self.store, id)).collect(),
+            bots: ids.iter().filter_map(|id| summary(&self.home, &self.store, id)).collect(),
             open_items: self.store.with(|db| db.open_items(None)).unwrap_or_default().iter().map(|i| i.summary()).collect(),
             shared_tasks: self.store.with(|db| db.shared_tasks(None)).unwrap_or_default().iter().map(|t| t.summary()).collect(),
         }

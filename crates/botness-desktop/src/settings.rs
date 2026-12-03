@@ -36,6 +36,13 @@ pub const SECTIONS: &[(&str, &[Field])] = &[
             f("max_steps_per_wake", "Max steps per wake", "Pauses and asks you after this many steps", Kind::Int),
         ],
     ),
+    (
+        "Look",
+        &[
+            f("color", "Color", "#rrggbb; empty picks one from the bot id", Kind::Text),
+            f("icon", "Icon", "An emoji or 1-2 letters; empty uses the first letter of the name", Kind::Text),
+        ],
+    ),
     ("Container", &[f("docker_image", "Docker image", "Used the next time the container is created", Kind::Text)]),
     (
         "Routines",

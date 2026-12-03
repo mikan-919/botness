@@ -539,7 +539,7 @@ mod tests {
     fn sample() -> App {
         let mut app = App::new();
         app.on_event(DaemonToTui::Snapshot {
-            bots: vec![BotSummary { bot_id: "coder".into(), name: "coder".into(), status: BotStatus::WaitingItem, model_id: "m".into(), open_blocking_items: 1 }],
+            bots: vec![BotSummary { bot_id: "coder".into(), name: "coder".into(), status: BotStatus::WaitingItem, model_id: "m".into(), open_blocking_items: 1, color: None, icon: None }],
             open_items: vec![BotItemSummary {
                 item_id: "item-1".into(),
                 bot_id: "coder".into(),
