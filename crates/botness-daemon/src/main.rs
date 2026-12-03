@@ -276,6 +276,7 @@ impl Daemon {
             mcp: Arc::new(hub),
             shared_task: Mutex::new(None),
             task_summary: Mutex::new(None),
+            nudged: Mutex::new(0),
             opts: Default::default(),
         })
     }

@@ -13,7 +13,10 @@ pub const DEFAULT_TTL_TURNS: u64 = 4;
 pub const KEEP_TURNS: u64 = 6;
 /// 要約対象がこのターン数に満たなければ Compaction しない
 pub const MIN_COMPACT_TURNS: usize = 3;
-pub const COMPACT_RATIO: f64 = 0.75;
+/// Bot が condense で削らないまま、ここまで来たら古いターンを自動で要約する（保険）
+pub const COMPACT_RATIO: f64 = 0.9;
+/// この割合を超えるごとに、condense で削るよう Bot に促す
+pub const NUDGE_LEVELS: [f64; 3] = [0.25, 0.5, 0.75];
 pub const CHARS_PER_TOKEN: f64 = 3.5;
 
 pub fn stub(seq: u64, reason: SupersedeReason, size: usize) -> String {
@@ -63,6 +66,7 @@ pub struct Projection {
 /// - Compacted は除外し、要約エントリはその範囲の位置（payload.after_seq の直後）に置く
 /// - Superseded の tool_result はスタブに置換し、fs_edit / fs_write なら呼び出し引数の本文もスタブにする
 /// - tool_use / tool_result の対応が崩れないよう、欠けた結果は補い、孤立した結果は捨てる
+/// - user と tool_result の頭に `[tN]`（ターン番号）を付ける。Bot が condense で範囲を指すのに使う
 pub fn project(entries: &[Entry]) -> Projection {
     let results: HashMap<&str, &Entry> =
         entries.iter().filter(|e| e.role == "tool_result").filter_map(|e| Some((e.payload["tool_call_id"].as_str()?, e))).collect();
@@ -100,9 +104,9 @@ pub fn project(entries: &[Entry]) -> Projection {
             "tool_result" => msgs.push(Msg::Tool {
                 call_id: e.payload["tool_call_id"].as_str().unwrap_or("").to_string(),
                 name: e.payload["name"].as_str().unwrap_or("").to_string(),
-                content: tool_content(e),
+                content: format!("[t{}] {}", e.turn, tool_content(e)),
             }),
-            _ => msgs.push(Msg::User(e.payload["text"].as_str().unwrap_or("").to_string())),
+            _ => msgs.push(Msg::User(format!("[t{}] {}", e.turn, e.payload["text"].as_str().unwrap_or("")))),
         }
     }
     let messages = repair_pairs(msgs);
@@ -213,6 +217,31 @@ pub fn compaction_range(entries: &[Entry], current_turn: u64) -> Vec<&Entry> {
     }
     let cutoff = current_turn - KEEP_TURNS;
     entries.iter().filter(|e| e.turn <= cutoff && !is_compacted(e) && !matches!(e.lifecycle, EntryLifecycle::Pinned)).collect()
+}
+
+/// 投影したときのおおよその文字数
+pub fn entry_chars(e: &Entry) -> usize {
+    match e.role.as_str() {
+        "tool_result" => tool_content(e).len(),
+        "assistant" => e.payload["text"].as_str().map_or(0, str::len) + e.payload["tool_calls"].to_string().len(),
+        _ => e.payload["text"].as_str().map_or(0, str::len),
+    }
+}
+
+/// condense の対象: from..=to ターンの、まだ Compacted でないエントリ（Pinned は除く）。今のターンは終わっていないので含められない
+pub fn condense_range(entries: &[Entry], from: u64, to: u64, current_turn: u64) -> Result<Vec<&Entry>, String> {
+    if from > to {
+        return Err("from_turn must not be after to_turn".into());
+    }
+    if to >= current_turn {
+        return Err(format!("turn {to} is not finished yet; you can condense up to turn {}", current_turn.saturating_sub(1)));
+    }
+    let r: Vec<&Entry> =
+        entries.iter().filter(|e| (from..=to).contains(&e.turn) && !is_compacted(e) && !matches!(e.lifecycle, EntryLifecycle::Pinned)).collect();
+    if r.is_empty() {
+        return Err(format!("nothing left to condense in turns {from}..{to}"));
+    }
+    Ok(r)
 }
 
 /// 要約用の平文
@@ -332,5 +361,34 @@ mod tests {
         let entries: Vec<Entry> = (1..=10).map(|t| e(t, t, "user", json!({"text": "x"}))).collect();
         assert_eq!(compaction_range(&entries, 10).len(), 4);
         assert!(compaction_range(&entries, 6).is_empty());
+    }
+
+    #[test]
+    fn condense_replaces_whole_finished_turns() {
+        let mut entries = vec![
+            e(1, 1, "user", json!({"text": "do it"})),
+            e(2, 1, "assistant", json!({"text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {}}]})),
+            e(3, 1, "tool_result", json!({"tool_call_id": "c1", "name": "bash", "content": "long output"})),
+            e(4, 2, "user", json!({"text": "next"})),
+        ];
+        assert_eq!(condense_range(&entries, 1, 1, 2).unwrap().len(), 3);
+        assert!(condense_range(&entries, 1, 2, 2).is_err(), "the current turn is not finished");
+        assert!(condense_range(&entries, 2, 1, 3).is_err());
+        let texts = |entries: &[Entry]| -> Vec<String> {
+            project(entries).messages.iter().map(|m| match m {
+                Msg::User(t) | Msg::Tool { content: t, .. } => t.clone(),
+                Msg::Assistant { .. } => "<assistant>".into(),
+            }).collect()
+        };
+        assert_eq!(texts(&entries), ["[t1] do it", "<assistant>", "[t1] long output", "[t2] next"]);
+
+        let range = condense_range(&entries, 1, 1, 2).unwrap();
+        let sum = e(5, 1, "user", json!({"text": "ran it", "after_seq": summary_position(&range)}));
+        for x in entries.iter_mut().take(3) {
+            x.lifecycle = EntryLifecycle::Superseded { by_seq: 5, reason: SupersedeReason::Compacted, stub: String::new() };
+        }
+        entries.push(sum);
+        assert_eq!(texts(&entries), ["[t1] ran it", "[t2] next"]);
+        assert!(condense_range(&entries, 1, 1, 2).unwrap().iter().all(|x| x.seq == 5), "only the summary is left to condense again");
     }
 }

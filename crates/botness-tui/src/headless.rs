@@ -222,6 +222,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String)>
             mcp: Arc::new(mcp),
             shared_task: Mutex::new(None),
             task_summary: Mutex::new(None),
+            nudged: Mutex::new(0),
             opts: RunOpts { supersede: !o.no_supersede, edit_mode: if o.old_string { EditMode::OldString } else { EditMode::Anchor } },
         };
         let engine = Engine {

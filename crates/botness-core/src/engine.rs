@@ -4,7 +4,7 @@
 
 use crate::channel::Host;
 use crate::config::{BotConfig, Home};
-use crate::context::{self, is_compacted, CHARS_PER_TOKEN, COMPACT_RATIO};
+use crate::context::{self, is_compacted, CHARS_PER_TOKEN, COMPACT_RATIO, NUDGE_LEVELS};
 use crate::llm::{self, Llm, LlmRequest, Msg, ToolCall, Usage};
 use crate::mcp::McpHub;
 use crate::prefix::{self, Mode};
@@ -29,6 +29,8 @@ pub struct BotRt {
     pub shared_task: Mutex<Option<(String, i64)>>,
     /// 実行中の shared task で finish_task が呼ばれたときの要約。あれば wake の終わりに done、無ければ failed にする
     pub task_summary: Mutex<Option<String>>,
+    /// 最後に condense を促した段階（NUDGE_LEVELS の何番目まで超えたか）。wake をまたいで同じ段階を繰り返し促さない
+    pub nudged: Mutex<usize>,
     /// A/B 比較用の切り替え
     pub opts: RunOpts,
 }
@@ -87,7 +89,7 @@ pub struct Engine {
     pub tracer: Option<Arc<Tracer>>,
 }
 
-fn timeline_entry(e: &Entry) -> TimelineEntry {
+pub(crate) fn timeline_entry(e: &Entry) -> TimelineEntry {
     TimelineEntry {
         seq: e.seq,
         turn: e.turn,
@@ -270,7 +272,28 @@ impl Engine {
             if let Some(s) = stats.as_mut() {
                 s.superseded_bytes += ttl_saved;
             }
-            self.maybe_compact(bot, turn, last_usage, cancel).await?;
+            let est = self.estimate_tokens(id, last_usage)?;
+            let window = bot.cfg.context_window as f64;
+            let level = NUDGE_LEVELS.iter().filter(|l| est >= window * **l).count();
+            let prev = *bot.nudged.lock().unwrap();
+            if level > prev && mode == Mode::Normal {
+                let text = format!(
+                    "[context] Your context is about {}k of {}k tokens ({}%). Condense finished or stale turns with `condense` now; at {}% the oldest turns are summarized automatically.",
+                    (est / 1000.0).round(),
+                    (window / 1000.0).round(),
+                    (est / window * 100.0).round(),
+                    (COMPACT_RATIO * 100.0).round()
+                );
+                self.insert(id, &NewEntry::new(turn, "user", json!({"text": text, "source": "system"})))?;
+            }
+            // condense や Compaction で下がったら下げ直す（また超えたときに促す）。wake の最初の見積もりは
+            // system プロンプトとツール定義を含まず低めに出るので、下げるのは実際の usage があるときだけ
+            if level > prev || last_usage.is_some() {
+                *bot.nudged.lock().unwrap() = level;
+            }
+            if est >= window * COMPACT_RATIO {
+                self.compact(bot, turn - 1, cancel).await?;
+            }
             if let (Some(t), Some(s)) = (&self.tracer, stats.take()) {
                 t.write(id, mode, s);
             }
@@ -601,19 +624,16 @@ impl Engine {
         Ok((r.usage, proj.chars, stats))
     }
 
-    /// 直近の usage.input_tokens + 未送信分（文字数 / 3.5）が context_window の 75% に達したら Compaction する
-    async fn maybe_compact(&self, bot: &BotRt, turn: u64, last: Option<(u64, usize)>, cancel: &CancellationToken) -> Result<bool> {
-        let id = bot.cfg.bot_id.as_str();
+    /// 次に送る入力のトークン数の見積もり: 直近の usage.input_tokens + 未送信分（文字数 / 3.5）
+    fn estimate_tokens(&self, id: &str, last: Option<(u64, usize)>) -> Result<f64> {
         let entries = self.store.with(|db| db.entries(id))?;
         let chars = context::project(&entries).chars;
         let est = match last {
-            Some((input, prev_chars)) => input as f64 + chars.saturating_sub(prev_chars) as f64 / CHARS_PER_TOKEN,
+            // condense で減った分も引く
+            Some((input, prev_chars)) => (input as f64 + (chars as f64 - prev_chars as f64) / CHARS_PER_TOKEN).max(0.0),
             None => chars as f64 / CHARS_PER_TOKEN,
         };
-        if est < bot.cfg.context_window as f64 * COMPACT_RATIO {
-            return Ok(false);
-        }
-        self.compact(bot, turn - 1, cancel).await
+        Ok(est)
     }
 
     /// 直近 6 ターンを残して要約に置き換える。戻り値は実施したか

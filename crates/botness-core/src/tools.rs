@@ -9,7 +9,7 @@ use crate::llm::ToolDef;
 use crate::runner::{next_id, RunnerError};
 use crate::store::Store;
 use anyhow::{anyhow, bail, Result};
-use botness_protocol::{AnchorEdit, DaemonToTui, DeltaKind, EditOp, LineAnchor, ResourceKey};
+use botness_protocol::{AnchorEdit, DaemonToTui, DeltaKind, EditOp, EntryLifecycle, LineAnchor, ResourceKey, SupersedeReason};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -76,6 +76,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "read_history" => def("read_history", "Read the original content of timeline entry `seq` (e.g. one replaced by a superseded stub).", obj(json!({"seq": i}), &["seq"])),
         "read_memory" => def("read_memory", "Read your MEMORY.md.", obj(json!({}), &[])),
         "update_memory" => def("update_memory", "Replace MEMORY.md with new content. The old version is snapshotted.", obj(json!({"content": s}), &["content"])),
+        "condense" => def(
+            "condense",
+            "Replace your own finished turns from_turn..to_turn (the [tN] tags) with your summary, to keep your context small. Use it for stale or bulky parts: long outputs you have digested, dead ends, superseded attempts. The summary must be shorter than what it replaces; keep the facts, decisions, paths, commands and open questions you still need. The originals stay readable with read_history. Each condense makes the provider re-read everything after the edited point, so prefer one large condense over many small ones.",
+            obj(json!({"from_turn": i, "to_turn": i, "summary": s}), &["from_turn", "to_turn", "summary"]),
+        ),
         "read_routine" => def("read_routine", "Read one of your routine files (the list is in your system prompt).", obj(json!({"name": s}), &["name"])),
         "write_routine" => def(
             "write_routine",
@@ -132,6 +137,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "update_memory",
             "read_routine",
             "write_routine",
+            "condense",
             "propose_soul_edit",
             "ask_user",
             "submit_deliverable",
@@ -466,6 +472,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             Ok(ToolOutput::text(if m.trim().is_empty() { "(MEMORY.md is empty)".into() } else { m }))
         }
         "update_memory" => update_memory(ctx, str_arg(a, "content")?),
+        "condense" => condense(ctx, a),
         "read_routine" => {
             let n = str_arg(a, "name")?;
             let p = crate::routine::dir(ctx.home, bot_id).join(format!("{n}.md"));
@@ -641,6 +648,43 @@ fn update_memory(ctx: &ToolCtx<'_>, content: &str) -> Result<ToolOutput> {
     }
     std::fs::write(&path, content)?;
     Ok(ToolOutput::text(format!("MEMORY.md updated ({} chars; previous version saved in memory_snapshots/{ts}.md)", content.chars().count())))
+}
+
+/// 指定したターンの範囲を Bot の要約に置き換える（Compaction と同じ形で、Compacted にして要約エントリを差し込む）
+fn condense(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
+    let bot_id = ctx.bot.cfg.bot_id.as_str();
+    let turn = |k: &str| a[k].as_u64().ok_or_else(|| anyhow!("missing integer `{k}`"));
+    let (from, to) = (turn("from_turn")?, turn("to_turn")?);
+    let summary = str_arg(a, "summary")?.trim();
+    let entries = ctx.store.with(|db| db.entries(bot_id))?;
+    let current = entries.iter().find(|e| e.seq == ctx.entry_seq).map_or(0, |e| e.turn);
+    let range = crate::context::condense_range(&entries, from, to, current).map_err(anyhow::Error::msg)?;
+    let before: usize = range.iter().map(|e| crate::context::entry_chars(e)).sum();
+    if summary.is_empty() || summary.len() >= before {
+        bail!("the summary ({} chars) must be non-empty and shorter than turns {from}..{to} ({before} chars)", summary.len());
+    }
+    let (start, end) = (range.first().unwrap().seq, range.last().unwrap().seq);
+    let payload = json!({
+        "text": format!("[condensed turns {from}..{to} (seq {start}..{end}); originals via read_history(seq)]\n{summary}"),
+        "after_seq": crate::context::summary_position(&range),
+        "compacted_range": [start, end],
+        "source": "system",
+    });
+    let seqs: Vec<u64> = range.iter().map(|e| e.seq).collect();
+    let seq = ctx.store.tx(|db| {
+        let seq = db.insert_entry(bot_id, &crate::store::NewEntry::new(to, "user", payload))?.ok_or_else(|| anyhow!("duplicate entry"))?;
+        for s in &seqs {
+            db.set_lifecycle(bot_id, *s, &EntryLifecycle::Superseded { by_seq: seq, reason: SupersedeReason::Compacted, stub: String::new() })?;
+        }
+        Ok(seq)
+    })?;
+    if let Some(e) = ctx.store.with(|db| db.entry(bot_id, seq))? {
+        ctx.host.event(DaemonToTui::BotTimeline { bot_id: bot_id.into(), entries: vec![crate::engine::timeline_entry(&e)] });
+    }
+    for s in seqs {
+        ctx.host.event(DaemonToTui::ContextSuperseded { bot_id: bot_id.into(), target_seq: s, by_seq: seq, reason: SupersedeReason::Compacted.as_str().into() });
+    }
+    Ok(ToolOutput::text(format!("condensed turns {from}..{to}: {} entries, {before} -> {} chars", range.len(), summary.len())))
 }
 
 /// RunnerError のコード（AnchorMismatch など）を持つか

@@ -359,7 +359,7 @@ deny = []                        # 名前が一致したツールは常に拒否
 | 項目 | 既定値 | 説明 |
 | --- | --- | --- |
 | `model_id` | `gpt-5` | 使うモデル |
-| `context_window` | `200000` | Compaction の判定に使うトークン数 |
+| `context_window` | `200000` | `condense` を促す段階と、自動の Compaction の判定に使うトークン数 |
 | `docker_image` | `ubuntu:24.04` | コンテナのイメージ。bash が無ければ `/bin/sh` を使う |
 | `max_steps_per_wake` | `150` | 1 回の作業での LLM 呼び出し回数の上限。超えると受信箱に報告して止まる |
 
@@ -419,6 +419,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `search_history` / `read_history` | ホスト | 不要 | 全タイムラインの全文検索、元の内容の取得 |
 | `read_memory` / `update_memory` | ホスト | 不要 | MEMORY.md の読み書き（書く前に版を保存） |
 | `read_routine` / `write_routine` | ホスト | 不要 | 自分のルーチンファイルの読み書き（書く前に中身を検査する。空で消す） |
+| `condense` | ホスト | 不要 | 終わったターンの範囲を自分の要約に置き換える（要約は元より短いこと。元の内容は `read_history` で読める） |
 | `propose_soul_edit` | ホスト | 常に必要 | SOUL.md の変更提案 |
 | `ask_user` | ホスト | 返答待ち | 人間への質問 |
 | `submit_deliverable` | ホスト | 待たない | ブランチ名、diff、成果物のパスを受信箱に載せる（マージはしない） |
@@ -448,7 +449,10 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `fs_edit` / `fs_write` / `apply` | 同じファイルの過去の読込と書込の本文 | スタブに置換（mutated） |
 | 8 KB または 120 行を超える `bash` 出力 | 4 ターン経過したもの | 先頭と末尾の数行だけ残す（ttl_expired） |
 | 作業の完了 | 読み込んだ Skill と `expand` の結果 | スタブに置換（task_completed） |
-| 推定入力が `context_window` の 75% | 直近 6 ターンより前 | LLM で要約し、要約に置き換える（compacted） |
+| Bot の `condense` | Bot が選んだ、終わったターンの範囲 | Bot の書いた要約に置き換える（compacted） |
+| 推定入力が `context_window` の 90%（保険） | 直近 6 ターンより前 | LLM で要約し、要約に置き換える（compacted） |
+
+Bot は自分のコンテキストを `condense` で管理します。これは Context Language Models（[arXiv 2609.37725](https://arxiv.org/abs/2609.37725)）の考え方を、学習なしで使える専用ツールとして入れたものです。LLM に送る user メッセージとツールの結果の頭には `[t12]` のようなターン番号が付き、Bot はこの番号で範囲を指します。推定入力が `context_window` の 25%、50%、75% を超えるたびに、botness が `[context]` の注記で削るよう促します。Bot が削らないまま 90% に達したときだけ、従来の自動の Compaction が動きます。途中を書き換えるとそれより後ろのプロンプトキャッシュが外れるので、少しずつではなくまとめて削るよう指示しています。
 
 スタブは `[superseded seq=12 reason=mutated ref=read_history(12) size=340B]` の形です。`fs_edit` / `fs_write` は、同じファイルの直近の読込から `expected_sha256` を自動で付け、他の手段でファイルが変わっていれば書き込みを拒否します。
 
