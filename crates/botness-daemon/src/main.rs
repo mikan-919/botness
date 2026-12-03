@@ -281,6 +281,13 @@ impl Daemon {
             }
         };
         let rt = self.build_rt(cfg, client).await?;
+        // 実行中の shared task の紐付けはメモリにしか無いので、daemon を起動し直すと消える。
+        // DB でこの Bot が claim しているタスクから戻し、リースも延ばす（戻さないと finish_task が拒まれる）
+        let claimed = self.store.with(|db| db.shared_tasks(Some("claimed")))?.into_iter().find(|t| t.claimed_by.as_deref() == Some(id.as_str()));
+        if let Some(t) = claimed {
+            self.store.with(|db| db.heartbeat_shared_task(&t.task_id, t.attempt_id, delm::LEASE_MS))?;
+            *rt.shared_task.lock().unwrap() = Some((t.task_id, t.attempt_id));
+        }
         self.store.with(|db| {
             db.set_container(&id, Some(&cid))?;
             db.interrupt_running_tasks(&id)?;
