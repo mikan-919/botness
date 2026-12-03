@@ -277,6 +277,46 @@ pub fn mention_candidates(bots: &[BotSummary], files: &[String], query: &str, ex
     v
 }
 
+/// 差分の 1 ファイル分（ワークスペース欄から開く差分の一覧用）
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffFile {
+    pub path: String,
+    /// "M" 変更 / "A" 追加 / "D" 削除
+    pub status: &'static str,
+    pub added: usize,
+    pub removed: usize,
+    /// @@ の行と本文の行（diff --git / index / --- / +++ は除く）
+    pub lines: Vec<String>,
+}
+
+/// unified diff をファイルごとに分ける
+pub fn split_diff(diff: &str) -> Vec<DiffFile> {
+    let mut out: Vec<DiffFile> = vec![];
+    for l in diff.lines() {
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            // "a/x b/x" の後ろ半分。新規ファイルは "a//dev/null" ではなく "a/x b/x" で来る
+            let path = rest.rsplit_once(" b/").map(|(_, p)| p).unwrap_or(rest).to_string();
+            out.push(DiffFile { path, status: "M", added: 0, removed: 0, lines: vec![] });
+            continue;
+        }
+        let Some(f) = out.last_mut() else { continue };
+        if l.starts_with("new file mode") {
+            f.status = "A";
+        } else if l.starts_with("deleted file mode") {
+            f.status = "D";
+        } else if l.starts_with("index ") || l.starts_with("--- ") || l.starts_with("+++ ") || l.starts_with("old mode") || l.starts_with("new mode") {
+        } else {
+            if l.starts_with('+') {
+                f.added += 1;
+            } else if l.starts_with('-') {
+                f.removed += 1;
+            }
+            f.lines.push(l.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -342,6 +382,16 @@ mod tests {
         assert!(m.touched);
         // 再度の Snapshot では選択を保つ
         assert!(m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] }).is_empty());
+    }
+
+    #[test]
+    fn split_diff_groups_lines_by_file() {
+        let d = "diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n one\n+two\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+x\n";
+        let f = split_diff(d);
+        assert_eq!(f.len(), 2);
+        assert_eq!((f[0].path.as_str(), f[0].status, f[0].added, f[0].removed), ("a.txt", "M", 1, 0));
+        assert_eq!(f[0].lines, vec!["@@ -1 +1,2 @@", " one", "+two"]);
+        assert_eq!((f[1].path.as_str(), f[1].status, f[1].added), ("new.txt", "A", 1));
     }
 
     #[test]

@@ -58,6 +58,10 @@ const OUTPUT_LINES: usize = 400;
 
 /// 会話の右のワークスペース欄の幅と、取り直す間隔
 const WS_WIDTH: f32 = 320.;
+/// 差分の欄の幅
+const DIFF_WIDTH: f32 = 560.;
+/// 差分の欄で 1 ファイルに出す最大の行数
+const DIFF_FILE_LINES: usize = 400;
 /// ワークスペース欄のカードの周りの余白
 const WS_MARGIN: f32 = 16.;
 const WS_REFRESH_SECS: u64 = 8;
@@ -102,8 +106,12 @@ pub struct Review {
     pub title: String,
     pub lines: Vec<DiffLine>,
     pub comments: Vec<DiffLineComment>,
-    /// ワークスペースの差分を見るだけ（コメントも差し戻しもしない）
-    pub read_only: bool,
+}
+
+pub struct DiffPane {
+    pub bot_id: String,
+    pub repo: String,
+    pub files: Vec<crate::model::DiffFile>,
 }
 
 pub struct WsView {
@@ -147,6 +155,8 @@ pub struct BotnessApp {
     ws_open: bool,
     /// 選択中の Bot のワークスペースの状態（最後に受け取ったもの）
     ws: Option<WsView>,
+    /// ワークスペース欄の Changes から開いた差分（開いている間はワークスペース欄の代わりに右に出す）
+    diff_pane: Option<DiffPane>,
     /// TOML をそのまま編集しているか（false ならフォーム）
     settings_raw: bool,
     /// 最後に読んだ bot.toml。フォームの値はこれに重ねて保存する
@@ -382,7 +392,11 @@ impl BotnessApp {
             cx.background_executor().timer(Duration::from_secs(WS_REFRESH_SECS)).await;
             let alive = this.update(cx, |this, _| {
                 if let (true, Some(id)) = (this.ws_open, this.model.selected.clone()) {
-                    this.send(TuiToDaemon::GetWorkspace { bot_id: id });
+                    this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
+                    // 差分を開いていれば、それも取り直す
+                    if let Some(p) = this.diff_pane.as_ref().filter(|p| p.bot_id == id) {
+                        this.send(TuiToDaemon::GetRepoDiff { bot_id: id, repo: p.repo.clone() });
+                    }
                 }
             });
             if alive.is_err() {
@@ -425,6 +439,7 @@ impl BotnessApp {
             app_config: false,
             ws_open: true,
             ws: None,
+            diff_pane: None,
             settings_raw: false,
             settings_src: String::new(),
             form_inputs,
@@ -492,11 +507,7 @@ impl BotnessApp {
             }
             Incoming::Event(DaemonToTui::RepoDiff { bot_id, repo, diff }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
-                    let title = format!("{bot_id} · {repo}");
-                    self.review = Some(Review { item_id: String::new(), title, lines: parse_diff(&diff), comments: vec![], read_only: true });
-                    self.ws_open = false;
-                    self.settings = None;
-                    self.app_settings = false;
+                    self.diff_pane = Some(DiffPane { bot_id, repo, files: crate::model::split_diff(&diff) });
                 }
             }
             Incoming::Event(DaemonToTui::Attached { bot_id, path, .. }) => {
@@ -551,6 +562,7 @@ impl BotnessApp {
         // Bot を選んだら全体の設定画面から会話に戻る
         self.app_settings = false;
         self.ws = None;
+        self.diff_pane = None;
         if self.ws_open {
             self.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
         }
@@ -1277,7 +1289,6 @@ impl BotnessApp {
                 let (bot, repo) = (bot.to_string(), r.path.clone());
                 changes.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, _, cx| {
                     this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
-                    this.model.set_status("Loading the diff…".into());
                     cx.notify();
                 }))
             };
@@ -1328,6 +1339,110 @@ impl BotnessApp {
             );
         }
         card.child(arts).overflow_y_scrollbar().into_any_element()
+    }
+
+    /// ワークスペース欄の Changes から開く差分。ファイルごとの行を押すと、その差分を開閉する
+    fn render_diff_pane(&self, p: &DiffPane, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let (a, d) = p.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
+        let counts = |a: usize, d: usize| {
+            h_flex()
+                .gap_2()
+                .text_xs()
+                .font_family(mono.clone())
+                .child(div().text_color(if a > 0 { c(pal::GREEN) } else { c(pal::FAINT) }).child(format!("+{a}")))
+                .child(div().text_color(if d > 0 { c(pal::ROSE) } else { c(pal::FAINT) }).child(format!("-{d}")))
+        };
+        let icon_button = |id: &'static str, icon: Icon| {
+            div().id(id).p_1().rounded(px(6.)).cursor_pointer().text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))).child(icon.size_4())
+        };
+        let (bot, repo) = (p.bot_id.clone(), p.repo.clone());
+        let head = h_flex()
+            .h(px(44.))
+            .pl_5()
+            .pr_3()
+            .gap_3()
+            .items_center()
+            .border_b_1()
+            .border_color(c(pal::LINE))
+            .child(Icon::new(Ico::FileDiff).size_4().text_color(c(pal::MUTED)))
+            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Changes"))
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(if repo == "." { "/workspace".to_string() } else { repo.clone() }))
+            .child(counts(a, d))
+            .child(icon_button("diff-refresh", Icon::new(Ico::Refresh)).on_click(cx.listener(move |this, _, _, cx| {
+                this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
+                cx.notify();
+            })))
+            .child(icon_button("diff-close", Icon::new(IconName::Close)).on_click(cx.listener(|this, _, _, cx| {
+                this.diff_pane = None;
+                cx.notify();
+            })));
+        let mut body = v_flex().py_1();
+        if p.files.is_empty() {
+            body = body.child(div().px_5().py_3().text_sm().text_color(c(pal::MUTED)).child("No uncommitted changes."));
+        }
+        for (ix, f) in p.files.iter().enumerate() {
+            let key = format!("diff-{}-{}-{}", p.bot_id, p.repo, f.path);
+            // 1 ファイルだけなら最初から開いておく
+            let open = self.expanded.contains(&key) != (p.files.len() == 1);
+            let (status_color, k) = (
+                match f.status {
+                    "A" => c(pal::GREEN),
+                    "D" => c(pal::ROSE),
+                    _ => c(pal::AMBER),
+                },
+                key.clone(),
+            );
+            body = body.child(
+                h_flex()
+                    .id(("diff-file", ix))
+                    .h(px(32.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .child(ico(if open { IconName::ChevronDown } else { IconName::ChevronRight }, c(pal::FAINT)))
+                    .child(div().w(px(12.)).flex_none().text_xs().font_family(mono.clone()).text_color(status_color).child(f.status))
+                    .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
+                    .child(counts(f.added, f.removed))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
+            );
+            if open {
+                let mut lines = v_flex().mx_3().mb_2().py_1().rounded(px(6.)).border_1().border_color(c(pal::LINE)).font_family(mono.clone()).text_xs();
+                for l in f.lines.iter().take(DIFF_FILE_LINES) {
+                    let add = l.starts_with('+');
+                    let del = l.starts_with('-');
+                    let hunk = l.starts_with("@@");
+                    lines = lines.child(
+                        div()
+                            .px_2()
+                            .line_height(relative(1.7))
+                            .truncate()
+                            .when(add, |d| d.bg(c(pal::ADD_BG)).text_color(c(pal::TEXT)))
+                            .when(del, |d| d.bg(c(pal::DEL_BG)).text_color(c(pal::TEXT)))
+                            .when(hunk, |d| d.text_color(c(pal::FAINT)))
+                            .when(!add && !del && !hunk, |d| d.text_color(c(pal::MUTED)))
+                            .child(if l.is_empty() { " ".to_string() } else { l.clone() }),
+                    );
+                }
+                if f.lines.len() > DIFF_FILE_LINES {
+                    lines = lines.child(div().px_2().text_color(c(pal::FAINT)).child(format!("… {} more lines", f.lines.len() - DIFF_FILE_LINES)));
+                }
+                body = body.child(lines);
+            }
+        }
+        v_flex()
+            .w_full()
+            .max_h_full()
+            .bg(c(pal::SURFACE))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .rounded(px(14.))
+            .child(head)
+            .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()))
+            .into_any_element()
     }
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
@@ -1765,7 +1880,7 @@ impl BotnessApp {
                 if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
                     let (rid, title, diff) = (id.clone(), i.title.clone(), diff.to_string());
                     actions = actions.child(button(k("review"), "Review changes", Kind::Primary).on_click(cx.listener(move |this, _, _, cx| {
-                        this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![], read_only: false });
+                        this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![] });
                         this.action = None;
                         cx.notify();
                     })));
@@ -2039,7 +2154,7 @@ impl BotnessApp {
                             .when(!meta, |d| d.text_color(c(pal::TEXT)))
                             .child(div().w(px(44.)).flex_none().pr_3().text_right().text_color(c(pal::FAINT)).child(gutter))
                             .child(div().flex_1().min_w_0().pr_3().child(l.text.clone()))
-                            .when_some(target.clone().filter(|_| !r.read_only), |d, (path, line)| {
+                            .when_some(target.clone(), |d, (path, line)| {
                                 let prefill = note.clone().unwrap_or_default();
                                 d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, window, cx| {
                                     this.start_action(Action::Comment { path: path.clone(), line }, prefill.clone(), window, cx)
@@ -2070,7 +2185,6 @@ impl BotnessApp {
                             .gap_1()
                             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(r.title.clone()))
                             .child(div().text_sm().text_color(c(pal::MUTED)).child(match r.comments.len() {
-                                _ if r.read_only => "Uncommitted changes in the workspace, including untracked files. Read only.".to_string(),
                                 0 => "Click a line to leave a comment.".to_string(),
                                 1 => "1 comment".to_string(),
                                 n => format!("{n} comments"),
@@ -2085,11 +2199,9 @@ impl BotnessApp {
             .child(div().flex_1().min_h_0().child(
                 v_flex().px_8().pb_4().child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
             ))
-            .when(!r.read_only, |d| {
-                d.child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
-                    button("request-changes", "Request changes", Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
-                ))
-            })
+            .child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
+                button("request-changes", "Request changes", Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
+            ))
     }
 }
 
@@ -2193,7 +2305,10 @@ impl Render for BotnessApp {
                 // 会話の右に、選んでいる Bot のワークスペース欄を並べる（窓が狭いときは出さない）
                 let side = sel
                     .filter(|_| self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
-                    .map(|bot| div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).child(self.render_ws_panel(&bot, cx)));
+                    .map(|bot| match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
+                        Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).child(self.render_diff_pane(p, cx)),
+                        None => div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).child(self.render_ws_panel(&bot, cx)),
+                    });
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
             }
         };
