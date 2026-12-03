@@ -751,6 +751,9 @@ impl BotnessApp {
         });
         Some(
             v_flex()
+                // 重なっている下の要素（タイムライン）にホイールやクリックを渡さない
+                .id("mention-popover")
+                .occlude()
                 .absolute()
                 .bottom_full()
                 .left_0()
@@ -1504,6 +1507,8 @@ impl BotnessApp {
         let section = || v_flex().pb_3().border_t_1().border_color(c(pal::LINE));
         let mut card = v_flex()
             .id("task-preview")
+            // 重なっている下の要素（タイムラインなど）にホイールやクリックを渡さない
+            .occlude()
             .w(px(460.))
             .max_h(px(height))
             .bg(c(pal::SURFACE))
@@ -2495,7 +2500,7 @@ impl Render for BotnessApp {
             .child(self.render_sidebar(cx))
             .child(div().flex_1().h_full().min_w_0().child(column))
             .relative()
-            .when_some(toolbar, |d, t| d.child(div().absolute().top(px(TOOLBAR_TOP)).right(px(WS_MARGIN)).child(t)))
+            .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(WS_MARGIN)).child(t)))
             .children(preview)
     }
 }
