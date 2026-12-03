@@ -57,7 +57,9 @@ fn centered(child: impl IntoElement) -> Div {
 const OUTPUT_LINES: usize = 400;
 
 /// 会話の右のワークスペース欄の幅と、取り直す間隔
-const WS_WIDTH: f32 = 360.;
+const WS_WIDTH: f32 = 340.;
+/// ワークスペース欄のカードの周りの余白
+const WS_MARGIN: f32 = 16.;
 const WS_REFRESH_SECS: u64 = 8;
 /// これより狭い窓ではワークスペース欄を出さない（会話の列を狭めないため）
 const WS_MIN_WINDOW: f32 = 1100.;
@@ -1153,7 +1155,7 @@ impl BotnessApp {
 
     fn render_ws_panel(&self, bot: &str, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        let section = || v_flex().px_4().py_3().gap_2().border_t_1().border_color(c(pal::LINE));
+        let section = || v_flex().px_5().py_4().gap_3().border_t_1().border_color(c(pal::LINE));
         let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
         let copy_row = |key: String, icon: Icon, text: String, copy: String| {
             let t = copy;
@@ -1174,9 +1176,9 @@ impl BotnessApp {
         };
         let id = bot.to_string();
         let head = h_flex()
-            .px_4()
-            .pt_3()
-            .pb_2()
+            .pl_5()
+            .pr_3()
+            .py_3()
             .gap_2()
             .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{bot} workspace")))
             .child(button("ws-refresh", "Refresh", Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
@@ -1188,10 +1190,10 @@ impl BotnessApp {
                 cx.notify();
             })));
         let Some(ws) = self.ws.as_ref().filter(|w| w.bot_id == bot) else {
-            return v_flex().w(px(WS_WIDTH)).h_full().flex_none().bg(c(pal::SIDEBAR)).border_l_1().border_color(c(pal::LINE)).child(head)
+            return v_flex().w_full().max_h_full().bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(12.)).child(head)
                 .child(section().child(label("Loading…".into()))).into_any_element();
         };
-        let mut col = v_flex().w(px(420.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(12.)).shadow_lg().child(head);
+        let mut col = v_flex().w_full().max_h_full().bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(12.)).child(head);
         // 場所。クリックでパスを写す
         col = col.child(
             section()
@@ -1207,8 +1209,8 @@ impl BotnessApp {
             let (a, d) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
             let where_ = if r.path == "." { "/workspace".to_string() } else { format!("/workspace/{}", r.path) };
             let mut block = v_flex()
-                .gap_1()
-                .when(ix > 0, |d| d.pt_2())
+                .gap_2()
+                .when(ix > 0, |d| d.pt_3())
                 .child(
                     h_flex()
                         .gap_2()
@@ -2163,7 +2165,7 @@ impl Render for BotnessApp {
                 // 会話の右に、選んでいる Bot のワークスペース欄を並べる（窓が狭いときは出さない）
                 let side = sel
                     .filter(|_| self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
-                    .map(|bot| self.render_ws_panel(&bot, cx));
+                    .map(|bot| div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).child(self.render_ws_panel(&bot, cx)));
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
             }
         };
