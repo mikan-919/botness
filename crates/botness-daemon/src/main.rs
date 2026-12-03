@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use botness_core::channel::{ExternalChannel, Host, TuiChannel};
 use botness_core::config::{self, BotConfig, Home};
 use botness_core::delm;
-use botness_core::engine::{self, BotRt, Engine, OnWait, WakeEnd};
+use botness_core::engine::{self, BotRt, Engine, OnWait, RunOpts, WakeEnd};
 use botness_core::llm::Llm;
 use botness_core::mcp::McpHub;
 use botness_core::prefix::{self, Mode};
@@ -249,7 +249,8 @@ impl Daemon {
     }
 
     fn container_spec(&self, cfg: &BotConfig) -> ContainerSpec {
-        let id = &cfg.bot_id;
+        // container が指定されていれば、その Bot のコンテナと作業領域を共有する
+        let id = cfg.container.as_deref().unwrap_or(&cfg.bot_id);
         ContainerSpec {
             name: self.home.container_name(id),
             image: cfg.docker_image.clone(),
@@ -259,11 +260,12 @@ impl Daemon {
             artifacts: self.home.artifacts(),
             runner_path: self.runner_path.clone(),
             ephemeral: false,
-            as_root: false,
+            as_root: cfg.run_as_root,
         }
     }
 
     async fn build_rt(&self, cfg: BotConfig, client: runner::RunnerClient) -> Result<BotRt> {
+        let condense = cfg.condense;
         let env = config::load_env(&self.home);
         let m = config::load_mcp(&self.home, &cfg.bot_id).map_err(anyhow::Error::msg)?;
         let hub = McpHub::start(&m.mcp_servers, &env).await;
@@ -278,7 +280,7 @@ impl Daemon {
             shared_task: Mutex::new(None),
             task_summary: Mutex::new(None),
             nudged: Mutex::new(0),
-            opts: Default::default(),
+            opts: RunOpts { condense, ..Default::default() },
         })
     }
 
@@ -317,7 +319,8 @@ impl Daemon {
     async fn stop(&self, slot: &Arc<Slot>) -> Result<()> {
         slot.cancel.lock().unwrap().cancel();
         let rt = slot.rt.lock().await.take();
-        if let Some(rt) = rt {
+        // 共有しているコンテナは、持ち主の Bot を止めたときだけ止める
+        if let Some(rt) = rt.filter(|rt| rt.cfg.container.is_none()) {
             let _ = runner::stop_container(&self.home.container_name(&rt.cfg.bot_id)).await;
         }
         self.engine.set_status(&slot.id, BotStatus::Stopped)?;
@@ -447,7 +450,8 @@ impl Daemon {
             };
             let cancel = CancellationToken::new();
             *slot.cancel.lock().unwrap() = cancel.clone();
-            let end = self.engine.wake(&rt, mode, OnWait::Block, &cancel).await;
+            let on_wait = if rt.cfg.unattended { OnWait::AutoApprove } else { OnWait::Block };
+            let end = self.engine.wake(&rt, mode, on_wait, &cancel).await;
             let task = rt.shared_task.lock().unwrap().clone();
             if !matches!(end, Ok(WakeEnd::Done(_)) | Ok(WakeEnd::Cancelled) | Err(_)) {
                 return Ok(()); // 人間待ち。shared task のリースは heartbeat が延長し続ける

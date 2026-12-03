@@ -29,6 +29,7 @@ pub const USAGE: &str = "usage: botness run --headless [--ephemeral] (--prompt <
   --edit-mode <mode>      A/B: anchor (default) | old_string
   --no-condense           A/B: no condense tool or [context] nudges; automatic compaction at 75% (the old behavior)
   --context-window <n>    override the bot's context_window (tokens)
+  --requests-per-minute <n>  override the provider limit for this process (split it when running several in parallel)
   --as-root               with --ephemeral: run the bot's commands as root with Docker's default capabilities
   --timeout <secs>        cancel the agent after this many seconds
   --bench-jsonl <file>    one task per line: {\"id\": .., \"prompt\": .., \"workspace\"?: .., \"image\"?: ..,
@@ -55,6 +56,7 @@ struct Opts {
     old_string: bool,
     no_condense: bool,
     context_window: Option<u64>,
+    rpm: Option<u32>,
     as_root: bool,
     timeout: Option<u64>,
     check: Option<String>,
@@ -75,6 +77,7 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             "--no-condense" => o.no_condense = true,
             "--as-root" => o.as_root = true,
             "--context-window" => o.context_window = Some(val()?.parse().context("--context-window")?),
+            "--requests-per-minute" => o.rpm = Some(val()?.parse().context("--requests-per-minute")?),
             "--timeout" => o.timeout = Some(val()?.parse().context("--timeout")?),
             "--edit-mode" => {
                 o.old_string = match val()?.as_str() {
@@ -181,6 +184,9 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, 
     }
     if let Some(w) = o.context_window {
         cfg.context_window = w;
+    }
+    if let Some(r) = o.rpm {
+        cfg.provider.requests_per_minute = Some(r);
     }
     if let Some(u) = &o.base_url {
         cfg.provider.base_url = Some(u.clone());

@@ -211,8 +211,11 @@ impl Llm {
                 }
                 Err(e) => return Err(e),
             };
-            if ended || round >= 3 {
-                r.truncated |= !ended;
+            // 終わりの合図はあっても中身が空（本文もツール呼び出しも無い）の応答を返すプロバイダがある。
+            // そのまま返すと Bot の作業が黙って終わるので、切れたストリームと同じく送り直す
+            let empty = r.text.trim().is_empty() && r.calls.is_empty();
+            if (ended && !empty) || round >= 3 {
+                r.truncated |= !ended || empty;
                 return Ok(r);
             }
             tracing_warn(&format!("LLM stream ended before its finish signal (round {round}); sending the request again"));

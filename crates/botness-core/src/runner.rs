@@ -359,7 +359,22 @@ pub async fn ensure_container(spec: &ContainerSpec) -> Result<(String, RunnerCli
             args.push(format!("{}:/usr/local/bin/botness-runner:ro", spec.runner_path.display()));
             args.push(spec.image.clone());
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            docker(&refs).await?
+            match docker(&refs).await {
+                Ok(id) => id,
+                // コンテナを共有する Bot が同時に起動すると、片方の run は名前の衝突で失敗する。先に作られた方を使う
+                // （作成中のコンテナはすぐには inspect できないので、少し待ちながら見直す）
+                Err(e) => {
+                    let mut found = None;
+                    for _ in 0..20 {
+                        if let Ok(id) = docker(&["inspect", "-f", "{{.Id}}", &spec.name]).await {
+                            found = Some(id);
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    found.ok_or(e)?
+                }
+            }
         }
     };
     let client = RunnerClient::connect_retry(&spec.socket(), Duration::from_secs(30))

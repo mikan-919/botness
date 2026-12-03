@@ -152,6 +152,14 @@ pub struct BotToml {
     /// 画面での色（"#rrggbb"）とアイコン（絵文字や 1〜2 文字）。省略時は bot_id から色を決め、名前の頭文字を出す
     pub color: Option<String>,
     pub icon: Option<String>,
+    /// ベンチマーク用。ほかの Bot（bot_id）のコンテナと作業領域を共有する
+    pub container: Option<String>,
+    /// ベンチマーク用。Docker 既定の権限で起動し、コマンドを root で実行する
+    pub run_as_root: Option<bool>,
+    /// ベンチマーク用。承認は自動で通し、ask_user には「人がいない」と返す
+    pub unattended: Option<bool>,
+    /// condense と促す注記を使うか（既定 true）。false で自動の Compaction を 75% で動かす
+    pub condense: Option<bool>,
     #[serde(default)]
     pub approval: Approval,
 }
@@ -169,6 +177,10 @@ pub struct BotConfig {
     pub max_steps_per_wake: usize,
     pub color: Option<String>,
     pub icon: Option<String>,
+    pub container: Option<String>,
+    pub run_as_root: bool,
+    pub unattended: bool,
+    pub condense: bool,
     pub approval: Approval,
 }
 
@@ -223,6 +235,10 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         max_steps_per_wake: bot.max_steps_per_wake.unwrap_or(150),
         color: bot.color,
         icon: bot.icon,
+        container: bot.container,
+        run_as_root: bot.run_as_root.unwrap_or(false),
+        unattended: bot.unattended.unwrap_or(false),
+        condense: bot.condense.unwrap_or(true),
         approval: bot.approval,
     })
 }
