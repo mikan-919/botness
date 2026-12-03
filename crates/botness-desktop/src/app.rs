@@ -1081,8 +1081,9 @@ impl BotnessApp {
                                 })))
                                 .into_any_element()
                         } else {
-                            div()
+                            h_flex()
                                 .id("new-bot")
+                                .items_center()
                                 .mx_2()
                                 .px_2()
                                 .py_1p5()
