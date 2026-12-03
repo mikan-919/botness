@@ -1176,8 +1176,7 @@ impl BotnessApp {
         let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
 
         // 場所と取り直し
-        let root = ws.map(|w| w.host_root.clone()).unwrap_or_default();
-        let copy = root.clone();
+        let copy = ws.map(|w| w.host_root.clone()).unwrap_or_default();
         let id = bot.to_string();
         let top = v_flex()
             .py_2()
@@ -1191,7 +1190,6 @@ impl BotnessApp {
                         cx.notify();
                     })),
             )
-            .child(row("ws-path".into(), ico(IconName::Copy, c(pal::FAINT)), div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(root).into_any_element(), None))
             .child(
                 row("ws-refresh".into(), ico(Ico::Refresh, c(pal::TEXT)), strong("Refresh".into()), None)
                     .cursor_pointer()
