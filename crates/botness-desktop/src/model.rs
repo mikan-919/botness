@@ -60,6 +60,11 @@ impl Model {
         }
     }
 
+    /// 画面に出す Bot の名前（bot.toml の name、無ければ bot_id）
+    pub fn name_of(&self, id: &str) -> String {
+        self.bots.iter().find(|b| b.bot_id == id).map(|b| b.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.to_string())
+    }
+
     pub fn selected_bot(&self) -> Option<&BotSummary> {
         let id = self.selected.as_deref()?;
         self.bots.iter().find(|b| b.bot_id == id)
