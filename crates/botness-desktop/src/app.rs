@@ -12,6 +12,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -189,6 +190,12 @@ fn cleared_reason(r: &str) -> &'static str {
         "task_completed" => "Unloaded from context when the task finished",
         _ => "Cleared from context",
     }
+}
+
+/// Markdown として描く文（Bot の発言や人の発言）。選択してコピーできる
+fn md(id: String, text: &str, window: &mut Window, cx: &mut App) -> TextView {
+    let style = TextViewStyle { is_dark: true, highlight_theme: cx.theme().highlight_theme.clone(), ..Default::default() }.paragraph_gap(rems(0.6));
+    TextView::markdown(SharedString::from(id), text.to_string(), window, cx).style(style).selectable(true)
 }
 
 /// botness の注記を 1 行で言うと何か
@@ -1122,7 +1129,7 @@ impl BotnessApp {
         self.fold_row(id, icon, parts, color, pending && !waiting, body, cx)
     }
 
-    fn render_entry(&self, e: &TimelineEntry, cx: &mut Context<Self>) -> AnyElement {
+    fn render_entry(&self, e: &TimelineEntry, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match e.role.as_str() {
             "user" => {
                 let text = e.payload["text"].as_str().unwrap_or("").to_string();
@@ -1167,7 +1174,7 @@ impl BotnessApp {
                 if matches!(source, "user" | "deliverable_changes") {
                     // 人の発言は枠付きの吹き出しにして、Bot や botness の文と見分けられるようにする
                     let bubble = (!body.trim().is_empty()).then(|| {
-                        div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(body)
+                        div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx))
                     });
                     let who = div().text_xs().text_color(c(pal::MUTED)).child(source_label(source));
                     return Self::turn(Some(e.seq), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
@@ -1210,7 +1217,7 @@ impl BotnessApp {
     }
 
     /// Bot の 1 手（思考・発言・ツール呼び出し）を作業の枠に並べる項目にする。with_text が false なら発言は除く
-    fn render_steps(&self, e: &TimelineEntry, with_text: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_steps(&self, e: &TimelineEntry, with_text: bool, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let text = e.payload["text"].as_str().unwrap_or("").trim().to_string();
         let thinking = e.payload["thinking"].as_str().unwrap_or("").trim().to_string();
         let calls: Vec<Value> = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
@@ -1240,7 +1247,7 @@ impl BotnessApp {
         }
         if with_text && !text.is_empty() {
             // 途中の発言は作業の一部として控えめに。枠の外に出る最後の返答だけを本文の色にする
-            out.push(div().py_0p5().text_sm().text_color(c(pal::MUTED)).child(text).into_any_element());
+            out.push(div().py_0p5().text_sm().text_color(c(pal::MUTED)).child(md(format!("md-step-{}", e.seq), &text, window, cx)).into_any_element());
         }
         out.extend(calls.iter().map(|call| self.render_call(call, cx)));
         out
@@ -1265,7 +1272,7 @@ impl BotnessApp {
                 continue;
             }
             let is_answer = answer.is_some() && i + 1 == entries.len();
-            items.extend(self.render_steps(e, !is_answer, cx));
+            items.extend(self.render_steps(e, !is_answer, window, cx));
         }
         let live_text = if live { self.model.live.get(&bot).cloned().unwrap_or_default() } else { String::new() };
         if live {
@@ -1284,7 +1291,8 @@ impl BotnessApp {
         let key = seqs.first().copied().unwrap_or(u64::MAX);
         let size = (items.len(), live_text.len());
         let steps = (!items.is_empty()).then(|| self.steps_box(key, last, size, items, window));
-        let body = v_flex().gap_1().children(steps).children(answer.map(|t| div().pt_1().text_color(c(pal::TEXT)).child(t)));
+        let answer = answer.map(|t| div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &t, window, cx)));
+        let body = v_flex().gap_1().children(steps).children(answer);
         Self::turn(seqs.first().copied(), div().text_xs().text_color(c(pal::FAINT)).child(bot), body).into_any_element()
     }
 
@@ -1354,7 +1362,7 @@ impl BotnessApp {
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let row = match self.rows.get(ix).cloned() {
             Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
-                Some(e) => self.render_entry(&e, cx),
+                Some(e) => self.render_entry(&e, window, cx),
                 None => div().into_any_element(),
             },
             Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, ix + 1 == self.rows.len(), window, cx),
