@@ -62,6 +62,9 @@ const WS_WIDTH: f32 = 320.;
 const DIFF_WIDTH: f32 = 560.;
 /// 差分の欄で 1 ファイルに出す最大の行数
 const DIFF_FILE_LINES: usize = 400;
+/// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
+const TOOLBAR_TOP: f32 = 14.;
+const SIDE_TOP: f32 = 58.;
 /// ワークスペース欄のカードの周りの余白
 const WS_MARGIN: f32 = 16.;
 const WS_REFRESH_SECS: u64 = 8;
@@ -1113,7 +1116,7 @@ impl BotnessApp {
     // 会話の列
     // ------------------------------------------------------------------
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(&self) -> impl IntoElement {
         let Some(b) = self.model.selected_bot().cloned() else {
             let msg = match self.model.conn {
                 Conn::Connected if self.model.bots.is_empty() => "No bots yet. Press + New bot on the left to add one.",
@@ -1121,15 +1124,6 @@ impl BotnessApp {
                 _ => "Waiting for botnessd. Start it with `botnessd` and this window connects on its own.",
             };
             return h_flex().px_8().pl(px(32. + GUTTER)).pt_8().pb_4().child(div().text_color(c(pal::MUTED)).child(msg));
-        };
-        let id = b.bot_id.clone();
-        let ws_toggle = self.render_ws_toggle(&id, cx);
-        let act = |key: &'static str, label: &'static str, msg: fn(String) -> TuiToDaemon| {
-            let id = id.clone();
-            button(key, label, Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
-                this.send(msg(id.clone()));
-                cx.notify();
-            }))
         };
         let status_color = match b.status {
             BotStatus::WaitingItem => c(pal::AMBER),
@@ -1155,54 +1149,58 @@ impl BotnessApp {
                         .child(div().text_color(c(pal::FAINT)).child(b.model_id.clone())),
                 ),
             )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(ws_toggle)
-                    .when(b.status == BotStatus::Running, |d| d.child(act("interrupt", "Interrupt", |b| TuiToDaemon::CancelBot { bot_id: b })))
-                    .when(matches!(b.status, BotStatus::Stopped | BotStatus::Error), |d| {
-                        d.child(act("start", "Start", |b| TuiToDaemon::StartBot { bot_id: b }))
-                    })
-                    .when(!matches!(b.status, BotStatus::Stopped), |d| d.child(act("stop", "Stop container", |b| TuiToDaemon::StopBot { bot_id: b })))
-                    .child(act("reload", "Reload settings", |b| TuiToDaemon::ReloadBot { bot_id: b }))
-                    .child(button("settings", "Edit settings", Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_settings(b.bot_id.clone(), window, cx)
-                    }))),
-            )
     }
 
-    /// ヘッダーの Workspace ボタン。会話の右のワークスペース欄を出し入れする
-    fn render_ws_toggle(&self, bot: &str, cx: &mut Context<Self>) -> AnyElement {
-        let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
-        // ボタンにも変更の量を出す（開かなくても作業が進んでいるか分かるように）
-        let (added, removed) = ws.map_or((0, 0), |w| w.repos.iter().flat_map(|r| &r.files).fold((0, 0), |(a, r), f| (a + f.added, r + f.removed)));
-        let open = self.ws_open;
-        let id = bot.to_string();
-        let toggle = h_flex()
-            .id("ws-toggle")
-            .px_3()
-            .py_1()
-            .gap_2()
-            .rounded(px(6.))
-            .text_sm()
-            .cursor_pointer()
-            .whitespace_nowrap()
-            .text_color(c(pal::MUTED))
-            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-            .when(open, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-            .child(ico(Ico::GitBranch, c(pal::FAINT)))
-            .child("Workspace")
-            .when(added + removed > 0, |d| {
-                d.child(div().text_xs().text_color(c(pal::GREEN)).child(format!("+{added}"))).child(div().text_xs().text_color(c(pal::ROSE)).child(format!("−{removed}")))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.ws_open = !this.ws_open;
-                if this.ws_open {
-                    this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
-                }
+    /// 右上のアイコンのボタンの並び（選んでいる Bot の操作）。名前は吹き出しで出す
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = self.model.selected_bot().cloned()?;
+        let tool = |key: &'static str, icon: Icon, tip: &'static str, active: bool| {
+            div()
+                .id(key)
+                .size(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .when(active, |d| d.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
+                .when(!active, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                .child(icon.size_4())
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+        };
+        let send = |msg: fn(String) -> TuiToDaemon| {
+            let id = b.bot_id.clone();
+            cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.send(msg(id.clone()));
                 cx.notify();
-            }));
-        toggle.into_any_element()
+            })
+        };
+        let id = b.bot_id.clone();
+        let ws = tool("tb-workspace", Icon::new(IconName::PanelRight), "Workspace", self.ws_open).on_click(cx.listener(move |this, _, _, cx| {
+            this.ws_open = !this.ws_open;
+            if this.ws_open {
+                this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
+            }
+            cx.notify();
+        }));
+        let id = b.bot_id.clone();
+        let settings = tool("tb-settings", Icon::new(IconName::Settings), "Edit settings", self.settings.is_some())
+            .on_click(cx.listener(move |this, _, window, cx| this.open_settings(id.clone(), window, cx)));
+        Some(
+            h_flex()
+                .gap_1()
+                .when(b.status == BotStatus::Running, |d| d.child(tool("tb-interrupt", Icon::new(Ico::Stop), "Interrupt", false).on_click(send(|b| TuiToDaemon::CancelBot { bot_id: b }))))
+                .when(matches!(b.status, BotStatus::Stopped | BotStatus::Error), |d| {
+                    d.child(tool("tb-start", Icon::new(Ico::Play), "Start", false).on_click(send(|b| TuiToDaemon::StartBot { bot_id: b })))
+                })
+                .when(!matches!(b.status, BotStatus::Stopped), |d| {
+                    d.child(tool("tb-stop", Icon::new(Ico::Power), "Stop container", false).on_click(send(|b| TuiToDaemon::StopBot { bot_id: b })))
+                })
+                .child(tool("tb-reload", Icon::new(Ico::Refresh), "Reload settings", false).on_click(send(|b| TuiToDaemon::ReloadBot { bot_id: b })))
+                .child(settings)
+                .child(ws)
+                .into_any_element(),
+        )
     }
 
     /// ワークスペース欄。アイコン・見出し・右の補足の行を、細い線で区切った節に並べたカード
@@ -2414,7 +2412,7 @@ impl Render for BotnessApp {
                     .collect();
                 let convo = v_flex()
                     .size_full()
-                    .child(centered(self.render_header(cx)))
+                    .child(centered(self.render_header()))
                     .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
                     .child(centered(v_flex().children(decisions)))
                     .when(sel.is_some(), |d| {
@@ -2473,19 +2471,23 @@ impl Render for BotnessApp {
                 let side = sel
                     .filter(|_| self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
                     .map(|bot| match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
-                        Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).child(self.render_diff_pane(p, cx)),
-                        None => div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).child(self.render_ws_panel(&bot, cx)),
+                        Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_diff_pane(p, cx)),
+                        None => div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_ws_panel(&bot, cx)),
                     });
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
             }
         };
         let preview = self.render_task_preview(window, cx);
+        // 右上の操作ボタン（全体の設定画面では出さない）
+        let toolbar = if self.app_settings { None } else { self.render_toolbar(cx) };
         h_flex()
             .size_full()
             .bg(c(pal::BG))
             .text_color(c(pal::TEXT))
             .child(self.render_sidebar(cx))
             .child(div().flex_1().h_full().min_w_0().child(column))
+            .relative()
+            .when_some(toolbar, |d, t| d.child(div().absolute().top(px(TOOLBAR_TOP)).right(px(WS_MARGIN)).child(t)))
             .children(preview)
     }
 }
