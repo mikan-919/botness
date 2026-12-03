@@ -80,7 +80,7 @@ struct StateInner {
 }
 
 /// 60fps の 1 フレームで、残りのスクロール量のうち動かす割合（LERP の係数）。小さいほど長く尾を引く
-const SMOOTH_STEP: f32 = 0.05;
+const SMOOTH_STEP: f32 = 0.1;
 
 /// Whether the list is scrolling from top to bottom or bottom to top.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1088,12 +1088,6 @@ impl Element for List {
         cx: &mut App,
     ) {
         let current_view = window.current_view();
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for item in &mut prepaint.layout.item_layouts {
-                item.element.paint(window, cx);
-            }
-        });
-
         let list_state = self.state.clone();
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
@@ -1147,6 +1141,13 @@ impl Element for List {
                     window,
                     cx,
                 )
+            }
+        });
+        // botness: 項目はホイールの処理を登録したあとに描く。Bubble の段は後に登録したものから呼ばれるので、
+        // 項目の中のスクロール領域が先にホイールを受け取り、stop_propagation でリストのスクロールを止められる
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for item in &mut prepaint.layout.item_layouts {
+                item.element.paint(window, cx);
             }
         });
     }

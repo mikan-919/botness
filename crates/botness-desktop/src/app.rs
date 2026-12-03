@@ -1350,6 +1350,20 @@ impl BotnessApp {
                     .max_h(px(STEPS_HEIGHT))
                     .overflow_y_scroll()
                     .track_scroll(&st.handle)
+                    .on_scroll_wheel({
+                        // 枠の中でまだ動ける向きなら、タイムライン全体には伝えない。枠の端に着いていたら全体を動かす
+                        let handle = st.handle.clone();
+                        move |ev: &ScrollWheelEvent, window, cx| {
+                            let dy = ev.delta.pixel_delta(window.line_height()).y;
+                            // この枠のスクロールは先に済んでいるので、動かす前の位置に戻して比べる
+                            let before = -(f32::from(handle.offset().y) - f32::from(dy));
+                            let max = f32::from(handle.max_offset().height);
+                            let dy = f32::from(dy);
+                            if (dy > 0. && before > 0.5) || (dy < 0. && before < max - 0.5) {
+                                cx.stop_propagation();
+                            }
+                        }
+                    })
                     .gap_1()
                     .children(items),
             )
