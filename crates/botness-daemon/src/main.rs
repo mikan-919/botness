@@ -47,10 +47,15 @@ impl Host for DaemonHost {
     }
 }
 
+/// wake がエラーで終わったときに自分でやり直す回数
+const WORK_RETRIES: u32 = 5;
+
 #[derive(Default)]
 struct Worker {
     running: bool,
     again: bool,
+    /// 続けてエラーで終わった回数。やり直しの間隔に使い、うまく終われば 0 に戻す
+    failures: u32,
 }
 
 /// 1 Bot 分の状態。rt が None なら停止中
@@ -372,8 +377,31 @@ impl Daemon {
         let d = self.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = d.work(&slot).await {
-                    d.error(&format!("bot {}", slot.id), &e);
+                match d.work(&slot).await {
+                    Ok(()) => slot.worker.lock().unwrap().failures = 0,
+                    Err(e) => {
+                        d.error(&format!("bot {}", slot.id), &e);
+                        // エラーのまま置くと、dispatcher は idle でない Bot に仕事を渡さないので二度と動かない。
+                        // 間を空けて（30 秒から倍々、上限 8 分）自分でやり直す。キャンセルや停止のあとはやり直さない
+                        let n = {
+                            let mut w = slot.worker.lock().unwrap();
+                            w.failures += 1;
+                            w.failures
+                        };
+                        if n <= WORK_RETRIES {
+                            let (d, id) = (d.clone(), slot.id.clone());
+                            let pause = Duration::from_secs(30 << (n - 1).min(4));
+                            eprintln!("botnessd: bot {id}: retrying in {pause:?} ({n}/{WORK_RETRIES})");
+                            tokio::spawn(async move {
+                                tokio::time::sleep(pause).await;
+                                let errored = d.store.with(|db| Ok(db.bot(&id)?.map(|b| b.status) == Some(BotStatus::Error))).unwrap_or(false);
+                                if errored {
+                                    d.engine.set_status(&id, BotStatus::Idle).ok();
+                                    d.kick(&id);
+                                }
+                            });
+                        }
+                    }
                 }
                 let mut w = slot.worker.lock().unwrap();
                 if w.again {
@@ -696,6 +724,11 @@ impl Daemon {
                 if slot.rt.lock().await.is_none() {
                     let cfg = config::load_bot(&self.home, Some(&bot_id)).map_err(anyhow::Error::msg)?;
                     self.start(&slot, cfg).await?;
+                } else if self.store.with(|db| Ok(db.bot(&bot_id)?.map(|b| b.status) == Some(BotStatus::Error)))? {
+                    // 動いているがエラーで止まった Bot は、やり直しの回数を戻してすぐ動かす
+                    slot.worker.lock().unwrap().failures = 0;
+                    self.engine.set_status(&bot_id, BotStatus::Idle)?;
+                    self.kick(&bot_id);
                 }
                 self.emit(self.snapshot());
             }
