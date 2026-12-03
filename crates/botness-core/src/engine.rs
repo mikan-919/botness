@@ -563,14 +563,11 @@ impl Engine {
         } else if r.truncated {
             Some(TRUNCATED_NOTE)
         } else if bot.shared_task.lock().unwrap().is_some() && bot.task_summary.lock().unwrap().is_none() {
-            // 最後にツールを使ってから入れた確認の数。BLOCKED で始まる応答か、上限に達したら終わりとして受け取る
+            // 最後にツールを使ってから（または新しい依頼が届いてから）入れた確認の数。
+            // BLOCKED で始まる応答か、上限に達したら終わりとして受け取る
             let entries = self.store.with(|db| db.entries(id))?;
-            let notes = entries
-                .iter()
-                .rev()
-                .take_while(|e| e.role != "tool_result")
-                .filter(|e| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE))
-                .count();
+            let is_note = |e: &&Entry| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE);
+            let notes = entries.iter().rev().take_while(|e| e.role != "tool_result" && (e.role != "user" || is_note(e))).filter(is_note).count();
             (notes < CONFIRM_STOP_MAX && !r.text.trim_start().starts_with("BLOCKED")).then_some(CONFIRM_STOP_NOTE)
         } else {
             None
