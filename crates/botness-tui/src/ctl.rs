@@ -14,7 +14,9 @@ pub const USAGE: &str = "usage: botness ctl <command>
   watch [bot]                    stream daemon events
   resolve <item> approve | deny [reason] | reply <text> | dismiss | edit <json>
                  | changes <summary> [path:line:comment ...]
-  start|stop|cancel|reload <bot>";
+  start|stop|cancel|reload <bot>
+  pair                           print a one-time link that pairs a device through the relay
+  devices [rm <public_key>]       list or remove paired devices";
 
 pub async fn main(args: Vec<String>) -> Result<i32> {
     let mut c = Client::connect(&botness_client::Endpoint::from_env()?).await?;
@@ -125,6 +127,36 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
                 return expect_no_error(&mut c).await;
             }
             wait_ack(&mut c, Duration::from_secs(120)).await
+        }
+        ["pair"] => {
+            c.send(&TuiToDaemon::CreatePairLink).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::PairLink { url }) => {
+                    println!("{url}");
+                    eprintln!("Open this link on the device to pair. It works once and expires in {} minutes.", botness_protocol::PAIR_LINK_TTL_SECS / 60);
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        ["devices", rest @ ..] => {
+            let m = match rest {
+                [] => TuiToDaemon::ListDevices,
+                ["rm", key] => TuiToDaemon::RemoveDevice { public_key: key.to_string() },
+                _ => bail!("{USAGE}"),
+            };
+            c.send(&m).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::Devices { devices }) => {
+                    for d in devices {
+                        println!("{}  {:<24} {}", d.public_key, d.name, d.paired_at);
+                    }
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
         }
         _ => {
             eprintln!("{USAGE}");

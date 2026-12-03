@@ -267,6 +267,8 @@ impl Model {
                 self.set_status(format!("{author_bot} {what}: {}", botness_client::short(&content, 120)));
             }
             DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
+            DaemonToTui::DevicePaired { device } => self.set_status(format!("paired a new device: {}", device.name)),
+            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::GlobalConfig { .. }

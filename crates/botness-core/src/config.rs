@@ -119,6 +119,8 @@ pub struct GlobalConfig {
     pub runner_path: Option<PathBuf>,
     /// 指定すると daemon.sock に加えて TCP でも待ち受ける（例 "127.0.0.1:7878"）。Windows のデスクトップアプリ用
     pub daemon_tcp: Option<String>,
+    /// 指定するとリレー（例 "https://relay.example.com"）に接続し、ペアリングした端末からの E2EE の接続を受ける
+    pub relay_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

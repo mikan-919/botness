@@ -11,6 +11,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 base64 = "0.22"
 sha2 = "0.10"
+getrandom = "0.3"
 anyhow = "1"
 # wss の TLS。暗号の実装は ring に固定する（ワークスペースの reqwest と同じ）
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

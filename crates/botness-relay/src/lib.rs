@@ -75,7 +75,13 @@ pub fn b64(b: &[u8]) -> String {
 
 /// 32 バイトの乱数（base64url）。部屋の秘密に使う
 pub fn random_secret() -> String {
-    b64(&Keypair::generate().private)
+    b64(&random_bytes::<32>())
+}
+
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).expect("getrandom");
+    b
 }
 
 /// 部屋の ID: sha256(secret) の先頭 16 バイトの 16 進（relay/src/index.ts の roomOf と同じ）

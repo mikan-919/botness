@@ -9,3 +9,4 @@ botness-protocol = { path = "../botness-protocol" }
 tokio = { version = "1", features = ["net", "io-util", "rt", "time", "process"] }
 serde_json = "1"
 anyhow = "1"
+botness-relay = { path = "../botness-relay" }
