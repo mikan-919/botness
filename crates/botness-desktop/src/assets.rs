@@ -23,6 +23,7 @@ own_icons! {
     GitBranch = "git-branch.svg",
     GitCommit = "git-commit-horizontal.svg",
     FileDiff = "file-diff.svg",
+    Refresh = "refresh-cw.svg",
     Package = "package.svg",
     Brain = "brain.svg",
     FilePen = "file-pen-line.svg",

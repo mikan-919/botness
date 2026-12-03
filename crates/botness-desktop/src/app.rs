@@ -57,7 +57,7 @@ fn centered(child: impl IntoElement) -> Div {
 const OUTPUT_LINES: usize = 400;
 
 /// 会話の右のワークスペース欄の幅と、取り直す間隔
-const WS_WIDTH: f32 = 340.;
+const WS_WIDTH: f32 = 320.;
 /// ワークスペース欄のカードの周りの余白
 const WS_MARGIN: f32 = 16.;
 const WS_REFRESH_SECS: u64 = 8;
@@ -1153,153 +1153,160 @@ impl BotnessApp {
         toggle.into_any_element()
     }
 
+    /// ワークスペース欄。アイコン・見出し・右の補足の行を、細い線で区切った節に並べたカード
     fn render_ws_panel(&self, bot: &str, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        let section = || v_flex().px_5().py_4().gap_3().border_t_1().border_color(c(pal::LINE));
-        let label = |s: String| div().text_xs().text_color(c(pal::FAINT)).child(s);
-        let copy_row = |key: String, icon: Icon, text: String, copy: String| {
-            let t = copy;
+        // 1 行: 左にアイコン、見出し、右に補足（矢印や数）
+        let row = |id: SharedString, icon: Icon, label: AnyElement, right: Option<AnyElement>| {
             h_flex()
-                .id(SharedString::from(key))
-                .gap_2()
-                .min_w_0()
-                .cursor_pointer()
-                .text_color(c(pal::MUTED))
-                .hover(|s| s.text_color(c(pal::TEXT)))
-                .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
-                .child(div().min_w_0().truncate().text_sm().child(text))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
-                    this.model.set_status(format!("Copied {t}"));
-                    cx.notify();
-                }))
+                .id(id)
+                .h(px(34.))
+                .px_5()
+                .gap_3()
+                .items_center()
+                .text_sm()
+                .child(div().w(px(18.)).flex_none().flex().justify_center().child(icon.size_4()))
+                .child(div().flex_1().min_w_0().flex().items_center().gap_2().child(label))
+                .children(right)
         };
+        let muted = |s: String| div().min_w_0().truncate().text_color(c(pal::MUTED)).child(s).into_any_element();
+        let strong = |s: String| div().min_w_0().truncate().text_color(c(pal::TEXT)).font_weight(FontWeight::MEDIUM).child(s).into_any_element();
+        let section = || v_flex().py_2().border_t_1().border_color(c(pal::LINE));
+        let card = v_flex().w_full().max_h_full().py_1().bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(14.));
+        let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
+
+        // 場所と取り直し
+        let root = ws.map(|w| w.host_root.clone()).unwrap_or_default();
+        let copy = root.clone();
         let id = bot.to_string();
-        let head = h_flex()
-            .pl_5()
-            .pr_3()
-            .py_3()
-            .gap_2()
-            .child(div().flex_1().text_sm().font_weight(FontWeight::SEMIBOLD).child(format!("{bot} workspace")))
-            .child(button("ws-refresh", "Refresh", Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
-                this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
-                cx.notify();
-            })))
-            .child(button("ws-close", "Close", Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                this.ws_open = false;
-                cx.notify();
-            })));
-        let Some(ws) = self.ws.as_ref().filter(|w| w.bot_id == bot) else {
-            return v_flex().w_full().max_h_full().bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(12.)).child(head)
-                .child(section().child(label("Loading…".into()))).into_any_element();
+        let top = v_flex()
+            .py_2()
+            .child(
+                row("ws-loc".into(), ico(IconName::Bot, c(pal::MUTED)), muted(format!("{bot} · /workspace")), Some(ico(IconName::Folder, c(pal::MUTED)).into_any_element()))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        this.model.set_status(format!("Copied {copy}"));
+                        cx.notify();
+                    })),
+            )
+            .child(row("ws-path".into(), ico(IconName::Copy, c(pal::FAINT)), div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(root).into_any_element(), None))
+            .child(
+                row("ws-refresh".into(), ico(Ico::Refresh, c(pal::TEXT)), strong("Refresh".into()), None)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
+                        cx.notify();
+                    })),
+            );
+        let mut card = card.child(top);
+        let Some(ws) = ws else {
+            return card.child(section().child(row("ws-loading".into(), ico(IconName::LoaderCircle, c(pal::FAINT)), muted("Loading…".into()), None))).into_any_element();
         };
-        let mut col = v_flex().w_full().max_h_full().bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(12.)).child(head);
-        // 場所。クリックでパスを写す
-        col = col.child(
-            section()
-                .child(copy_row("ws-root".into(), ico(IconName::FolderOpen, c(pal::FAINT)), ws.host_root.clone(), ws.host_root.clone()))
-                .child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).child("Seen by the bot as /workspace. Click a path to copy it.")),
-        );
-        // リポジトリごとの git の状態
-        let mut repos = section().child(label("Git".into()));
+
+        // リポジトリごとに 1 節: ブランチ、最新のコミット、コミットしていない変更
         if ws.repos.is_empty() {
-            repos = repos.child(div().text_sm().text_color(c(pal::MUTED)).child("No git repository in the workspace."));
+            card = card.child(section().child(row("ws-norepo".into(), ico(Ico::GitBranch, c(pal::FAINT)), muted("No git repository".into()), None)));
         }
         for (ix, r) in ws.repos.iter().enumerate() {
             let (a, d) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
-            let where_ = if r.path == "." { "/workspace".to_string() } else { format!("/workspace/{}", r.path) };
-            let mut block = v_flex()
-                .gap_2()
-                .when(ix > 0, |d| d.pt_3())
+            let key = format!("ws-files-{}", r.path);
+            let open = self.expanded.contains(&key);
+            let mut right = h_flex().gap_2().items_center().text_xs().text_color(c(pal::MUTED));
+            if r.path != "." {
+                right = right.child(div().text_color(c(pal::FAINT)).child(r.path.clone()));
+            }
+            if let Some((up, down)) = r.ahead_behind.filter(|(u, d)| u + d > 0) {
+                right = right.child(format!("↑{up} ↓{down}"));
+            }
+            let toggle_key = key.clone();
+            let mut sec = section()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(ico(Ico::GitBranch, c(pal::FAINT))))
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(r.branch.clone()))
-                        .child(div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(where_))
-                        .when_some(r.ahead_behind.filter(|(a, b)| a + b > 0), |d, (a, b)| d.child(div().text_xs().text_color(c(pal::MUTED)).child(format!("↑{a} ↓{b}")))),
+                    row(SharedString::from(format!("ws-branch-{ix}")), ico(Ico::GitBranch, c(pal::MUTED)), strong(r.branch.clone()), Some(
+                        right.child(ico(if open { IconName::ChevronUp } else { IconName::ChevronDown }, c(pal::MUTED))).into_any_element(),
+                    ))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(toggle_key.clone(), cx))),
                 )
-                .when(!r.head.is_empty(), |d| {
-                    d.child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(c(pal::MUTED))
-                            .child(div().w(px(16.)).flex_none().flex().justify_center().child(ico(Ico::GitCommit, c(pal::FAINT))))
-                            .child(div().min_w_0().truncate().child(r.head.clone())),
-                    )
-                });
-            if r.files.is_empty() {
-                block = block.child(h_flex().gap_2().text_sm().text_color(c(pal::FAINT)).child(div().w(px(16.)).flex_none()).child("No uncommitted changes"));
+                .child(row(
+                    SharedString::from(format!("ws-head-{ix}")),
+                    ico(Ico::GitCommit, c(pal::MUTED)),
+                    if r.head.is_empty() { muted("No commits yet".into()) } else { muted(r.head.clone()) },
+                    None,
+                ));
+            let counts = h_flex()
+                .gap_2()
+                .text_xs()
+                .font_family(mono.clone())
+                .child(div().text_color(if a > 0 { c(pal::GREEN) } else { c(pal::FAINT) }).child(format!("+{a}")))
+                .child(div().text_color(if d > 0 { c(pal::ROSE) } else { c(pal::FAINT) }).child(format!("-{d}")))
+                .into_any_element();
+            let label = h_flex()
+                .gap_2()
+                .child(div().text_color(c(pal::TEXT)).child("Changes"))
+                .child(div().text_color(c(pal::FAINT)).child(if r.files.is_empty() { "clean".to_string() } else { format!("{} uncommitted", r.files.len()) }))
+                .into_any_element();
+            let changes = row(SharedString::from(format!("ws-changes-{ix}")), ico(Ico::FileDiff, c(pal::MUTED)), label, Some(counts));
+            let changes = if r.files.is_empty() {
+                changes
             } else {
                 let (bot, repo) = (bot.to_string(), r.path.clone());
-                block = block.child(
-                    h_flex()
-                        .id(("ws-changes", ix))
-                        .gap_2()
-                        .px_1()
-                        .mx(px(-4.))
-                        .py_0p5()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_sm()
-                        .hover(|s| s.bg(c(pal::HOVER)))
-                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(ico(Ico::FileDiff, c(pal::FAINT))))
-                        .child(div().flex_1().child(format!("Changes · {} file(s), uncommitted", r.files.len())))
-                        .child(div().text_xs().text_color(c(pal::GREEN)).child(format!("+{a}")))
-                        .child(div().text_xs().text_color(c(pal::ROSE)).child(format!("−{d}")))
-                        .child(ico(IconName::ChevronRight, c(pal::FAINT)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
-                            this.model.set_status("Loading the diff…".into());
-                            cx.notify();
-                        })),
-                );
-                for f in r.files.iter().take(8) {
-                    block = block.child(
+                changes.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
+                    this.model.set_status("Loading the diff…".into());
+                    cx.notify();
+                }))
+            };
+            sec = sec.child(changes);
+            // ブランチの行を押すと、変わったファイルを並べる
+            if open {
+                for f in r.files.iter().take(12) {
+                    sec = sec.child(
                         h_flex()
+                            .h(px(26.))
+                            .pl(px(50.))
+                            .pr_5()
                             .gap_2()
-                            .pl(px(24.))
+                            .items_center()
                             .font_family(mono.clone())
                             .text_xs()
                             .text_color(c(pal::MUTED))
-                            .child(div().w(px(12.)).flex_none().text_color(c(pal::FAINT)).child(f.status.clone()))
+                            .child(div().w(px(10.)).flex_none().text_color(c(pal::FAINT)).child(f.status.clone()))
                             .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
                             .child(div().text_color(c(pal::GREEN)).child(format!("+{}", f.added)))
-                            .child(div().text_color(c(pal::ROSE)).child(format!("−{}", f.removed))),
+                            .child(div().text_color(c(pal::ROSE)).child(format!("-{}", f.removed))),
                     );
                 }
-                if r.files.len() > 8 {
-                    block = block.child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).child(format!("… {} more", r.files.len() - 8)));
+                if r.files.len() > 12 {
+                    sec = sec.child(div().pl(px(50.)).pb_1().text_xs().text_color(c(pal::FAINT)).child(format!("… {} more", r.files.len() - 12)));
                 }
             }
-            repos = repos.child(block);
+            card = card.child(sec);
         }
-        col = col.child(repos);
-        // shared task の受け渡し場所
-        let mut arts = section().child(label("Artifacts".into()));
+
+        // この Bot の shared task の受け渡し場所。押すと場所を写す
+        let mut arts = section();
         if ws.artifacts.is_empty() {
-            arts = arts.child(div().text_sm().text_color(c(pal::MUTED)).child("No shared tasks for this bot yet."));
+            arts = arts.child(row("ws-noart".into(), ico(Ico::Package, c(pal::FAINT)), muted("No shared tasks yet".into()), None));
         }
-        for (ix, a) in ws.artifacts.iter().take(6).enumerate() {
+        for (ix, a) in ws.artifacts.iter().take(5).enumerate() {
             let path = format!("{}/{}", ws.artifacts_root, a.task_id);
+            let right = div().text_xs().text_color(c(pal::FAINT)).child(if a.files.is_empty() { a.status.clone() } else { format!("{} · {}", a.files.len(), a.status) });
             arts = arts.child(
-                v_flex()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(copy_row(format!("ws-art-{ix}"), ico(Ico::Package, c(pal::FAINT)), a.scope.clone(), path.clone())))
-                            .child(div().text_xs().text_color(c(pal::FAINT)).child(a.status.clone())),
-                    )
-                    .child(div().pl(px(24.)).text_xs().text_color(c(pal::FAINT)).truncate().child(if a.files.is_empty() {
-                        format!("/artifacts/{} · empty", a.task_id)
-                    } else {
-                        a.files.join(", ")
-                    }))
+                row(SharedString::from(format!("ws-art-{ix}")), ico(Ico::Package, c(pal::MUTED)), muted(a.scope.clone()), Some(right.into_any_element()))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                        this.model.set_status(format!("Copied {path}"));
+                        cx.notify();
+                    })),
             );
         }
-        col.child(arts).overflow_y_scrollbar().into_any_element()
+        card.child(arts).overflow_y_scrollbar().into_any_element()
     }
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
