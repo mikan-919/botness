@@ -204,6 +204,22 @@ fn md(id: String, text: &str, window: &mut Window, cx: &mut App) -> TextView {
     TextView::markdown(SharedString::from(id), text.to_string(), window, cx).style(style).selectable(true)
 }
 
+/// Bot に渡した文を、botness が前に付けた共有コンテキストの更新と、依頼の本文に分ける。
+/// context_len は daemon が記録した前置きの長さ。無い古い記録は最後の空行で分ける
+/// （更新の中身にも空行があるので、最初の空行では分けられない）
+fn split_context(text: &str, context_len: Option<u64>) -> (Option<String>, String) {
+    let Some(rest) = text.strip_prefix("[shared_context updates]\n") else { return (None, text.to_string()) };
+    let at = match context_len.map(|n| n as usize).filter(|&n| text.is_char_boundary(n)) {
+        Some(n) => n,
+        None => match rest.rfind("\n\n") {
+            Some(i) => text.len() - rest.len() + i + 2,
+            None => text.len(),
+        },
+    };
+    let ctx = text[..at].trim_start_matches("[shared_context updates]\n").trim_end().to_string();
+    (Some(ctx), text[at..].to_string())
+}
+
 /// botness の注記を 1 行で言うと何か
 fn note_summary(text: &str) -> &str {
     if text.contains("not called `finish_task`") || text.contains("You replied without calling a tool") {
@@ -1166,15 +1182,9 @@ impl BotnessApp {
                 }
                 let source = e.payload["source"].as_str().unwrap_or("user");
                 // 前に付いた共有コンテキストの更新は、発言と分けて畳んだ 1 行にする
-                let (ctx, body) = match text.strip_prefix("[shared_context updates]\n") {
-                    Some(rest) => match rest.split_once("\n\n") {
-                        Some((c, b)) => (Some(c.to_string()), b.to_string()),
-                        None => (Some(rest.to_string()), String::new()),
-                    },
-                    None => (None, text),
-                };
+                let (ctx, body) = split_context(&text, e.payload["context_len"].as_u64());
                 let ctx_row = ctx.map(|c| {
-                    let n = c.lines().filter(|l| l.starts_with('#')).count();
+                    let n = c.lines().filter(|l| l.strip_prefix('#').is_some_and(|r| r.starts_with(|ch: char| ch.is_ascii_digit()) && r.contains(" @"))).count();
                     self.system_row(format!("ctx-{}", e.seq), "Shared context", &format!("{n} update(s) from other bots"), &c, cx)
                 });
                 if matches!(source, "user" | "deliverable_changes") {
@@ -1902,5 +1912,23 @@ impl Render for BotnessApp {
             }
         };
         h_flex().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(self.render_sidebar(cx)).child(div().flex_1().h_full().min_w_0().child(column))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_context;
+
+    #[test]
+    fn split_context_uses_recorded_length_even_with_blank_lines_inside() {
+        let ctx = "[shared_context updates]\n#1 @qa fact: line\n\nmore of the same entry\n\n";
+        let text = format!("{ctx}hello\n\nworld");
+        let (c, body) = split_context(&text, Some(ctx.len() as u64));
+        assert_eq!(c.as_deref(), Some("#1 @qa fact: line\n\nmore of the same entry"));
+        assert_eq!(body, "hello\n\nworld");
+        // 長さの無い古い記録は最後の空行で分ける
+        let (c, body) = split_context(&format!("{ctx}hello"), None);
+        assert_eq!((c.as_deref(), body.as_str()), (Some("#1 @qa fact: line\n\nmore of the same entry"), "hello"));
+        assert_eq!(split_context("plain", None), (None, "plain".to_string()));
     }
 }

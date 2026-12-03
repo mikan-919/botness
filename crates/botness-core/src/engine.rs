@@ -185,8 +185,10 @@ impl Engine {
             if let Some(last) = unseen.last() {
                 db.set_shared_seen(bot_id, last.entry_id)?;
             }
+            // 前に付けた共有コンテキストの長さ（バイト）。画面で依頼の本文と分けて見せるため
+            let context_len = text.len();
             text.push_str(content);
-            let mut e = NewEntry::new(bot.turn_count + 1, "user", json!({"text": text, "source": source}));
+            let mut e = NewEntry::new(bot.turn_count + 1, "user", json!({"text": text, "source": source, "context_len": context_len}));
             e.request_id = Some(request_id.into());
             db.insert_entry(bot_id, &e)
         })?;
