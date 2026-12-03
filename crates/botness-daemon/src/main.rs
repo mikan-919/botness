@@ -707,6 +707,31 @@ impl Daemon {
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
             }
+            TuiToDaemon::GetGlobalConfig => {
+                let toml = std::fs::read_to_string(self.home.config_toml()).unwrap_or_default();
+                let _ = tx.send(DaemonToTui::GlobalConfig { toml });
+            }
+            TuiToDaemon::SaveGlobalConfig { toml } => {
+                let path = self.home.config_toml();
+                let old = std::fs::read_to_string(&path).ok();
+                std::fs::write(&path, &toml)?;
+                // 全 Bot が読めることを先に確かめ、だめなら書く前に戻す（読み直しを途中で止めないため）
+                let bad = config::load_global(&self.home)
+                    .err()
+                    .or_else(|| self.home.list_bots().iter().find_map(|id| config::load_bot(&self.home, Some(id)).err().map(|e| format!("{id}: {e}"))));
+                if let Some(e) = bad {
+                    match old {
+                        Some(old) => std::fs::write(&path, old)?,
+                        None => std::fs::remove_file(&path)?,
+                    }
+                    anyhow::bail!("settings were not saved: {e}");
+                }
+                for id in self.home.list_bots() {
+                    self.reload(&id).await?;
+                }
+                self.emit(self.snapshot());
+                let _ = tx.send(DaemonToTui::GlobalConfig { toml });
+            }
             TuiToDaemon::ListWorkspaceFiles { bot_id } => {
                 known(&bot_id)?;
                 let root = self.home.workspace(&bot_id);

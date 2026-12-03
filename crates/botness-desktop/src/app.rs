@@ -110,6 +110,10 @@ pub struct BotnessApp {
     settings: Option<String>,
     saving: bool,
     settings_input: Entity<InputState>,
+    /// 全体の設定画面の config.toml 欄
+    global_input: Entity<InputState>,
+    /// 全体の設定画面で config.toml を開いている
+    app_config: bool,
     /// TOML をそのまま編集しているか（false ならフォーム）
     settings_raw: bool,
     /// 最後に読んだ bot.toml。フォームの値はこれに重ねて保存する
@@ -249,6 +253,7 @@ impl BotnessApp {
         let action_input = cx.new(|cx| InputState::new(window, cx));
         let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder("What should change overall? (optional)"));
         let settings_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let global_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let form_inputs = settings::fields().map(|f| cx.new(|cx| InputState::new(window, cx).placeholder(f.hint))).collect();
         let form_vals = settings::fields().map(|_| String::new()).collect();
         let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder("bot id (a-z 0-9 _ -)"));
@@ -313,6 +318,8 @@ impl BotnessApp {
             settings: None,
             saving: false,
             settings_input,
+            global_input,
+            app_config: false,
             settings_raw: false,
             settings_src: String::new(),
             form_inputs,
@@ -353,6 +360,12 @@ impl BotnessApp {
                         self.fill_settings(toml, window, cx);
                     }
                 }
+            }
+            Incoming::Event(DaemonToTui::GlobalConfig { toml }) => {
+                if std::mem::take(&mut self.saving) {
+                    self.model.set_status("Saved config.toml. All bots reloaded their settings.".into());
+                }
+                self.global_input.update(cx, |s, cx| s.set_value(toml, window, cx));
             }
             Incoming::Event(ev @ DaemonToTui::Error { .. }) if self.saving || self.creating.is_some() => {
                 // 保存や作成に失敗した。編集中の内容はそのまま残す
@@ -816,6 +829,7 @@ impl BotnessApp {
                         .child("Settings")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_settings = true;
+                            this.send(TuiToDaemon::GetGlobalConfig);
                             this.confirm_delete = None;
                             this.review = None;
                             this.settings = None;
@@ -826,8 +840,8 @@ impl BotnessApp {
             )
     }
 
-    /// 全体の設定画面。今は Bot の一覧と削除だけ
-    fn render_app_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 全体の設定画面。Bot の一覧と削除、config.toml の編集
+    fn render_app_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.model.bots.iter().enumerate().map(|(ix, b)| {
             let id = b.bot_id.clone();
             let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
@@ -874,19 +888,50 @@ impl BotnessApp {
                     )))
                 })
         });
-        v_flex()
-            .size_full()
+        let tab = |id: &'static str, label: &'static str, on: bool, config: bool| {
+            button(id, label, Kind::Quiet).when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))).on_click(cx.listener(move |this, _, _, cx| {
+                this.app_config = config;
+                cx.notify();
+            }))
+        };
+        let head = v_flex()
             .px_8()
             .pt_8()
-            .gap_6()
+            .pb_4()
+            .gap_4()
             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child("Settings"))
+            .child(h_flex().gap_1().child(tab("tab-bots", "Bots", !self.app_config, false)).child(tab("tab-config", "config.toml", self.app_config, true)));
+        if self.app_config {
+            let mono = cx.theme().mono_font_family.clone();
+            return v_flex()
+                .size_full()
+                .child(head)
+                .child(div().px_8().pb_3().text_sm().text_color(c(pal::MUTED)).child(
+                    "~/.botness/config.toml: providers, [defaults] and [profiles.*] for every bot. Saving reloads all bots; \
+                     settings any bot cannot read are rolled back. daemon_tcp and runner_path apply after restarting botnessd.",
+                ))
+                .child(div().flex_1().min_h_0().px_8().pb_4().child(Input::new(&self.global_input).font_family(mono).text_sm().h_full()))
+                .child(h_flex().px_8().py_4().border_t_1().border_color(c(pal::LINE)).child(div().flex_1()).child(
+                    button("save-global", if self.saving { "Saving…" } else { "Save and reload all" }, Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
+                        let toml = this.global_input.read(cx).value().to_string();
+                        this.send(TuiToDaemon::SaveGlobalConfig { toml });
+                        this.saving = true;
+                        cx.notify();
+                    })),
+                ))
+                .into_any_element();
+        }
+        v_flex()
+            .size_full()
+            .child(head)
             .child(
                 v_flex()
+                    .px_8()
                     .gap_2()
-                    .child(div().text_xs().text_color(c(pal::FAINT)).child("Bots"))
                     .child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).children(rows))
                     .when(self.model.bots.is_empty(), |d| d.child(div().text_sm().text_color(c(pal::MUTED)).child("No bots."))),
             )
+            .into_any_element()
     }
 
     // ------------------------------------------------------------------
