@@ -191,6 +191,17 @@ fn cleared_reason(r: &str) -> &'static str {
     }
 }
 
+/// botness の注記を 1 行で言うと何か
+fn note_summary(text: &str) -> &str {
+    if text.contains("not called `finish_task`") || text.contains("You replied without calling a tool") {
+        "Stopped without a tool call; asked to continue or call finish_task"
+    } else if text.contains("cut off by the output token limit") {
+        "Reply was cut off by the output limit; asked to continue"
+    } else {
+        text.lines().map(|l| l.trim().trim_start_matches("[botness]").trim()).find(|l| !l.is_empty()).unwrap_or("")
+    }
+}
+
 fn source_label(source: &str) -> &'static str {
     match source {
         "mention" => "Mention",
@@ -1162,7 +1173,11 @@ impl BotnessApp {
                     return Self::turn(Some(e.seq), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
                 }
                 // Bot への依頼や botness の注記は、小さく畳んだ 1 行にする（開くと全文）
-                let preview = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string();
+                let preview = if source == "system" {
+                    note_summary(&body).to_string()
+                } else {
+                    body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
+                };
                 let main = self.system_row(format!("sys-{}", e.seq), source_label(source), &preview, &body, cx);
                 Self::compact(Some(e.seq), v_flex().children(ctx_row).child(main)).into_any_element()
             }
@@ -1214,8 +1229,13 @@ impl BotnessApp {
                 .text_color(c(pal::FAINT))
                 .child("✓")
                 .into_any_element();
-            let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking).into_any_element();
-            let parts = vec![div().flex_none().child("Thought").into_any_element()];
+            let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.clone()).into_any_element();
+            // 何を考えたかの書き出しを薄く添える
+            let first = thinking.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+            let parts = vec![
+                div().flex_none().child("Thought").into_any_element(),
+                div().min_w_0().truncate().text_color(c(pal::FAINT)).child(first).into_any_element(),
+            ];
             out.push(self.fold_row(format!("think-{}", e.seq), icon, parts, c(pal::MUTED), false, Some(body), cx));
         }
         if with_text && !text.is_empty() {
@@ -1233,11 +1253,17 @@ impl BotnessApp {
         let entries: Vec<TimelineEntry> = seqs.iter().filter_map(|s| self.model.entry(*s).cloned()).collect();
         let answer = entries
             .last()
-            .filter(|e| !live && e.payload["tool_calls"].as_array().is_none_or(|a| a.is_empty()))
+            .filter(|e| !live && e.role == "assistant" && e.payload["tool_calls"].as_array().is_none_or(|a| a.is_empty()))
             .map(|e| e.payload["text"].as_str().unwrap_or("").trim().to_string())
             .filter(|t| !t.is_empty());
         let mut items: Vec<AnyElement> = vec![];
         for (i, e) in entries.iter().enumerate() {
+            if e.role == "user" {
+                // 作業の途中に botness が入れた注記
+                let text = e.payload["text"].as_str().unwrap_or("");
+                items.push(self.system_row(format!("sys-{}", e.seq), "botness", note_summary(text), text, cx));
+                continue;
+            }
             let is_answer = answer.is_some() && i + 1 == entries.len();
             items.extend(self.render_steps(e, !is_answer, cx));
         }

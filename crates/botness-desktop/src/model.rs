@@ -94,6 +94,8 @@ impl Model {
         for e in shown {
             match (e.role.as_str(), rows.last_mut()) {
                 ("assistant", Some(Row::Group { seqs, .. })) => seqs.push(e.seq),
+                // botness の注記（作業中の確認など）は、作業のまとまりを切らずにその中に入れる
+                ("user", Some(Row::Group { seqs, .. })) if e.payload["source"].as_str() == Some("system") => seqs.push(e.seq),
                 ("assistant", _) => rows.push(Row::Group { seqs: vec![e.seq], live: false }),
                 _ => rows.push(Row::Entry(e.seq)),
             }
@@ -336,6 +338,15 @@ mod tests {
         assert!(m.touched);
         // 再度の Snapshot では選択を保つ
         assert!(m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] }).is_empty());
+    }
+
+    #[test]
+    fn botness_notes_stay_inside_the_bot_group() {
+        let mut m = Model::new();
+        m.apply(DaemonToTui::Snapshot { bots: vec![bot("a")], open_items: vec![], shared_tasks: vec![] });
+        let note = json!({"text": "[botness] note", "source": "system"});
+        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(1, "user", json!({"text": "do"})), entry(2, "assistant", json!({"text": "I will"})), entry(3, "user", note.clone()), entry(4, "assistant", json!({"text": "done"}))] });
+        assert_eq!(m.rows(), vec![Row::Entry(1), Row::Group { seqs: vec![2, 3, 4], live: false }]);
     }
 
     #[test]
