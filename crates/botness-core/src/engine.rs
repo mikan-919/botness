@@ -119,12 +119,15 @@ fn unanswered(entries: &[Entry]) -> Option<(Entry, Vec<ToolCall>)> {
 const TRUNCATED_NOTE: &str = "[botness] Your previous reply was cut off by the output token limit before you finished. \
 Continue from where you stopped. Keep your thinking short, and if you were about to call a tool, call it now.";
 
-/// shared task の作業中に、finish_task を呼ばずにツール無しで返したときに 1 回だけ入れる確認。
+/// shared task の作業中に、finish_task を呼ばずにツール無しで返したときに入れる確認（ツールを呼ばないまま CONFIRM_STOP_MAX 回まで）。
 /// ツールを呼ぶ直前で応答を終えてしまうモデルでも作業が続くようにする。人との会話には入れない
 const CONFIRM_STOP_NOTE: &str = "[botness] You replied without calling a tool, which ends your turn, but you have not called `finish_task`. \
 If anything is left (a file to write, a command to run, a push), call that tool now. \
 If the shared task is really done, call `finish_task` with a short summary. \
-If you cannot finish it, reply once more without a tool call; the task is then marked failed.";
+If you cannot finish it, reply starting with `BLOCKED:` and the reason; the task is then marked failed.";
+
+/// ツールを呼ばずに返し続けたときに確認を入れる上限。「次は push します」と予告して止まるのを 2 回続けるモデルがいる
+const CONFIRM_STOP_MAX: usize = 3;
 
 /// LLM を呼ぶ必要があるか（最後のエントリが user / tool_result）
 pub fn needs_llm(entries: &[Entry]) -> bool {
@@ -560,10 +563,15 @@ impl Engine {
         } else if r.truncated {
             Some(TRUNCATED_NOTE)
         } else if bot.shared_task.lock().unwrap().is_some() && bot.task_summary.lock().unwrap().is_none() {
-            // 1 つ前（今の応答の直前）が確認のメモなら、2 回続けてツール無しで返したことになるので終わりとして受け取る
+            // 最後にツールを使ってから入れた確認の数。BLOCKED で始まる応答か、上限に達したら終わりとして受け取る
             let entries = self.store.with(|db| db.entries(id))?;
-            let confirmed = entries.iter().rev().nth(1).is_some_and(|e| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE));
-            (!confirmed).then_some(CONFIRM_STOP_NOTE)
+            let notes = entries
+                .iter()
+                .rev()
+                .take_while(|e| e.role != "tool_result")
+                .filter(|e| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE))
+                .count();
+            (notes < CONFIRM_STOP_MAX && !r.text.trim_start().starts_with("BLOCKED")).then_some(CONFIRM_STOP_NOTE)
         } else {
             None
         };
