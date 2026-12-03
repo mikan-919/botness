@@ -82,7 +82,8 @@ pub fn status(root: &Path, rel: &str) -> RepoStatus {
         let added = std::fs::read(dir.join(&path)).map(|b| b.iter().filter(|&&c| c == b'\n').count() as u64).unwrap_or(0);
         files.push(FileChange { path, status: "?".into(), added, removed: 0 });
     }
-    RepoStatus { path: rel.to_string(), branch, head, ahead_behind, files }
+    let branches = git(&dir, &["branch", "--format=%(refname:short)"]).map(|s| s.lines().map(String::from).collect()).unwrap_or_default();
+    RepoStatus { path: rel.to_string(), branch, branches, head, ahead_behind, files }
 }
 
 /// コミットしていない変更の unified diff（未追跡のファイルも新規ファイルとして含める）
@@ -127,7 +128,7 @@ mod tests {
 
         assert_eq!(find_repos(&root), vec!["proj"]);
         let s = status(&root, "proj");
-        assert_eq!((s.branch.as_str(), s.head.ends_with("first")), ("main", true));
+        assert_eq!((s.branch.as_str(), s.head.ends_with("first"), s.branches.clone()), ("main", true, vec!["main".to_string()]));
         let a = s.files.iter().find(|f| f.path == "a.txt").unwrap();
         assert_eq!((a.status.as_str(), a.added, a.removed), ("M", 1, 0));
         let n = s.files.iter().find(|f| f.path == "new.txt").unwrap();

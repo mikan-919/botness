@@ -1259,8 +1259,23 @@ impl BotnessApp {
                 }))
             };
             sec = sec.child(changes);
-            // ブランチの行を押すと、変わったファイルを並べる
+            // ブランチの行を押すと、ブランチの一覧（今のブランチも含む。1 つだけでも出す）と変わったファイルを並べる
             if open {
+                let branches = if r.branches.is_empty() { vec![r.branch.clone()] } else { r.branches.clone() };
+                for b in branches {
+                    let current = b == r.branch;
+                    sec = sec.child(
+                        h_flex()
+                            .h(px(28.))
+                            .pl(px(50.))
+                            .pr_5()
+                            .gap_2()
+                            .items_center()
+                            .text_sm()
+                            .child(div().w(px(14.)).flex_none().when(current, |d| d.child(ico(IconName::Check, c(pal::TEXT)))))
+                            .child(div().flex_1().min_w_0().truncate().text_color(if current { c(pal::TEXT) } else { c(pal::MUTED) }).child(b)),
+                    );
+                }
                 for f in r.files.iter().take(12) {
                     sec = sec.child(
                         h_flex()

@@ -230,6 +230,9 @@ pub struct RepoStatus {
     /// ワークスペースからの相対パス（ワークスペース自体なら "."）
     pub path: String,
     pub branch: String,
+    /// 手元のブランチの一覧（今のブランチも含む）
+    #[serde(default)]
+    pub branches: Vec<String>,
     /// 最新のコミット（短い sha と件名）。まだ無ければ空
     pub head: String,
     /// 上流より何コミット進んでいるか / 遅れているか（上流が無ければ None）
