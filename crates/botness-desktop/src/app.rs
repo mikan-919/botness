@@ -282,23 +282,36 @@ pub fn bot_color(id: &str, color: Option<&str>) -> Hsla {
     c(BOT_COLORS[(h % BOT_COLORS.len() as u64) as usize])
 }
 
-/// Bot のアバター。角の丸い四角に、その Bot の色を薄く敷き、アイコン（絵文字など）か名前の頭文字を置く
+/// アイコンが無いときの 2 文字。単語に分かれる名前（空白・- ・_）は最初の 2 語の頭文字、1 語なら最初の 2 文字
+fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split([' ', '-', '_']).filter(|w| !w.is_empty()).collect();
+    let s: String = match words.as_slice() {
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+        [a] => a.chars().take(2).collect(),
+        [] => String::new(),
+    };
+    s.to_uppercase()
+}
+
+/// Bot のアバター。その Bot の色で塗った角の丸い四角に、アイコン（絵文字など）か名前の 2 文字を置く
 fn avatar(color: Hsla, icon: Option<&str>, name: &str, size: f32) -> Div {
     let mark = match icon.map(str::trim).filter(|s| !s.is_empty()) {
         Some(i) => i.to_string(),
-        None => name.chars().next().map(|ch| ch.to_uppercase().to_string()).unwrap_or_default(),
+        None => initials(name),
     };
+    // 2 文字なら少し小さくする
+    let scale = if mark.chars().count() >= 2 { 0.42 } else { 0.56 };
     div()
         .size(px(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(size * 0.3))
-        .bg(color.opacity(0.2))
-        .text_color(color)
-        .text_size(px(size * 0.56))
-        .font_weight(FontWeight::SEMIBOLD)
+        .rounded(px(size * 0.24))
+        .bg(color)
+        .text_color(c(pal::BG))
+        .text_size(px(size * scale))
+        .font_weight(FontWeight::BOLD)
         .child(mark)
 }
 
@@ -2809,7 +2822,15 @@ impl Render for BotnessApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_color, c, split_context};
+    use super::{bot_color, c, initials, split_context};
+
+    #[test]
+    fn initials_take_two_letters() {
+        assert_eq!(initials("botness"), "BO");
+        assert_eq!(initials("bot ness"), "BN");
+        assert_eq!(initials("memo-review"), "MR");
+        assert_eq!(initials("q"), "Q");
+    }
 
     #[test]
     fn bot_color_uses_hex_or_a_stable_palette_pick() {

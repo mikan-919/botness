@@ -40,7 +40,7 @@ pub const SECTIONS: &[(&str, &[Field])] = &[
         "Look",
         &[
             f("color", "Color", "#rrggbb; empty picks one from the bot id", Kind::Text),
-            f("icon", "Icon", "An emoji or 1-2 letters; empty uses the first letter of the name", Kind::Text),
+            f("icon", "Icon", "An emoji or 1-2 letters; empty uses two letters of the name", Kind::Text),
         ],
     ),
     ("Container", &[f("docker_image", "Docker image", "Used the next time the container is created", Kind::Text)]),
