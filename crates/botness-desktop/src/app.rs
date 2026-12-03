@@ -62,6 +62,8 @@ const WS_WIDTH: f32 = 320.;
 const DIFF_WIDTH: f32 = 560.;
 /// 差分の欄で 1 ファイルに出す最大の行数
 const DIFF_FILE_LINES: usize = 400;
+/// サイドバーの下の共有タスクの欄の最大の高さ（超えた分は中でスクロール）
+const DOCK_MAX_HEIGHT: f32 = 420.;
 /// 処理中の表示で「何も届いていない」と出すまでの秒数
 const QUIET_SECS: u64 = 20;
 /// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
@@ -868,11 +870,143 @@ impl BotnessApp {
     // サイドバー
     // ------------------------------------------------------------------
 
+    /// サイドバーの共有タスクを押したとき。同じ項目をもう一度押したら閉じる
+    /// （押した瞬間に外の押下でプレビューが閉じていれば、開き直さない）
+    fn pick_task(&mut self, id: String, cx: &mut Context<Self>) {
+        let just_closed = self.task_closed.take().is_some_and(|(c, at)| c == id && at.elapsed() < std::time::Duration::from_millis(500));
+        if just_closed {
+        } else if self.task_preview.as_ref() == Some(&id) {
+            self.task_preview = None;
+        } else {
+            self.task_preview = Some(id.clone());
+            self.task_detail = None;
+            self.send(TuiToDaemon::GetSharedTask { task_id: id });
+        }
+        cx.notify();
+    }
+
+    /// サイドバーの下に張り付ける共有タスク。終わっていないものは「In progress」にカードで並べ、
+    /// 終わったものは「Done」の行に畳んでおく
+    fn render_task_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.model.tasks.is_empty() {
+            return None;
+        }
+        let (done, active): (Vec<_>, Vec<_>) = self.model.tasks.iter().rev().partition(|t| t.status == "done");
+        let active_closed = self.expanded.contains("dock-active-closed");
+        let done_open = self.expanded.contains("dock-done-open");
+        let header = |id: &'static str, label: &'static str, count: usize, open: bool, key: &'static str| {
+            h_flex()
+                .id(id)
+                .h(px(30.))
+                .mx_2()
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_sm()
+                .text_color(c(pal::MUTED))
+                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                .child(div().flex_1().child(label))
+                .child(div().text_xs().text_color(c(pal::FAINT)).child(count.to_string()))
+                .child(ico(if open { IconName::ChevronDown } else { IconName::ChevronRight }, c(pal::FAINT)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.to_string(), cx)))
+        };
+        let mut list = v_flex().gap_1();
+        if !active.is_empty() {
+            list = list.child(header("dock-active", "In progress", active.len(), !active_closed, "dock-active-closed"));
+        }
+        if !active_closed {
+            for (ix, t) in active.iter().enumerate() {
+                let picked = self.task_preview.as_ref() == Some(&t.task_id);
+                let (icon, word, color): (AnyElement, &str, Hsla) = match t.status.as_str() {
+                    "claimed" => (
+                        Icon::new(IconName::LoaderCircle)
+                            .size_3p5()
+                            .text_color(c(pal::AMBER))
+                            .with_animation(SharedString::from(format!("dock-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
+                                i.transform(Transformation::rotate(percentage(t)))
+                            })
+                            .into_any_element(),
+                        "in progress",
+                        c(pal::AMBER),
+                    ),
+                    "failed" => (ico(IconName::CircleX, c(pal::ROSE)).into_any_element(), "failed", c(pal::ROSE)),
+                    _ => (ico(IconName::Ellipsis, c(pal::FAINT)).into_any_element(), "queued", c(pal::FAINT)),
+                };
+                let id = t.task_id.clone();
+                list = list.child(
+                    v_flex()
+                        .id(("dock-task", ix))
+                        .mx_2()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .rounded(px(8.))
+                        .border_1()
+                        .cursor_pointer()
+                        .when(picked, |d| d.bg(c(pal::SURFACE)).border_color(c(pal::LINE)))
+                        .when(!picked, |d| d.border_color(gpui::transparent_black()).hover(|s| s.bg(c(pal::HOVER))))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_task(id.clone(), cx)))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .text_xs()
+                                .child(ico(IconName::Bot, c(pal::FAINT)))
+                                .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(self.model.name_of(&t.target_bot)))
+                                .child(icon)
+                                .child(div().text_color(color).child(word)),
+                        )
+                        .child(div().text_sm().text_color(c(pal::TEXT)).truncate().child(t.scope.clone())),
+                );
+            }
+        }
+        if !done.is_empty() {
+            list = list.child(header("dock-done", "Done", done.len(), done_open, "dock-done-open"));
+            if done_open {
+                for (ix, t) in done.iter().enumerate() {
+                    let picked = self.task_preview.as_ref() == Some(&t.task_id);
+                    let id = t.task_id.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("dock-done-task", ix))
+                            .mx_2()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .items_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .text_sm()
+                            .when(picked, |d| d.bg(c(pal::SURFACE)))
+                            .when(!picked, |d| d.hover(|s| s.bg(c(pal::HOVER))))
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick_task(id.clone(), cx)))
+                            .child(ico(IconName::Check, c(pal::FAINT)))
+                            .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(t.scope.clone()))
+                            .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(self.model.name_of(&t.target_bot))),
+                    );
+                }
+            }
+        }
+        Some(
+            div()
+                .flex_none()
+                .max_h(px(DOCK_MAX_HEIGHT))
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .child(list.py_2().overflow_y_scrollbar())
+                .into_any_element(),
+        )
+    }
+
     fn section(title: &'static str) -> Div {
+
         div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let dock = self.render_task_dock(cx);
         let selected = self.model.selected.clone();
         let waiting = self.model.items.iter().enumerate().map(|(ix, i)| {
             let bot = i.bot_id.clone();
@@ -911,46 +1045,6 @@ impl BotnessApp {
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(b.name.clone()))
                 .when(b.open_blocking_items > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(format!("{}", b.open_blocking_items))))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
-        });
-        let tasks = self.model.tasks.iter().rev().take(12).enumerate().map(|(ix, t)| {
-            let state = match t.status.as_str() {
-                "done" => "done",
-                "failed" => "failed",
-                "claimed" => "in progress",
-                _ => "queued",
-            };
-            let id = t.task_id.clone();
-            let picked = self.task_preview.as_ref() == Some(&t.task_id);
-            v_flex()
-                .id(("shared-task", ix))
-                .mx_2()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(picked, |d| d.bg(c(pal::SURFACE)))
-                .when(!picked, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    // 同じ項目をもう一度押したら閉じる（押した瞬間に外の押下で閉じていれば、そのまま閉じておく）
-                    let just_closed = this.task_closed.take().is_some_and(|(c, at)| c == id && at.elapsed() < std::time::Duration::from_millis(500));
-                    if just_closed {
-                    } else if this.task_preview.as_ref() == Some(&id) {
-                        this.task_preview = None;
-                    } else {
-                        this.task_preview = Some(id.clone());
-                        this.task_detail = None;
-                        this.send(TuiToDaemon::GetSharedTask { task_id: id.clone() });
-                    }
-                    cx.notify();
-                }))
-                .child(div().text_sm().text_color(c(pal::MUTED)).truncate().child(t.scope.clone())).child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(c(pal::FAINT))
-                    .child(self.model.name_of(&t.target_bot))
-                    .child(div().text_color(if t.status == "failed" { c(pal::ROSE) } else { c(pal::FAINT) }).child(state)),
-            )
         });
         let conn = match &self.model.conn {
             Conn::Connected => None,
@@ -1005,10 +1099,11 @@ impl BotnessApp {
                                 }))
                                 .into_any_element()
                         })
-                        .when(!self.model.tasks.is_empty(), |d| d.child(Self::section("Shared work")).children(tasks))
                         .overflow_y_scrollbar(),
                 ),
             )
+            // 共有タスクはサイドバーの下に張り付ける
+            .children(dock)
             .when(!self.model.status.is_empty(), |d| {
                 d.child(div().px_4().py_3().border_t_1().border_color(c(pal::LINE)).text_xs().text_color(c(pal::MUTED)).child(self.model.status.clone()))
             })
