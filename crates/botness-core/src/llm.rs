@@ -83,6 +83,20 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Cancelled>().is_some()
 }
 
+/// ストリームの途中のエラーを送り直す回数（10, 20, 40, 80, 80 秒空ける）
+const STREAM_ERROR_RETRIES: u32 = 5;
+
+/// ストリームの途中でプロバイダが返したエラー（HTTP は 200 のまま、SSE の中に error が来る）。
+/// 上流の一時的な失敗であることが多いので、complete で送り直す
+#[derive(Debug)]
+pub struct StreamError(pub String);
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LLM error: {}", self.0)
+    }
+}
+impl std::error::Error for StreamError {}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Kind {
     OpenAi,
@@ -178,9 +192,25 @@ impl Llm {
     /// それでも切れるなら truncated として返す（engine が続けるよう促す）
     pub async fn complete(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<LlmResponse> {
         let mut round = 0;
+        let mut stream_errors = 0;
         loop {
             round += 1;
-            let (mut r, ended) = self.complete_once(req, on_delta, cancel).await?;
+            let (mut r, ended) = match self.complete_once(req, on_delta, cancel).await {
+                Ok(x) => x,
+                // ストリームの途中のエラー（"failed upstream; retry shortly" など）は、間を空けて送り直す
+                Err(e) if e.downcast_ref::<StreamError>().is_some() && stream_errors < STREAM_ERROR_RETRIES => {
+                    stream_errors += 1;
+                    round -= 1;
+                    let pause = Duration::from_secs(5 << stream_errors.min(4));
+                    tracing_warn(&format!("{e} (retry {stream_errors}/{STREAM_ERROR_RETRIES} in {pause:?})"));
+                    tokio::select! {
+                        _ = tokio::time::sleep(pause) => {}
+                        _ = cancel.cancelled() => return Err(Cancelled.into()),
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             if ended || round >= 3 {
                 r.truncated |= !ended;
                 return Ok(r);
@@ -421,7 +451,7 @@ impl Acc {
 
     fn openai(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
         if let Some(e) = v.get("error") {
-            bail!("LLM error: {e}");
+            return Err(StreamError(e.to_string()).into());
         }
         let d = &v["choices"][0]["delta"];
         if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
@@ -466,7 +496,7 @@ impl Acc {
 
     fn anthropic(&mut self, _event: &str, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
         match v["type"].as_str().unwrap_or("") {
-            "error" => bail!("LLM error: {}", v["error"]),
+            "error" => return Err(StreamError(v["error"].to_string()).into()),
             "message_start" => {
                 let u = &v["message"]["usage"];
                 self.usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
@@ -524,7 +554,7 @@ impl Acc {
 
     fn gemini(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
         if let Some(e) = v.get("error") {
-            bail!("LLM error: {e}");
+            return Err(StreamError(e.to_string()).into());
         }
         if let Some(f) = v["candidates"][0]["finishReason"].as_str() {
             self.finish_reason = Some(f.into());
@@ -732,6 +762,13 @@ fn gemini_body(req: &LlmRequest) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_stream_error_is_a_retryable_stream_error() {
+        let mut a = Acc::default();
+        let e = a.openai(&json!({"error": {"message": "failed upstream; retry shortly."}}), &mut |_, _| {}).unwrap_err();
+        assert!(e.downcast_ref::<StreamError>().is_some(), "{e}");
+    }
 
     #[test]
     fn require_tool_sets_tool_choice_for_each_provider() {
