@@ -48,6 +48,8 @@ impl Host for DaemonHost {
     }
 }
 
+/// ワークスペース欄に出すサブエージェントの数
+const SUBAGENTS_SHOWN: usize = 8;
 /// wake がエラーで終わったときに自分でやり直す回数
 const WORK_RETRIES: u32 = 5;
 
@@ -850,7 +852,33 @@ impl Daemon {
                         botness_protocol::ArtifactDir { task_id: t.task_id, scope: t.scope, status: t.status, files }
                     })
                     .collect();
-                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts });
+                // 最近のサブエージェント。記録（transcript）から、頼んだ内容・手数・使ったツールを取り出す
+                let clip = |s: &str, n: usize| match s.char_indices().nth(n) {
+                    Some((i, _)) => format!("{}…", &s[..i]),
+                    None => s.to_string(),
+                };
+                let subagents = self
+                    .store
+                    .with(|db| db.subagent_runs(&bot_id, SUBAGENTS_SHOWN))?
+                    .into_iter()
+                    .map(|(run_id, status, transcript, summary, started_at, updated_at)| {
+                        let msgs: Vec<serde_json::Value> = serde_json::from_str(&transcript).unwrap_or_default();
+                        let prompt = msgs.iter().find(|m| m["role"] == "user").and_then(|m| m["text"].as_str()).unwrap_or("");
+                        let steps = msgs.iter().filter(|m| m["role"] == "assistant").count();
+                        let tools = msgs.iter().filter(|m| m["role"] == "tool").filter_map(|m| m["name"].as_str().map(String::from)).collect();
+                        botness_protocol::SubagentRun {
+                            run_id,
+                            status,
+                            prompt: clip(prompt, 600),
+                            summary: summary.map(|s| clip(&s, 4000)),
+                            steps,
+                            tools,
+                            started_at,
+                            updated_at,
+                        }
+                    })
+                    .collect();
+                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, subagents });
             }
             TuiToDaemon::GetRepoDiff { bot_id, repo } => {
                 known(&bot_id)?;

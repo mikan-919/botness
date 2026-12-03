@@ -719,6 +719,16 @@ impl Db<'_> {
             .optional()?)
     }
 
+    /// Bot が走らせたサブエージェント（新しい順）: run_id, status, transcript_json, summary, created_at, updated_at
+    #[allow(clippy::type_complexity)]
+    pub fn subagent_runs(&self, parent: &str, limit: usize) -> Result<Vec<(String, String, String, Option<String>, i64, i64)>> {
+        let mut st = self.0.prepare(
+            "SELECT run_id, status, transcript_json, summary, created_at, updated_at FROM subagent_runs WHERE parent_bot_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let v = st.query_map(params![parent, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
     pub fn save_subagent_run(&self, run_id: &str, parent: &str, owner: &str, status: &str, transcript: &Value, summary: Option<&str>) -> Result<()> {
         self.0.execute(
             "INSERT INTO subagent_runs (run_id, parent_bot_id, owner_task_id, status, transcript_json, summary, created_at, updated_at)

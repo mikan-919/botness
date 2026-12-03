@@ -46,6 +46,8 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
     let host = ctx.host;
     let emit = |s: &str| host.event(DaemonToTui::StreamDelta { bot_id: parent.into(), kind: DeltaKind::ToolOutput, chunk: s.into() });
     emit(&format!("[subagent {run_id} started, mode={}]\n", if mode == ToolMode::SubFull { "full" } else { "read_only" }));
+    // 始めた時点で記録する（画面のワークスペース欄に、走っている間も出すため）
+    ctx.store.with(|db| db.save_subagent_run(&run_id, parent, ctx.call_id, "running", &transcript(&msgs), None))?;
 
     for _ in 0..max_steps {
         let req = LlmRequest { model: &model, system: &system, messages: &msgs, tools: &defs, prefix_cache_until: 0, require_tool: false };

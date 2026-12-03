@@ -250,6 +250,24 @@ pub struct FileChange {
     pub removed: u64,
 }
 
+/// Bot が走らせたサブエージェント 1 回分
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubagentRun {
+    pub run_id: String,
+    /// "running" / "completed" / "failed"
+    pub status: String,
+    /// 頼んだ内容（長ければ先頭だけ）
+    pub prompt: String,
+    /// 最終報告（長ければ先頭だけ）
+    pub summary: Option<String>,
+    /// モデルを呼んだ回数と、使ったツールの名前（古い順）
+    pub steps: usize,
+    pub tools: Vec<String>,
+    /// UNIX ミリ秒
+    pub started_at: i64,
+    pub updated_at: i64,
+}
+
 /// この Bot が受けた shared task の受け渡し場所（/artifacts/<task_id>/）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ArtifactDir {
@@ -352,7 +370,16 @@ pub enum DaemonToTui {
     WorkspaceFiles { bot_id: String, paths: Vec<String> },
     Attached { bot_id: String, request_id: String, path: String },
     /// host_root はホスト側の場所。Bot からは /workspace に見える
-    Workspace { bot_id: String, host_root: String, repos: Vec<RepoStatus>, artifacts_root: String, artifacts: Vec<ArtifactDir> },
+    Workspace {
+        bot_id: String,
+        host_root: String,
+        repos: Vec<RepoStatus>,
+        artifacts_root: String,
+        artifacts: Vec<ArtifactDir>,
+        /// 最近のサブエージェント（新しい順）
+        #[serde(default)]
+        subagents: Vec<SubagentRun>,
+    },
     RepoDiff { bot_id: String, repo: String, diff: String },
     SharedTaskDetail { detail: SharedTaskDetail },
     Error { code: String, message: String },

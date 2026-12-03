@@ -125,6 +125,7 @@ pub struct WsView {
     pub repos: Vec<botness_protocol::RepoStatus>,
     pub artifacts_root: String,
     pub artifacts: Vec<botness_protocol::ArtifactDir>,
+    pub subagents: Vec<botness_protocol::SubagentRun>,
 }
 
 pub struct Mention {
@@ -529,9 +530,9 @@ impl BotnessApp {
                 self.model.status.clear();
             }
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
-            Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts }) => {
+            Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts, subagents }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
-                    self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts });
+                    self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts, subagents });
                 }
             }
             Incoming::Event(DaemonToTui::SharedTaskDetail { detail }) => {
@@ -1428,6 +1429,95 @@ impl BotnessApp {
             }
             card = card.child(sec);
         }
+
+        // この Bot が走らせたサブエージェント（新しい順）。行を押すと、頼んだ内容・使ったツール・最終報告を開く
+        let bot_running = self.model.bots.iter().any(|b| b.bot_id == bot && b.status == BotStatus::Running);
+        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        let ago = |ms: i64| {
+            let s = ((now_ms - ms).max(0) / 1000) as u64;
+            if s < 60 {
+                format!("{s}s ago")
+            } else if s < 3600 {
+                format!("{}m ago", s / 60)
+            } else if s < 86_400 {
+                format!("{}h ago", s / 3600)
+            } else {
+                format!("{}d ago", s / 86_400)
+            }
+        };
+        let mut subs = section();
+        if ws.subagents.is_empty() {
+            subs = subs.child(row("ws-nosub".into(), ico(IconName::Bot, c(pal::FAINT)), muted("No subagents yet".into()), None));
+        }
+        for (ix, s) in ws.subagents.iter().enumerate() {
+            // 走っている記録でも、Bot が止まっていれば中断されたもの
+            let live = s.status == "running" && bot_running;
+            let icon: AnyElement = match s.status.as_str() {
+                "running" if live => Icon::new(IconName::LoaderCircle)
+                    .size_4()
+                    .text_color(c(pal::AMBER))
+                    .with_animation(SharedString::from(format!("sub-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
+                        i.transform(Transformation::rotate(percentage(t)))
+                    })
+                    .into_any_element(),
+                "running" => ico(IconName::TriangleAlert, c(pal::FAINT)).size_4().into_any_element(),
+                "completed" => ico(IconName::CircleCheck, c(pal::GREEN)).size_4().into_any_element(),
+                _ => ico(IconName::CircleX, c(pal::ROSE)).size_4().into_any_element(),
+            };
+            let key = format!("ws-sub-{}", s.run_id);
+            let open = self.expanded.contains(&key);
+            let state = match s.status.as_str() {
+                "running" if live => "running".to_string(),
+                "running" => "interrupted".to_string(),
+                st => st.to_string(),
+            };
+            let right = div().flex_none().text_xs().text_color(c(pal::FAINT)).child(format!("{} steps · {}", s.steps, if live { state.clone() } else { ago(s.updated_at) }));
+            let first = s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+            let k = key.clone();
+            subs = subs.child(
+                h_flex()
+                    .id(SharedString::from(key))
+                    .h(px(34.))
+                    .px_5()
+                    .gap_3()
+                    .items_center()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(c(pal::HOVER)))
+                    .child(div().w(px(18.)).flex_none().flex().justify_center().child(icon))
+                    .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(first))
+                    .child(right)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
+            );
+            if open {
+                // 使ったツールを数でまとめる（bash ×5, fs_read ×3）
+                let mut counts: Vec<(String, usize)> = vec![];
+                for t in &s.tools {
+                    match counts.iter_mut().find(|(n, _)| n == t) {
+                        Some((_, c)) => *c += 1,
+                        None => counts.push((t.clone(), 1)),
+                    }
+                }
+                let tools = counts.iter().map(|(n, c)| format!("{n} ×{c}")).collect::<Vec<_>>().join(", ");
+                let mut detail = v_flex()
+                    .pl(px(50.))
+                    .pr_5()
+                    .pb_2()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(c(pal::MUTED))
+                    .child(div().text_color(c(pal::FAINT)).child(format!("{state} · {}", s.run_id)))
+                    .child(div().line_height(relative(1.5)).child(s.prompt.clone()));
+                if !tools.is_empty() {
+                    detail = detail.child(div().font_family(mono.clone()).text_color(c(pal::FAINT)).child(tools));
+                }
+                if let Some(sum) = &s.summary {
+                    detail = detail.child(div().pt_1().border_t_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).line_height(relative(1.5)).child(sum.clone()));
+                }
+                subs = subs.child(detail);
+            }
+        }
+        card = card.child(subs);
 
         // この Bot の shared task の受け渡し場所。押すと場所を写す
         let mut arts = section();
