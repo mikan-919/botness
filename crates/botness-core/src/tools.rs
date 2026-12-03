@@ -95,7 +95,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "finish_task" => def(
             "finish_task",
-            "Mark your current shared task done. Call it only when the work is really finished (code pushed, outputs in /artifacts/<task_id>/). The summary is posted to the shared context for the bots that depend on this task.",
+            "Mark your current shared task done. Call it only when the work is really finished (code pushed, outputs in /artifacts/<task_id>/). If you cannot finish, call it with a summary starting with `BLOCKED:` and the reason; the task is then marked failed. The summary is posted to the shared context for the bots that depend on this task.",
             obj(json!({"summary": s}), &["summary"]),
         ),
         "publish_fact" => def("publish_fact", "Post a verified fact to the shared context board that every bot sees.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),

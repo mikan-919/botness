@@ -42,6 +42,8 @@ pub struct LlmRequest<'a> {
     pub tools: &'a [ToolDef],
     /// messages[..prefix_cache_until] を Prefix Zone としてキャッシュ指定する（対応プロバイダのみ）
     pub prefix_cache_until: usize,
+    /// ツールを必ず 1 つ呼ばせる（tool_choice）。shared task で、ツールを呼ばずに止まったあとに使う
+    pub require_tool: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize)]
@@ -609,6 +611,9 @@ fn openai_body(req: &LlmRequest, as_text: bool) -> Value {
     if !req.tools.is_empty() {
         body["tools"] =
             req.tools.iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})).collect();
+        if req.require_tool {
+            body["tool_choice"] = json!("required");
+        }
     }
     body
 }
@@ -672,6 +677,9 @@ fn anthropic_body(req: &LlmRequest) -> Value {
     });
     if !req.tools.is_empty() {
         body["tools"] = req.tools.iter().map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.schema})).collect();
+        if req.require_tool {
+            body["tool_choice"] = json!({"type": "any"});
+        }
     }
     body
 }
@@ -714,6 +722,9 @@ fn gemini_body(req: &LlmRequest) -> Value {
         body["tools"] = json!([{"functionDeclarations": req.tools.iter().map(|t| json!({
             "name": t.name, "description": t.description, "parametersJsonSchema": t.schema
         })).collect::<Vec<_>>()}]);
+        if req.require_tool {
+            body["toolConfig"] = json!({"functionCallingConfig": {"mode": "ANY"}});
+        }
     }
     body
 }
@@ -723,6 +734,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn require_tool_sets_tool_choice_for_each_provider() {
+        let tools = [ToolDef { name: "bash".into(), description: "d".into(), schema: json!({"type": "object"}) }];
+        let mut req = LlmRequest { model: "m", system: "s", messages: &[], tools: &tools, prefix_cache_until: 0, require_tool: true };
+        assert_eq!(openai_body(&req, false)["tool_choice"], "required");
+        assert_eq!(anthropic_body(&req)["tool_choice"]["type"], "any");
+        assert_eq!(gemini_body(&req)["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+        req.require_tool = false;
+        assert!(openai_body(&req, false).get("tool_choice").is_none());
+    }
+
+    #[test]
     fn tool_history_as_text_and_duplicate_reasoning() {
         let call = ToolCall { id: "c1".into(), name: "bash".into(), arguments: json!({"cmd": "ls"}), extra: None };
         let msgs = [
@@ -730,7 +752,7 @@ mod tests {
             Msg::Assistant { text: String::new(), calls: vec![call] },
             Msg::Tool { call_id: "c1".into(), name: "bash".into(), content: "a.txt".into() },
         ];
-        let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0 };
+        let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false };
         let normal = openai_body(&req, false);
         assert_eq!(normal["messages"][3]["role"], "tool");
         assert_eq!(normal["messages"][2]["tool_calls"][0]["function"]["arguments"], r#"{"cmd":"ls"}"#);
@@ -816,7 +838,7 @@ mod tests {
         assert_eq!((r.text.as_str(), r.thinking.as_str()), ("ok", "plan"));
         assert_eq!(r.calls[0].extra, Some(json!({"thought_signature": "SIG"})));
         let msgs = [Msg::User("q".into()), Msg::Assistant { text: String::new(), calls: r.calls.clone() }];
-        let body = gemini_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0 });
+        let body = gemini_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false });
         assert_eq!(body["contents"][1]["parts"][0]["thoughtSignature"], "SIG");
     }
 
@@ -830,7 +852,7 @@ mod tests {
             Msg::Tool { call_id: "a".into(), name: "bash".into(), content: "1".into() },
             Msg::Tool { call_id: "b".into(), name: "bash".into(), content: "2".into() },
         ];
-        let b = anthropic_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 1 });
+        let b = anthropic_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 1, require_tool: false });
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 3);
         assert_eq!(m[2]["content"].as_array().unwrap().len(), 2);

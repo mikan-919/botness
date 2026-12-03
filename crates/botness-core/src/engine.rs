@@ -122,11 +122,13 @@ Continue from where you stopped. Keep your thinking short, and if you were about
 /// shared task の作業中に、finish_task を呼ばずにツール無しで返したときに入れる確認（ツールを呼ばないまま CONFIRM_STOP_MAX 回まで）。
 /// ツールを呼ぶ直前で応答を終えてしまうモデルでも作業が続くようにする。人との会話には入れない
 const CONFIRM_STOP_NOTE: &str = "[botness] You replied without calling a tool, which ends your turn, but you have not called `finish_task`. \
+Your next reply must call a tool. \
 If anything is left (a file to write, a command to run, a push), call that tool now. \
 If the shared task is really done, call `finish_task` with a short summary. \
-If you cannot finish it, reply starting with `BLOCKED:` and the reason; the task is then marked failed.";
+If you cannot finish it, call `finish_task` with a summary starting with `BLOCKED:` and the reason; the task is then marked failed.";
 
-/// ツールを呼ばずに返し続けたときに確認を入れる上限。「次は push します」と予告して止まるのを 2 回続けるモデルがいる
+/// ツールを呼ばずに返し続けたときに確認を入れる上限。確認のあとは tool_choice でツールを必ず呼ばせるので、
+/// ここに達するのはプロバイダが tool_choice を無視したときだけ
 const CONFIRM_STOP_MAX: usize = 3;
 
 /// LLM を呼ぶ必要があるか（最後のエントリが user / tool_result）
@@ -535,7 +537,10 @@ impl Engine {
         self.store.with(|db| db.begin_task(&key, id, entries.last().map_or(0, |e| e.seq), None, None, "llm_call", "safe"))?;
         let system = prefix::system_prompt(&self.home, id, &bot.cfg.name, mode);
         let defs = tools::defs(tool_mode(mode), bot);
-        let req = LlmRequest { model: &bot.cfg.model_id, system: &system, messages: &proj.messages, tools: &defs, prefix_cache_until: proj.pinned };
+        // shared task の作業中に、ツールを呼ばずに止まって確認を受けたところ。言葉だけで返す手を塞いで、ツールを必ず呼ばせる
+        // （「次は push します」と予告して止まり続けるモデルがいる。諦めるときは finish_task に BLOCKED: で書く）
+        let require_tool = entries.last().is_some_and(|e| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE));
+        let req = LlmRequest { model: &bot.cfg.model_id, system: &system, messages: &proj.messages, tools: &defs, prefix_cache_until: proj.pinned, require_tool };
         let host = self.host.clone();
         let bot_id = id.to_string();
         let mut on_delta = move |kind, chunk: &str| host.event(DaemonToTui::StreamDelta { bot_id: bot_id.clone(), kind, chunk: chunk.into() });
@@ -628,7 +633,7 @@ impl Engine {
         }
         let system = "You compress the older part of an autonomous coding agent's timeline so it can continue working. Write a dense summary: the user's goals and instructions (verbatim when short), decisions, facts learned about the code and environment, files changed and why, commands that worked or failed, open problems and next steps. Mention seq numbers for details the agent may want to look up with read_history. Do not invent anything.";
         let msgs = [Msg::User(format!("Summarize this timeline segment:\n\n{text}"))];
-        let req = LlmRequest { model: &bot.cfg.model_id, system, messages: &msgs, tools: &[], prefix_cache_until: 0 };
+        let req = LlmRequest { model: &bot.cfg.model_id, system, messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false };
         let r = bot.llm.complete(&req, &mut |_, _| {}, cancel).await?;
         let payload = context::summary_payload(&range, r.text.trim());
         let turn = range.iter().map(|e| e.turn).max().unwrap_or(0);

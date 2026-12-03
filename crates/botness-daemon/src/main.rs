@@ -424,7 +424,8 @@ impl Daemon {
                     if let Some((t, a)) = task {
                         // finish_task を呼ばずにターンを終えたら、やり終えたとは見なさない
                         match summary {
-                            Some(s) => delm::finish_task(&self.store, self.engine.host.as_ref(), id, &t, a, true, &s)?,
+                            // BLOCKED: で始まる要約は諦めの知らせ
+                            Some(s) => delm::finish_task(&self.store, self.engine.host.as_ref(), id, &t, a, !s.trim_start().starts_with("BLOCKED"), &s)?,
                             None => delm::finish_task(
                                 &self.store,
                                 self.engine.host.as_ref(),

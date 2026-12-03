@@ -48,7 +48,7 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
     emit(&format!("[subagent {run_id} started, mode={}]\n", if mode == ToolMode::SubFull { "full" } else { "read_only" }));
 
     for _ in 0..max_steps {
-        let req = LlmRequest { model: &model, system: &system, messages: &msgs, tools: &defs, prefix_cache_until: 0 };
+        let req = LlmRequest { model: &model, system: &system, messages: &msgs, tools: &defs, prefix_cache_until: 0, require_tool: false };
         let r = ctx
             .bot
             .llm
