@@ -27,7 +27,7 @@ The task message lists `depends_on` ids. For each one, `expand(task_id)` loads i
 
 ## Finishing a task
 
-Before your final reply, write `/artifacts/<task_id>/SUMMARY.md`:
+Before you call `finish_task`, write `/artifacts/<task_id>/SUMMARY.md`:
 
 ```
 # <scope>

@@ -143,7 +143,7 @@ pub fn task_message(t: &SharedTask) -> String {
         format!("\nDepends on (inputs in /artifacts/<id>/, use expand/apply): {}", t.depends_on.join(", "))
     };
     format!(
-        "[shared_task {id}]\nscope: {scope}{deps}\nPut hand-off outputs in /artifacts/{id}/.\n\n{prompt}\n\nWhen you are done, reply with a short summary; it is posted to the shared context and marks the task done.",
+        "[shared_task {id}]\nscope: {scope}{deps}\nPut hand-off outputs in /artifacts/{id}/.\n\n{prompt}\n\nWhen the work is really done (pushed / outputs in place), call `finish_task` with a short summary; it is posted to the shared context and marks the task done. Ending your turn without `finish_task` marks the task failed.",
         id = t.task_id,
         scope = t.scope,
         prompt = t.prompt

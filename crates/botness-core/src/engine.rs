@@ -27,6 +27,8 @@ pub struct BotRt {
     pub llm: Llm,
     /// 実行中の shared task (task_id, attempt_id)
     pub shared_task: Mutex<Option<(String, i64)>>,
+    /// 実行中の shared task で finish_task が呼ばれたときの要約。あれば wake の終わりに done、無ければ failed にする
+    pub task_summary: Mutex<Option<String>>,
     /// A/B 比較用の切り替え
     pub opts: RunOpts,
 }
@@ -117,10 +119,12 @@ fn unanswered(entries: &[Entry]) -> Option<(Entry, Vec<ToolCall>)> {
 const TRUNCATED_NOTE: &str = "[botness] Your previous reply was cut off by the output token limit before you finished. \
 Continue from where you stopped. Keep your thinking short, and if you were about to call a tool, call it now.";
 
-/// Provider::confirm_stop: ツール無しの応答のあとに 1 回だけ入れる確認
-const CONFIRM_STOP_NOTE: &str = "[botness] You replied without calling a tool, which ends your turn. \
-If the request is completely done, reply once more with your final summary and no tool call. \
-If anything is left (a file to write, a command to run, a task to queue), call that tool now instead.";
+/// shared task の作業中に、finish_task を呼ばずにツール無しで返したときに 1 回だけ入れる確認。
+/// ツールを呼ぶ直前で応答を終えてしまうモデルでも作業が続くようにする。人との会話には入れない
+const CONFIRM_STOP_NOTE: &str = "[botness] You replied without calling a tool, which ends your turn, but you have not called `finish_task`. \
+If anything is left (a file to write, a command to run, a push), call that tool now. \
+If the shared task is really done, call `finish_task` with a short summary. \
+If you cannot finish it, reply once more without a tool call; the task is then marked failed.";
 
 /// LLM を呼ぶ必要があるか（最後のエントリが user / tool_result）
 pub fn needs_llm(entries: &[Entry]) -> bool {
@@ -555,7 +559,7 @@ impl Engine {
             None
         } else if r.truncated {
             Some(TRUNCATED_NOTE)
-        } else if bot.cfg.provider.confirm_stop {
+        } else if bot.shared_task.lock().unwrap().is_some() && bot.task_summary.lock().unwrap().is_none() {
             // 1 つ前（今の応答の直前）が確認のメモなら、2 回続けてツール無しで返したことになるので終わりとして受け取る
             let entries = self.store.with(|db| db.entries(id))?;
             let confirmed = entries.iter().rev().nth(1).is_some_and(|e| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE));

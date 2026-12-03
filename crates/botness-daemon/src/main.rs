@@ -260,6 +260,7 @@ impl Daemon {
             runner: client,
             mcp: Arc::new(hub),
             shared_task: Mutex::new(None),
+            task_summary: Mutex::new(None),
             opts: Default::default(),
         })
     }
@@ -313,6 +314,7 @@ impl Daemon {
             let task = old.shared_task.lock().unwrap().clone();
             let rt = self.build_rt(cfg, old.runner.clone()).await?;
             *rt.shared_task.lock().unwrap() = task;
+            *rt.task_summary.lock().unwrap() = old.task_summary.lock().unwrap().clone();
             *guard = Some(Arc::new(rt));
         }
         Ok(())
@@ -413,10 +415,26 @@ impl Daemon {
             *slot.cancel.lock().unwrap() = cancel.clone();
             let end = self.engine.wake(&rt, mode, OnWait::Block, &cancel).await;
             let task = rt.shared_task.lock().unwrap().clone();
+            if !matches!(end, Ok(WakeEnd::Done(_)) | Ok(WakeEnd::Cancelled) | Err(_)) {
+                return Ok(()); // 人間待ち。shared task のリースは heartbeat が延長し続ける
+            }
+            let summary = rt.task_summary.lock().unwrap().take();
             match end {
                 Ok(WakeEnd::Done(text)) => {
                     if let Some((t, a)) = task {
-                        delm::finish_task(&self.store, self.engine.host.as_ref(), id, &t, a, true, &text)?;
+                        // finish_task を呼ばずにターンを終えたら、やり終えたとは見なさない
+                        match summary {
+                            Some(s) => delm::finish_task(&self.store, self.engine.host.as_ref(), id, &t, a, true, &s)?,
+                            None => delm::finish_task(
+                                &self.store,
+                                self.engine.host.as_ref(),
+                                id,
+                                &t,
+                                a,
+                                false,
+                                &format!("stopped without calling finish_task. Last reply: {text}"),
+                            )?,
+                        };
                         *rt.shared_task.lock().unwrap() = None;
                         self.emit(self.snapshot());
                     }

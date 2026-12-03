@@ -101,10 +101,6 @@ pub struct Provider {
     /// 1 回の応答の出力トークン上限（思考を含む）。省略時、openai_compat は送らない（プロバイダの既定値になる）、
     /// anthropic は 16000
     pub max_tokens: Option<u64>,
-    /// ツール呼び出しの無い応答（= ターンの終わり）のあと、1 回だけ「本当に終わりか、続きがあるなら今ツールを呼んで」と確かめる。
-    /// ツールを呼ぶ直前で応答を終えてしまうモデル向け。続けてもう一度ツール無しで返したら終わりとして受け取る
-    #[serde(default)]
-    pub confirm_stop: bool,
     /// 1 分あたりのリクエスト上限。この daemon でこのプロバイダを使う全 Bot で分け合う（無料枠などの上限に合わせる）
     pub requests_per_minute: Option<u32>,
 }
@@ -227,7 +223,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     let provider_name = bot.model_provider;
     let provider = match &provider_name {
         Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
-        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, max_tokens: None, confirm_stop: false, requests_per_minute: None },
+        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, max_tokens: None, requests_per_minute: None },
     };
     if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
         return Err(format!("unknown provider kind `{}`", provider.kind));

@@ -93,6 +93,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             "Send a message to another bot and wake it up now. This is the only way to reach another bot directly; writing @name in your reply does nothing. Use it only when that bot must act now. For work that should wait for other work, use create_shared_task.",
             obj(json!({"target_bot": s, "message": s}), &["target_bot", "message"]),
         ),
+        "finish_task" => def(
+            "finish_task",
+            "Mark your current shared task done. Call it only when the work is really finished (code pushed, outputs in /artifacts/<task_id>/). The summary is posted to the shared context for the bots that depend on this task.",
+            obj(json!({"summary": s}), &["summary"]),
+        ),
         "publish_fact" => def("publish_fact", "Post a verified fact to the shared context board that every bot sees.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
         "publish_correction" => def("publish_correction", "Post a correction of an earlier shared fact.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
         "create_shared_task" => def(
@@ -127,6 +132,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "publish_fact",
             "publish_correction",
             "create_shared_task",
+            "finish_task",
             "expand",
             "apply",
         ],
@@ -477,6 +483,13 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let target = str_arg(a, "target_bot")?.trim_start_matches('@');
             crate::delm::deliver_mention(ctx.store, ctx.host, bot_id, ctx.call_id, target, str_arg(a, "message")?)?;
             Ok(ToolOutput::text(format!("delivered to @{target}; it will read your message when it is free")))
+        }
+        "finish_task" => {
+            if ctx.bot.shared_task.lock().unwrap().is_none() {
+                bail!("you are not working on a shared task");
+            }
+            *ctx.bot.task_summary.lock().unwrap() = Some(str_arg(a, "summary")?.to_string());
+            Ok(ToolOutput::text("recorded; the task is marked done when you end your turn. Reply with a one-line summary and no tool call."))
         }
         "publish_fact" | "publish_correction" => {
             let kind = if name == "publish_fact" { "fact" } else { "correction" };
