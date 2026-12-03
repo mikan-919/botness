@@ -76,7 +76,7 @@ daemon=$!
 for _ in $(seq 60); do [ -S "$home/daemon.sock" ] && break; sleep 1; done
 ctl() { "$repo/target/debug/botness" ctl "$@"; }
 # 全員の起動（コンテナの作成）を待つ
-for _ in $(seq 120); do [ "$(ctl status 2>/dev/null | grep -cE '^  [a-z]+ +idle ')" -ge 4 ] && break; sleep 2; done
+for _ in $(seq 120); do [ "$(ctl status 2>/dev/null | grep -cE '^  [a-z]+ +idle ')" -ge "${#bots[@]}" ] && break; sleep 2; done
 if [ "$(ctl status 2>/dev/null | grep -cE '^  [a-z]+ +idle ')" -lt "${#bots[@]}" ]; then
   ctl status >> "$out/run.log" 2>&1
   kill "$daemon"; give_up "not all bots started" 6
