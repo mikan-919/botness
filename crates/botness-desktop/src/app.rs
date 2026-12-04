@@ -538,6 +538,10 @@ impl BotnessApp {
                 if let Some(t) = this.task_preview.clone() {
                     this.send(TuiToDaemon::GetSharedTask { task_id: t });
                 }
+                // 送信待ちは人の送信と Bot の取り込みで知らせが来る。ほかの経路（メンションなど）の分をここで拾う
+                if let Some(id) = this.model.selected.clone() {
+                    this.send(TuiToDaemon::GetQueue { bot_id: id });
+                }
                 if let (true, Some(id)) = (this.ws_open, this.model.selected.clone()) {
                     this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
                     // 差分を開いていれば、それも取り直す
@@ -740,6 +744,7 @@ impl BotnessApp {
         if self.ws_open {
             self.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
         }
+        self.send(TuiToDaemon::GetQueue { bot_id: id.clone() });
         self.confirm_delete = None;
         if self.model.selected.as_deref() != Some(id.as_str()) {
             for m in self.model.select(&id) {
@@ -1610,6 +1615,38 @@ impl BotnessApp {
                     .child(div().text_sm().text_color(status_color).child(status_word(b.status)))
                     .child(div().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(b.model_id.clone())),
             )
+    }
+
+    /// 送信待ち。Bot が作業中で、まだ読んでいないメッセージを入力欄の上に並べる
+    fn render_queue(&self, bot: &str) -> Option<AnyElement> {
+        let q = self.model.queue.get(bot).filter(|q| !q.is_empty())?;
+        let rows = q.iter().map(|m| {
+            let line = m.content.lines().map(|l| l.trim().trim_start_matches("[botness]").trim()).find(|l| !l.is_empty()).unwrap_or("").to_string();
+            h_flex()
+                .gap_3()
+                .h(px(28.))
+                .px_3()
+                .items_center()
+                .text_sm()
+                .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(source_label(&m.source)))
+                .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(line))
+        });
+        Some(
+            div()
+                .pr_8()
+                .pl(px(32. + GUTTER))
+                .pb_2()
+                .child(
+                    v_flex()
+                        .py_1()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .child(div().px_3().pt_1().text_xs().text_color(c(pal::MUTED)).child(tf("Queued ({n})", &[("n", &q.len())])))
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
     }
 
     /// 処理中の表示。入力欄の上に、回るアイコン・今していること・経過時間を出す。
@@ -3226,6 +3263,7 @@ impl Render for BotnessApp {
                     .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
                     .children(self.render_activity().map(centered))
                     .child(centered(v_flex().children(decisions)))
+                    .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
                     .when(sel.is_some(), |d| {
                         d.child(centered(
                             div().pr_8().pl(px(32. + GUTTER)).pb_6().pt_1().child(

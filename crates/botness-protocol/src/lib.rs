@@ -255,6 +255,14 @@ pub struct FileChange {
     pub removed: u64,
 }
 
+/// 送信待ちのメッセージ 1 件。source は user / mention / answer など
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct QueuedMessage {
+    pub msg_id: i64,
+    pub source: String,
+    pub content: String,
+}
+
 /// Bot が走らせたサブエージェント 1 回分
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubagentRun {
@@ -342,6 +350,8 @@ pub enum TuiToDaemon {
     GetSharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
     GetWorkspace { bot_id: String },
+    /// Bot がまだ読んでいない送信待ちのメッセージを Queue で返す
+    GetQueue { bot_id: String },
     /// /focuson と /focusoff。path は /workspace からの場所。None で /workspace に戻す（Bot は focus_on / focus_off ツールで変える）
     SetFocus { bot_id: String, path: Option<String> },
     /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
@@ -423,6 +433,8 @@ pub enum DaemonToTui {
     DevicePaired { device: Device },
     /// ListModels の結果。取れなければ error に理由
     Models { request_id: String, models: Vec<String>, error: Option<String> },
+    /// 送信待ち（Bot が次に読む）のメッセージ。古い順
+    Queue { bot_id: String, messages: Vec<QueuedMessage> },
     Error { code: String, message: String },
 }
 
@@ -438,7 +450,8 @@ impl DaemonToTui {
             | DaemonToTui::WorkspaceFiles { bot_id, .. }
             | DaemonToTui::Workspace { bot_id, .. }
             | DaemonToTui::RepoDiff { bot_id, .. }
-            | DaemonToTui::Attached { bot_id, .. } => Some(bot_id),
+            | DaemonToTui::Attached { bot_id, .. }
+            | DaemonToTui::Queue { bot_id, .. } => Some(bot_id),
             DaemonToTui::ItemCreated { item } => Some(&item.bot_id),
             _ => None,
         }

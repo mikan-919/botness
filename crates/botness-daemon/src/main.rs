@@ -235,6 +235,19 @@ impl Daemon {
         let _ = self.events.send(ev);
     }
 
+    fn queue(&self, id: &str) -> Result<DaemonToTui> {
+        let messages = self.store.with(|db| db.pending(id))?;
+        let messages = messages.into_iter().map(|p| botness_protocol::QueuedMessage { msg_id: p.msg_id, source: p.source, content: p.content }).collect();
+        Ok(DaemonToTui::Queue { bot_id: id.into(), messages })
+    }
+
+    /// 送信待ちが変わったことを画面に知らせる（人の送信と Bot の取り込み。ほかの経路は画面が数秒ごとに取り直す）
+    fn emit_queue(&self, id: &str) {
+        if let Ok(ev) = self.queue(id) {
+            self.emit(ev);
+        }
+    }
+
     fn error(&self, ctx: &str, e: &anyhow::Error) {
         eprintln!("botnessd: {ctx}: {e:#}");
         self.emit(DaemonToTui::Error { code: "error".into(), message: format!("{ctx}: {e:#}") });
@@ -465,7 +478,11 @@ impl Daemon {
             let mode = if engine::has_work(&entries) {
                 Mode::Normal
             } else {
-                match self.ingest_next(&rt)? {
+                let next = self.ingest_next(&rt)?;
+                if next.is_some() {
+                    self.emit_queue(id);
+                }
+                match next {
                     Some(m) => m,
                     None => {
                         let st = self.store.with(|db| db.bot(id))?.map(|b| b.status);
@@ -744,6 +761,10 @@ impl Daemon {
                 known(&bot_id)?;
                 let expanded = attach::expand(&self.home.workspace(&bot_id), &self.home.list_bots(), &content);
                 self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &expanded))?;
+                // 作業中なら次に起きるまで待つので、送信待ちとして見せる（手が空いていればすぐ読むので出さない）
+                if self.slot(&bot_id).is_some_and(|s| s.worker.lock().unwrap().running) {
+                    self.emit_queue(&bot_id);
+                }
                 self.kick(&bot_id);
                 // 本文中の @bot にも届ける（添付の中身の @ は拾わないよう、展開前の本文で探す）
                 delm::deliver_human_mentions(&self.store, self.engine.host.as_ref(), &request_id, &content, Some(&bot_id))?;
@@ -868,6 +889,10 @@ impl Daemon {
                     events,
                 };
                 let _ = tx.send(DaemonToTui::SharedTaskDetail { detail });
+            }
+            TuiToDaemon::GetQueue { bot_id } => {
+                known(&bot_id)?;
+                let _ = tx.send(self.queue(&bot_id)?);
             }
             TuiToDaemon::GetWorkspace { bot_id } => {
                 known(&bot_id)?;

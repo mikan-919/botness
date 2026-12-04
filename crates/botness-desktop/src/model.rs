@@ -42,6 +42,8 @@ pub struct Model {
     pub touched: bool,
     /// @ の候補に出すワークスペースのファイル（取得時刻と相対パス）
     pub files: HashMap<String, (std::time::Instant, Vec<String>)>,
+    /// 送信待ち（Bot がまだ読んでいない）のメッセージ。Bot ごと
+    pub queue: HashMap<String, Vec<botness_protocol::QueuedMessage>>,
     /// 処理中になった時刻（処理中の表示に経過時間を出す）
     pub running_since: HashMap<String, std::time::Instant>,
     /// 最後に届いたストリームの種類と、最後に何か届いた時刻（止まっているように見えるかを出す）
@@ -84,6 +86,7 @@ impl Model {
             dirty: HashSet::new(),
             touched: false,
             files: HashMap::new(),
+            queue: HashMap::new(),
             running_since: HashMap::new(),
             live_kind: HashMap::new(),
             last_output: HashMap::new(),
@@ -286,6 +289,9 @@ impl Model {
             | DaemonToTui::RepoDiff { .. }
             | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. } => {}
+            DaemonToTui::Queue { bot_id, messages } => {
+                self.queue.insert(bot_id, messages);
+            }
             DaemonToTui::WorkspaceFiles { bot_id, paths } => {
                 self.files.insert(bot_id, (std::time::Instant::now(), paths));
             }

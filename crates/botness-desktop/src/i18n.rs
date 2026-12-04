@@ -191,6 +191,7 @@ const JA: &[(&str, &str)] = &[
     // サイドバー
     ("Waiting on you", "判断待ち"),
     ("Nothing is waiting on you.", "判断待ちはありません。"),
+    ("Queued ({n})", "送信待ち（{n}）"),
     ("New bot", "新しい Bot"),
     ("In progress", "進行中"),
     ("Done", "完了"),
