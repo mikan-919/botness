@@ -80,6 +80,8 @@ const WS_MIN_WINDOW: f32 = 1100.;
 const LIVE_KEEP_LINES: usize = 200;
 /// 開閉の矢印の回転と、開いた中身が現れるまでの時間
 const MORPH: Duration = Duration::from_millis(220);
+/// サイドバーの Bot の行の高さ（選んだ行の背景を行の番号から置くので揃える）
+const BOT_ROW: f32 = 32.;
 /// 端末の文字の大きさ・行の高さ・枠の高さ・内側の余白・遡れる行数
 const TERM_FONT: f32 = 13.;
 const TERM_LINE: f32 = 18.;
@@ -201,6 +203,9 @@ pub struct BotnessApp {
     toggled: HashMap<String, std::time::Instant>,
     /// 開いている端末（選んでいる Bot のもの）
     term: Option<TermView>,
+    /// サイドバーで選んでいる Bot の行と、前に選んでいた行・切り替えた時刻（背景を滑らせる）
+    sel_ix: Option<usize>,
+    sel_from: Option<(Option<usize>, std::time::Instant)>,
     /// 作業の枠ごとのスクロール状態（キーはまとまりの先頭の seq）
     /// 入力欄の placeholder を合わせた Bot
     placeholder_for: Option<String>,
@@ -622,6 +627,8 @@ impl BotnessApp {
             expanded: HashSet::new(),
             toggled: HashMap::new(),
             term: None,
+            sel_ix: None,
+            sel_from: None,
             placeholder_for: None,
             mention: None,
             last_sent: None,
@@ -1091,6 +1098,22 @@ impl BotnessApp {
         }
     }
 
+    /// サイドバーで選んだ Bot の行の背景。選び直した直後は前の行の位置から補間して動かす
+    fn sel_highlight(&self) -> Option<AnyElement> {
+        let to = self.sel_ix? as f32 * BOT_ROW;
+        let hl = div().absolute().left(px(8.)).right(px(8.)).h(px(BOT_ROW)).rounded(px(6.)).bg(c(pal::SURFACE));
+        Some(match self.sel_from {
+            Some((Some(from), at)) if at.elapsed() < MORPH => {
+                let from = from as f32 * BOT_ROW;
+                hl.with_animation(SharedString::from(format!("sel-{at:?}")), Animation::new(MORPH).with_easing(ease_out_quint()), move |d, t| {
+                    d.top(px(from + (to - from) * t))
+                })
+                .into_any_element()
+            }
+            _ => hl.top(px(to)).into_any_element(),
+        })
+    }
+
     /// 判断待ちの一覧のページを開く
     fn open_inbox(&mut self, cx: &mut Context<Self>) {
         self.inbox = true;
@@ -1329,11 +1352,10 @@ impl BotnessApp {
                 .id(("bot", ix))
                 .mx_2()
                 .px_2()
-                .py_1p5()
+                .h(px(BOT_ROW))
                 .gap_2p5()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(is_sel, |d| d.bg(c(pal::SURFACE)))
                 .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
                 .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.))
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(b.name.clone()))
@@ -1382,7 +1404,8 @@ impl BotnessApp {
                         )
                         .children(waiting)
                         .child(Self::section(t("Bots")))
-                        .children(bots)
+                        // 選んだ行の背景は 1 枚だけ置き、選び直したら前の行から滑らせる
+                        .child(div().relative().children(self.sel_highlight()).children(bots))
                         .child(if self.adding_bot {
                             h_flex()
                                 .mx_2()
@@ -1721,7 +1744,12 @@ impl BotnessApp {
                     .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 24.))
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(b.name.clone()))
                     .child(div().text_sm().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id)))
-                    .child(div().text_sm().text_color(status_color).child(status_word(b.status)))
+                    // 状態が変わったら新しい語を浮かび上がらせる
+                    .child(div().text_sm().text_color(status_color).child(status_word(b.status)).with_animation(
+                        SharedString::from(format!("status-{}-{:?}", b.bot_id, b.status)),
+                        Animation::new(MORPH).with_easing(ease_out_quint()),
+                        |d, t| d.opacity(t).relative().top(px(4. * (1. - t))),
+                    ))
                     .child(div().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(b.model_id.clone())),
             )
     }
@@ -1809,6 +1837,8 @@ impl BotnessApp {
                 .children(lines)
                 .when(exited, |d| d.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                // 開いたときは下からせり上がる
+                .with_animation("term-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t).top(px(24. * (1. - t))))
                 .into_any_element(),
         )
     }
@@ -3483,12 +3513,44 @@ impl Render for BotnessApp {
                 let side = sel
                     .filter(|_| self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
                     .map(|bot| match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
-                        Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_diff_pane(p, cx)),
-                        None => div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_ws_panel(&bot, cx)),
+                        Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_diff_pane(p, cx)).into_any_element(),
+                        // 開いたときは右から滑り込む
+                        None => div()
+                            .w(px(WS_WIDTH + 2. * WS_MARGIN))
+                            .h_full()
+                            .flex_none()
+                            .p(px(WS_MARGIN))
+                            .pt(px(SIDE_TOP))
+                            .child(self.render_ws_panel(&bot, cx))
+                            .with_animation("ws-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().left(px(32. * (1. - t))))
+                            .into_any_element(),
                     });
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
             }
         };
+        // 画面を切り替えたら、新しい中身を浮かび上がらせる
+        let page = if self.app_settings {
+            "settings".to_string()
+        } else if self.review.is_some() {
+            "review".into()
+        } else if self.inbox {
+            "inbox".into()
+        } else {
+            format!("bot-{}-{}", self.model.selected.clone().unwrap_or_default(), self.settings.is_some())
+        };
+        let column = div()
+            .size_full()
+            .child(column)
+            .with_animation(SharedString::from(format!("page-{page}")), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| {
+                d.opacity(t).relative().top(px(6. * (1. - t)))
+            })
+            .into_any_element();
+        // サイドバーで選んだ Bot が変わったら、背景を前の行から滑らせる
+        let sel_ix = self.model.selected.as_ref().and_then(|s| self.model.bots.iter().position(|b| &b.bot_id == s));
+        if sel_ix != self.sel_ix {
+            self.sel_from = Some((self.sel_ix, std::time::Instant::now()));
+            self.sel_ix = sel_ix;
+        }
         let preview = self.render_task_preview(window, cx);
         // 右上の操作ボタン（全体の設定画面では出さない）
         let toolbar = if self.app_settings || self.inbox { None } else { self.render_toolbar(cx) };
