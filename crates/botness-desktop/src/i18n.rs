@@ -221,6 +221,7 @@ const JA: &[(&str, &str)] = &[
     // タイムライン
     ("You", "あなた"),
     ("Answer", "回答"),
+    ("Background task", "バックグラウンド"),
     ("Mention", "メンション"),
     ("Scheduled", "定期実行"),
     ("Shared task", "共有タスク"),

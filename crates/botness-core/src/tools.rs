@@ -18,6 +18,7 @@ pub const READ_LIMIT: usize = 2000;
 pub const ECHO_LINES: usize = 200;
 const OUTPUT_CAP: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+const BACKGROUND_TIMEOUT_MS: u64 = 3_600_000;
 
 /// 使えるツールの組
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,8 +69,8 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "fs_write" => def("fs_write", "Create a file or overwrite a whole file.", obj(json!({"path": s, "content": s}), &["path", "content"])),
         "bash" => def(
             "bash",
-            "Run a shell command in your container (cwd defaults to your working directory, /workspace unless the human focused you elsewhere). Background processes are killed when the command ends.",
-            obj(json!({"cmd": s, "cwd": s, "timeout_ms": i}), &["cmd"]),
+            "Run a shell command in your container (cwd defaults to your working directory, /workspace unless the human focused you elsewhere). Processes it leaves running are killed when the command ends. Set background true for long commands (builds, test suites, servers you only need to finish): it returns at once with an id, you keep working, and a message with the exit code and output arrives when it finishes (default timeout 1 hour).",
+            obj(json!({"cmd": s, "cwd": s, "timeout_ms": i, "background": {"type": "boolean"}}), &["cmd"]),
         ),
         "load_skill" => def("load_skill", "Load the full text of a skill from the catalog in your system prompt.", obj(json!({"name": s}), &["name"])),
         "search_history" => def("search_history", "Full-text search over your whole timeline, including superseded and compacted entries.", obj(json!({"query": s, "limit": i}), &["query"])),
@@ -267,7 +268,7 @@ pub fn policy(cfg: &BotConfig, name: &str, args: &Value) -> Policy {
 pub struct ToolCtx<'a> {
     pub home: &'a Home,
     pub store: &'a Store,
-    pub host: &'a dyn Host,
+    pub host: &'a std::sync::Arc<dyn Host>,
     pub bot: &'a BotRt,
     pub mode: ToolMode,
     /// bash の ExecStart に使う id（engine が tasks.runner_exec_id に事前コミット済み）
@@ -445,6 +446,28 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let nested = ctx.nested;
             let focus = ctx.home.focus(bot_id);
             let cwd = a["cwd"].as_str().map_or(focus.clone(), |c| norm_path(&focus, c));
+            // バックグラウンド: すぐ返し、終わったら結果を pending_messages に積んで Bot を起こす。
+            // ponytail: 実行中の記録は持たないので、botnessd を再起動すると結果は届かない。要るなら tasks に記録して recover で拾う
+            if a["background"].as_bool() == Some(true) {
+                anyhow::ensure!(!nested, "background commands are not available in subagents");
+                let timeout = a["timeout_ms"].as_u64().unwrap_or(BACKGROUND_TIMEOUT_MS).clamp(1000, BACKGROUND_TIMEOUT_MS);
+                let (runner, store, host, bot, cmd) = (ctx.bot.runner.clone(), ctx.store.clone(), ctx.host.clone(), bot_id.to_string(), cmd.to_string());
+                let id = next_id();
+                tokio::spawn(async move {
+                    let r = runner.exec(id, &cmd, Some(&cwd), timeout, ro, |_, _| {}, &CancellationToken::new()).await;
+                    let body = match r {
+                        Ok(r) => bash_output(&r, ro, false).content,
+                        Err(e) => format!("failed to run: {e:#}"),
+                    };
+                    let msg = format!("Background command bg-{id} finished: {cmd}\n{body}");
+                    if store.with(|db| db.push_pending(&bot, &format!("bg:{id}"), "background", &msg)).is_ok() {
+                        host.mail(&bot);
+                    }
+                });
+                return Ok(ToolOutput::text(format!(
+                    "started in the background as bg-{id}. Keep working; a message with its exit code and output arrives when it finishes."
+                )));
+            }
             let r = ctx
                 .bot
                 .runner
@@ -540,7 +563,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
         "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
         "mention" => {
             let target = str_arg(a, "target_bot")?.trim_start_matches('@');
-            crate::delm::deliver_mention(ctx.store, ctx.host, bot_id, ctx.call_id, target, str_arg(a, "message")?)?;
+            crate::delm::deliver_mention(ctx.store, ctx.host.as_ref(), bot_id, ctx.call_id, target, str_arg(a, "message")?)?;
             Ok(ToolOutput::text(format!("delivered to @{target}; it will read your message when it is free")))
         }
         "finish_task" => {

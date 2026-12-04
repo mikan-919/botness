@@ -451,7 +451,7 @@ impl Engine {
                 let ctx = ToolCtx {
                     home: &self.home,
                     store: &self.store,
-                    host: self.host.as_ref(),
+                    host: &self.host,
                     bot,
                     mode: tool_mode(mode),
                     exec_id,

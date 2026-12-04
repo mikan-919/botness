@@ -396,6 +396,7 @@ fn source_label(source: &str) -> &'static str {
         "shared_task" => t("Shared task"),
         "deliverable_changes" => t("Changes requested"),
         "answer" => t("Answer"),
+        "background" => t("Background task"),
         "system" => "botness",
         _ => t("You"),
     }
