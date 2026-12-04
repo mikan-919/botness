@@ -22,6 +22,7 @@ env_logger = "0.11"
 log = "0.4"
 toml_edit = "0.22"
 base64 = "0.22"
+vt100 = "0.15"
 
 # アプリの終了と一緒に、WSL で起動した botnessd を止める（Job Object）
 [target.'cfg(windows)'.dependencies]

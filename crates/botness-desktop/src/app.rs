@@ -80,6 +80,12 @@ const WS_MIN_WINDOW: f32 = 1100.;
 const LIVE_KEEP_LINES: usize = 200;
 /// 開閉の矢印の回転と、開いた中身が現れるまでの時間
 const MORPH: Duration = Duration::from_millis(220);
+/// 端末の文字の大きさ・行の高さ・枠の高さ・内側の余白・遡れる行数
+const TERM_FONT: f32 = 13.;
+const TERM_LINE: f32 = 18.;
+const TERM_HEIGHT: f32 = 300.;
+const TERM_PAD: f32 = 10.;
+const TERM_SCROLLBACK: usize = 2000;
 
 /// 判断の帯やレビューで、入力欄に何を書いているか
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +107,19 @@ pub struct DiffPane {
     pub bot_id: String,
     pub repo: String,
     pub files: Vec<crate::model::DiffFile>,
+}
+
+/// 人が使う端末 1 つ。画面の状態は vt100 が持ち、大きさは描いた枠から決める
+pub struct TermView {
+    id: String,
+    bot_id: String,
+    parser: vt100::Parser,
+    /// (cols, rows)。botnessd に伝えた大きさ
+    size: (u16, u16),
+    focus: FocusHandle,
+    /// 前のフレームで描いた枠。ここから桁数と行数を出す
+    bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    exited: bool,
 }
 
 pub struct WsView {
@@ -180,6 +199,8 @@ pub struct BotnessApp {
     expanded: HashSet<String>,
     /// 開閉を切り替えた時刻。押した直後だけ矢印の回転と中身の現れ方を補間する
     toggled: HashMap<String, std::time::Instant>,
+    /// 開いている端末（選んでいる Bot のもの）
+    term: Option<TermView>,
     /// 作業の枠ごとのスクロール状態（キーはまとまりの先頭の seq）
     /// 入力欄の placeholder を合わせた Bot
     placeholder_for: Option<String>,
@@ -600,6 +621,7 @@ impl BotnessApp {
             setup,
             expanded: HashSet::new(),
             toggled: HashMap::new(),
+            term: None,
             placeholder_for: None,
             mention: None,
             last_sent: None,
@@ -673,6 +695,17 @@ impl BotnessApp {
                     self.task_detail = Some(detail);
                 }
             }
+            Incoming::Event(DaemonToTui::TermOutput { term_id, data }) => {
+                use base64::Engine as _;
+                if let (Some(t), Ok(b)) = (self.term.as_mut().filter(|t| t.id == term_id), base64::engine::general_purpose::STANDARD.decode(data.as_bytes())) {
+                    t.parser.process(&b);
+                }
+            }
+            Incoming::Event(DaemonToTui::TermExit { term_id }) => {
+                if let Some(t) = self.term.as_mut().filter(|t| t.id == term_id) {
+                    t.exited = true;
+                }
+            }
             Incoming::Event(DaemonToTui::RepoDiff { bot_id, repo, diff }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
                     self.diff_pane = Some(DiffPane { bot_id, repo, files: crate::model::split_diff(&diff) });
@@ -727,6 +760,10 @@ impl BotnessApp {
     }
 
     fn select_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // 別の Bot に移ったら、前の Bot の端末は閉じる
+        if self.term.as_ref().is_some_and(|t| t.bot_id != id) {
+            self.close_term();
+        }
         // Bot を選んだら全体の設定画面から会話に戻る
         self.app_settings = false;
         self.inbox = false;
@@ -1004,6 +1041,53 @@ impl BotnessApp {
             }
             self.resolve(r.item_id, ItemDecision::RequestChanges { line_comments: r.comments, summary: (!text.is_empty()).then_some(text) }, cx);
             self.summary_input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+    }
+
+    /// 選んでいる Bot の端末を開く。開いていれば閉じる
+    fn toggle_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_term() {
+            cx.notify();
+            return;
+        }
+        let Some(bot_id) = self.model.selected.clone() else { return };
+        let id = format!("term-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        let (cols, rows) = (100, 16);
+        self.send(TuiToDaemon::TermOpen { bot_id: bot_id.clone(), term_id: id.clone(), cols, rows });
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        self.term = Some(TermView {
+            id,
+            bot_id,
+            parser: vt100::Parser::new(rows, cols, TERM_SCROLLBACK),
+            size: (cols, rows),
+            focus,
+            bounds: Default::default(),
+            exited: false,
+        });
+        cx.notify();
+    }
+
+    /// 端末を閉じる。開いていなければ false
+    fn close_term(&mut self) -> bool {
+        match self.term.take() {
+            Some(t) => {
+                if !t.exited {
+                    self.send(TuiToDaemon::TermClose { term_id: t.id });
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn term_send(&mut self, bytes: &[u8]) {
+        use base64::Engine as _;
+        if let Some(t) = self.term.as_mut().filter(|t| !t.exited) {
+            // 入力したら最新の画面に戻す
+            t.parser.set_scrollback(0);
+            let msg = TuiToDaemon::TermInput { term_id: t.id.clone(), data: base64::engine::general_purpose::STANDARD.encode(bytes) };
+            self.send(msg);
         }
     }
 
@@ -1642,6 +1726,88 @@ impl BotnessApp {
             )
     }
 
+    /// 人が使う端末。会話の列の一番下に出す。押すとキー入力を受け取り、ホイールで過去の行を遡る
+    fn render_term(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sel = self.model.selected.clone();
+        let mono = cx.theme().mono_font_family.clone();
+        let tv = self.term.as_mut().filter(|tv| Some(&tv.bot_id) == sel.as_ref())?;
+        // 前のフレームで描いた枠から桁数と行数を出し、変わったら botnessd に伝える
+        let b = tv.bounds.get();
+        let mut resize = None;
+        if f32::from(b.size.width) > 0. {
+            let font_id = window.text_system().resolve_font(&font(mono.clone()));
+            let cw = window.text_system().advance(font_id, px(TERM_FONT), 'm').map_or(7.8, |s| f32::from(s.width));
+            let cols = ((f32::from(b.size.width) - 2. * TERM_PAD) / cw).floor().max(2.) as u16;
+            let rows = ((f32::from(b.size.height) - 2. * TERM_PAD) / TERM_LINE).floor().max(2.) as u16;
+            if (cols, rows) != tv.size {
+                tv.size = (cols, rows);
+                tv.parser.set_size(rows, cols);
+                resize = Some(TuiToDaemon::TermResize { term_id: tv.id.clone(), cols, rows });
+            }
+        }
+        let screen = tv.parser.screen();
+        let (rows, cols) = screen.size();
+        let (cr, cc) = screen.cursor_position();
+        let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited;
+        let (fg, bg) = (c(pal::TEXT), c(pal::SIDEBAR));
+        let lines: Vec<AnyElement> = (0..rows)
+            .map(|r| {
+                let (text, runs) = crate::term::row(screen, r, cols, (show_cursor && r == cr).then_some(cc), fg, bg);
+                div().h(px(TERM_LINE)).whitespace_nowrap().child(StyledText::new(text).with_highlights(runs)).into_any_element()
+            })
+            .collect();
+        let app_cursor = screen.application_cursor();
+        let (bounds, focus, exited) = (tv.bounds.clone(), tv.focus.clone(), tv.exited);
+        if let Some(m) = resize {
+            self.send(m);
+        }
+        let click_focus = focus.clone();
+        Some(
+            div()
+                .id("terminal")
+                .track_focus(&focus)
+                .relative()
+                .w_full()
+                .h(px(TERM_HEIGHT))
+                .flex_none()
+                .p(px(TERM_PAD))
+                .overflow_hidden()
+                .bg(bg)
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .font_family(mono)
+                .text_size(px(TERM_FONT))
+                .line_height(px(TERM_LINE))
+                .text_color(fg)
+                .cursor_text()
+                .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&click_focus))
+                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                    let k = &ev.keystroke;
+                    // 貼り付けは Ctrl+Shift+V（mac は Cmd+V）
+                    if k.key == "v" && ((k.modifiers.control && k.modifiers.shift) || k.modifiers.platform) {
+                        if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                            this.term_send(s.as_bytes());
+                        }
+                    } else if let Some(b) = crate::term::key_bytes(k, app_cursor) {
+                        this.term_send(&b);
+                    }
+                    cx.stop_propagation();
+                }))
+                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
+                    if let Some(tv) = this.term.as_mut() {
+                        let n = (f32::from(ev.delta.pixel_delta(window.line_height()).y) / TERM_LINE).round() as isize;
+                        let cur = tv.parser.screen().scrollback() as isize;
+                        tv.parser.set_scrollback((cur + n).max(0) as usize);
+                        cx.notify();
+                    }
+                }))
+                .children(lines)
+                .when(exited, |d| d.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
+                .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .into_any_element(),
+        )
+    }
+
     /// 送信待ち。Bot が作業中で、まだ読んでいないメッセージを入力欄の上に並べる
     fn render_queue(&self, bot: &str) -> Option<AnyElement> {
         let q = self.model.queue.get(bot).filter(|q| !q.is_empty())?;
@@ -1754,6 +1920,7 @@ impl BotnessApp {
             }
             cx.notify();
         }));
+        let term = tool("tb-terminal", Icon::new(IconName::SquareTerminal), t("Terminal"), self.term.is_some()).on_click(cx.listener(|this, _, window, cx| this.toggle_term(window, cx)));
         let id = b.bot_id.clone();
         let settings = tool("tb-settings", Icon::new(IconName::Settings), "Edit settings", self.settings.is_some())
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1777,6 +1944,7 @@ impl BotnessApp {
                     d.child(tool("tb-stop", Icon::new(Ico::Power), t("Stop container"), false).on_click(send(|b| TuiToDaemon::StopBot { bot_id: b })))
                 })
                 .child(tool("tb-reload", Icon::new(Ico::Refresh), t("Reload settings"), false).on_click(send(|b| TuiToDaemon::ReloadBot { bot_id: b })))
+                .child(term)
                 .child(settings)
                 .child(ws)
                 .into_any_element(),
@@ -3243,6 +3411,7 @@ impl Render for BotnessApp {
                     .filter(|(_, i)| Some(&i.bot_id) == sel.as_ref() && !(ws_shown && is_question(i)))
                     .map(|(ix, i)| self.render_decision(ix, i, false, cx))
                     .collect();
+                let term = self.render_term(window, cx);
                 let convo = v_flex()
                     .size_full()
                     .child(self.render_header())
@@ -3303,7 +3472,8 @@ impl Render for BotnessApp {
                                     .child(button("send", t("Send"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))),
                             ),
                         ))
-                    });
+                    })
+                    .children(term);
                 // 会話の右に、選んでいる Bot のワークスペース欄を並べる（窓が狭いときは出さない）
                 let side = sel
                     .filter(|_| self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)

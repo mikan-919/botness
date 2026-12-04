@@ -350,6 +350,12 @@ pub enum TuiToDaemon {
     GetSharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
     GetWorkspace { bot_id: String },
+    /// 人が使う端末を Bot のコンテナで開く（作業場所で bash）。term_id は画面が決める。出力は TermOutput、終われば TermExit
+    TermOpen { bot_id: String, term_id: String, cols: u16, rows: u16 },
+    /// 端末へのキー入力（base64）
+    TermInput { term_id: String, data: String },
+    TermResize { term_id: String, cols: u16, rows: u16 },
+    TermClose { term_id: String },
     /// Bot がまだ読んでいない送信待ちのメッセージを Queue で返す
     GetQueue { bot_id: String },
     /// /focuson と /focusoff。path は /workspace からの場所。None で /workspace に戻す（Bot は focus_on / focus_off ツールで変える）
@@ -433,6 +439,9 @@ pub enum DaemonToTui {
     DevicePaired { device: Device },
     /// ListModels の結果。取れなければ error に理由
     Models { request_id: String, models: Vec<String>, error: Option<String> },
+    /// 端末の出力（base64）。開いた接続にだけ送る
+    TermOutput { term_id: String, data: String },
+    TermExit { term_id: String },
     /// 送信待ち（Bot が次に読む）のメッセージ。古い順
     Queue { bot_id: String, messages: Vec<QueuedMessage> },
     Error { code: String, message: String },

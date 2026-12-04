@@ -143,7 +143,7 @@ impl App {
             }
             DaemonToTui::Error { message, .. } => self.status = format!("error: {message}"),
             DaemonToTui::DevicePaired { device } => self.status = format!("paired a new device: {}", device.name),
-            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::DaemonInfo { .. } | DaemonToTui::Models { .. } | DaemonToTui::Queue { .. } => {}
+            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::DaemonInfo { .. } | DaemonToTui::Models { .. } | DaemonToTui::Queue { .. } | DaemonToTui::TermOutput { .. } | DaemonToTui::TermExit { .. } => {}
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::GlobalConfig { .. }
             | DaemonToTui::WorkspaceFiles { .. }

@@ -3,6 +3,7 @@
 mod attach;
 mod relay;
 mod setup;
+mod term;
 mod workspace;
 
 use anyhow::{bail, Context, Result};
@@ -84,6 +85,8 @@ struct Daemon {
     routines_seen: Mutex<HashMap<String, String>>,
     /// relay_url を指定したときだけ
     relay: Option<Arc<relay::Relay>>,
+    /// 人が開いた端末（term_id ごと）
+    terms: Arc<term::Terms>,
 }
 
 #[tokio::main]
@@ -126,6 +129,7 @@ async fn run() -> Result<()> {
         dispatch: Notify::new(),
         routines_seen: Mutex::default(),
         relay: relay.clone(),
+        terms: Arc::default(),
     });
 
     let _ = std::fs::remove_file(home.daemon_sock());
@@ -895,6 +899,29 @@ impl Daemon {
                 known(&bot_id)?;
                 let _ = tx.send(self.queue(&bot_id)?);
             }
+            TuiToDaemon::TermOpen { bot_id, term_id, cols, rows } => {
+                use base64::Engine as _;
+                known(&bot_id)?;
+                let (out, done, id) = (tx.clone(), tx.clone(), term_id.clone());
+                // ponytail: 端末は開いた接続の出力が送れなくなるまで残る。切れたまま出力の無い端末は TermClose まで残る
+                self.terms.open(
+                    term_id.clone(),
+                    &self.home.container_name(&bot_id),
+                    &self.home.focus(&bot_id),
+                    cols,
+                    rows,
+                    move |b| out.send(DaemonToTui::TermOutput { term_id: id.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).is_ok(),
+                    move || {
+                        let _ = done.send(DaemonToTui::TermExit { term_id });
+                    },
+                )?;
+            }
+            TuiToDaemon::TermInput { term_id, data } => {
+                use base64::Engine as _;
+                self.terms.write(&term_id, &base64::engine::general_purpose::STANDARD.decode(data.as_bytes())?)?;
+            }
+            TuiToDaemon::TermResize { term_id, cols, rows } => self.terms.resize(&term_id, cols, rows)?,
+            TuiToDaemon::TermClose { term_id } => self.terms.close(&term_id),
             TuiToDaemon::GetWorkspace { bot_id } => {
                 known(&bot_id)?;
                 let root = self.home.focus_host(&bot_id);

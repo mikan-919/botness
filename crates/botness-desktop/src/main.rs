@@ -9,6 +9,7 @@ mod i18n;
 mod local;
 mod model;
 mod settings;
+mod term;
 
 use app::{c, pal};
 use gpui::*;
