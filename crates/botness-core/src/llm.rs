@@ -187,6 +187,34 @@ impl Llm {
         rb
     }
 
+    /// プロバイダのモデル一覧 API で、使えるモデルの id を返す（並びはプロバイダのまま）
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let url = match self.kind {
+            Kind::OpenAi => format!("{}/models", self.base_url),
+            Kind::Anthropic => format!("{}/models?limit=1000", self.base_url),
+            Kind::Gemini => format!("{}/models?pageSize=1000", self.base_url),
+        };
+        let mut rb = self.http.get(url).timeout(Duration::from_secs(20));
+        if let Some(k) = &self.api_key {
+            rb = match self.kind {
+                Kind::OpenAi => rb.bearer_auth(k),
+                Kind::Anthropic => rb.header("x-api-key", k),
+                Kind::Gemini => rb.header("x-goog-api-key", k),
+            };
+        }
+        if self.kind == Kind::Anthropic {
+            rb = rb.header("anthropic-version", "2023-06-01");
+        }
+        let res = rb.send().await?;
+        let status = res.status();
+        let body: Value = res.json().await.unwrap_or_default();
+        if !status.is_success() {
+            let msg = body["error"]["message"].as_str().or(body["error"].as_str()).unwrap_or("");
+            bail!("listing models failed: {status} {msg}");
+        }
+        Ok(model_ids(self.kind, &body))
+    }
+
     /// ストリーミングで 1 回呼び出す。429 / 5xx / 接続エラーは指数バックオフで再試行し、その間も cancel を監視する
     /// 終わりの合図（finish_reason / [DONE] など）が来る前にストリームが切れたら、最大 3 回まで送り直す。
     /// それでも切れるなら truncated として返す（engine が続けるよう促す）
@@ -762,9 +790,32 @@ fn gemini_body(req: &LlmRequest) -> Value {
     body
 }
 
+/// モデル一覧の応答から id を取り出す。Gemini は "models/" を外し、generateContent に対応するものだけ残す
+fn model_ids(kind: Kind, body: &Value) -> Vec<String> {
+    let gemini = kind == Kind::Gemini;
+    let list = body[if gemini { "models" } else { "data" }].as_array().cloned().unwrap_or_default();
+    list.iter()
+        .filter(|m| !gemini || m["supportedGenerationMethods"].as_array().is_some_and(|a| a.iter().any(|x| x == "generateContent")))
+        .filter_map(|m| m[if gemini { "name" } else { "id" }].as_str())
+        .map(|s| s.trim_start_matches("models/").to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_model_lists() {
+        assert_eq!(model_ids(Kind::OpenAi, &json!({"data": [{"id": "a"}, {"id": "b"}]})), ["a", "b"]);
+        assert_eq!(model_ids(Kind::Anthropic, &json!({"data": [{"id": "claude-x", "type": "model"}]})), ["claude-x"]);
+        let g = json!({"models": [
+            {"name": "models/gemini-x", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+            {"name": "models/embed", "supportedGenerationMethods": ["embedContent"]}
+        ]});
+        assert_eq!(model_ids(Kind::Gemini, &g), ["gemini-x"]);
+        assert!(model_ids(Kind::OpenAi, &json!({})).is_empty());
+    }
 
     #[test]
     fn in_stream_error_is_a_retryable_stream_error() {

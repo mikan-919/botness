@@ -350,6 +350,11 @@ pub enum TuiToDaemon {
     ListDevices,
     /// 端末の登録を消す。今つながっている接続は、切れるまで残る
     RemoveDevice { public_key: String },
+    /// 初回の設定。provider（anthropic / openai / gemini / custom）を config.toml の [providers.*] と [defaults] に、
+    /// API キーを .env に書き、最初の Bot を作って起動する。name は画面に出す名前（空なら bot_id）。成功したら Snapshot を返す
+    Setup { provider: String, base_url: Option<String>, model_id: String, api_key: String, bot_id: String, name: String },
+    /// プロバイダのモデル一覧 API を呼び、Models で返す（provider は Setup と同じ）。request_id は Models にそのまま返す
+    ListModels { request_id: String, provider: String, base_url: Option<String>, api_key: String },
 }
 
 pub const PAIR_LINK_TTL_SECS: u64 = 600;
@@ -411,6 +416,8 @@ pub enum DaemonToTui {
     Devices { devices: Vec<Device> },
     /// 新しい端末のペアリングが済んだ（全購読者向け）
     DevicePaired { device: Device },
+    /// ListModels の結果。取れなければ error に理由
+    Models { request_id: String, models: Vec<String>, error: Option<String> },
     Error { code: String, message: String },
 }
 
