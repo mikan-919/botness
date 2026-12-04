@@ -2780,11 +2780,21 @@ impl BotnessApp {
                     Some(Action::Edit(_)) => t("Approve with these arguments"),
                     _ => t("Send reply"),
                 };
+                // 入力欄は選択肢の行と同じ枠で 1 行使い、ボタンは普段のボタンと同じ位置に置く
                 d.child(
+                    div()
+                        .px_3()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .bg(c(pal::BG))
+                        .text_sm()
+                        .child(Input::new(&self.action_input).appearance(false)),
+                )
+                .child(
                     h_flex()
-                        .pt_1()
-                        .gap_2()
-                        .child(div().flex_1().child(Input::new(&self.action_input)))
+                        .gap_1()
                         .child(button(k("submit"), label, Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))))
                         .child(button(k("cancel"), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
                             this.action = None;
