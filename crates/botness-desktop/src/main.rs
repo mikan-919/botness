@@ -5,6 +5,7 @@
 mod app;
 mod assets;
 mod bridge;
+mod i18n;
 mod local;
 mod model;
 mod settings;
@@ -78,6 +79,7 @@ fn register_url_scheme() {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    i18n::apply(i18n::saved());
     #[cfg(windows)]
     register_url_scheme();
     // ponytail: すでに開いているアプリがあっても、リンクからはもう 1 つ起動する。1 つにまとめるのは、困ったら足す

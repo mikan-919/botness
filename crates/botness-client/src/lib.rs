@@ -34,26 +34,26 @@ pub fn botness_home() -> PathBuf {
     }
 }
 
-/// Windows 版が botnessd を置く WSL のディストリビューションを覚えておくファイル（pairing.json と同じ場所）
-fn wsl_distro_file() -> PathBuf {
-    pairing::path().with_file_name("wsl_distro")
+/// アプリ側の設定（1 項目 1 ファイル、pairing.json と同じ場所）。空なら None
+pub fn setting(name: &str) -> Option<String> {
+    std::fs::read_to_string(pairing::path().with_file_name(name)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// 使う WSL のディストリビューション: BOTNESS_WSL_DISTRO > 初回の設定で選んだもの。None なら WSL の既定
-pub fn wsl_distro() -> Option<String> {
-    std::env::var("BOTNESS_WSL_DISTRO")
-        .ok()
-        .or_else(|| std::fs::read_to_string(wsl_distro_file()).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-pub fn save_wsl_distro(name: &str) -> Result<()> {
-    let p = wsl_distro_file();
+pub fn save_setting(name: &str, value: &str) -> Result<()> {
+    let p = pairing::path().with_file_name(name);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(&p, name).with_context(|| format!("write {}", p.display()))
+    std::fs::write(&p, value).with_context(|| format!("write {}", p.display()))
+}
+
+/// 使う WSL のディストリビューション: BOTNESS_WSL_DISTRO > 初回の設定で選んだもの（wsl_distro）。None なら WSL の既定
+pub fn wsl_distro() -> Option<String> {
+    std::env::var("BOTNESS_WSL_DISTRO").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).or_else(|| setting("wsl_distro"))
+}
+
+pub fn save_wsl_distro(name: &str) -> Result<()> {
+    save_setting("wsl_distro", name)
 }
 
 /// TCP のトークン: BOTNESS_TOKEN > BOTNESS_TOKEN_FILE > BOTNESS_HOME/daemon.token（Unix）> WSL から読む（Windows）

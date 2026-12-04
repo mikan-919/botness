@@ -1,0 +1,402 @@
+//! 画面の言語。英語の文をそのまま鍵にして、日本語のときは [`JA`] から引く。表に無い文は英語のまま出す。
+//!
+//! `t("…")` は固定の文、`tf("… {name} …", &[("name", &x)])` は差し込みのある文。どちらも鍵は英語の文で、
+//! テストがソースの `t("…")` / `tf("…")` を拾い、表に訳があるか、差し込みの名前が揃っているかを確かめる。
+
+use std::collections::HashMap;
+use std::fmt::Display;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::OnceLock;
+
+/// 設定画面で選ぶ言語。Auto は OS の言語に合わせる
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Lang {
+    Auto,
+    En,
+    Ja,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 3] = [Lang::Auto, Lang::En, Lang::Ja];
+
+    fn code(self) -> &'static str {
+        match self {
+            Lang::Auto => "auto",
+            Lang::En => "en",
+            Lang::Ja => "ja",
+        }
+    }
+
+    /// 設定画面のボタンの文字。言語の名前はその言語で書く
+    pub fn label(self) -> &'static str {
+        match self {
+            Lang::Auto => t("Auto (system)"),
+            Lang::En => "English",
+            Lang::Ja => "日本語",
+        }
+    }
+}
+
+static JA_ON: AtomicBool = AtomicBool::new(false);
+static CHOSEN: AtomicU8 = AtomicU8::new(0);
+
+/// 設定で選んでいる言語（Auto のままなら Auto）
+pub fn chosen() -> Lang {
+    Lang::ALL[CHOSEN.load(Ordering::Relaxed) as usize]
+}
+
+/// %APPDATA%\botness\language（Linux は ~/.botness/language）に覚えた言語。無ければ Auto
+pub fn saved() -> Lang {
+    match botness_client::setting("language").as_deref() {
+        Some("en") => Lang::En,
+        Some("ja") => Lang::Ja,
+        _ => Lang::Auto,
+    }
+}
+
+/// 起動時と設定を変えたときに呼ぶ。以後の t / tf がこの言語になる
+pub fn apply(l: Lang) {
+    CHOSEN.store(Lang::ALL.iter().position(|x| *x == l).unwrap_or(0) as u8, Ordering::Relaxed);
+    JA_ON.store(l == Lang::Ja || (l == Lang::Auto && os_is_ja()), Ordering::Relaxed);
+}
+
+pub fn save(l: Lang) {
+    if let Err(e) = botness_client::save_setting("language", l.code()) {
+        log::warn!("could not save the language: {e:#}");
+    }
+    apply(l);
+}
+
+#[cfg(windows)]
+fn os_is_ja() -> bool {
+    // LANGID の下位 10 ビットが主言語。0x11 が日本語
+    unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x11 }
+}
+
+#[cfg(not(windows))]
+fn os_is_ja() -> bool {
+    ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).is_some_and(|v| v.starts_with("ja"))
+}
+
+fn table() -> &'static HashMap<&'static str, &'static str> {
+    static T: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    T.get_or_init(|| JA.iter().copied().collect())
+}
+
+/// 固定の文
+pub fn t(en: &'static str) -> &'static str {
+    if !JA_ON.load(Ordering::Relaxed) {
+        return en;
+    }
+    table().get(en).copied().unwrap_or(en)
+}
+
+/// 差し込みのある文。`{name}` を args の値で置き換える
+pub fn tf(en: &'static str, args: &[(&str, &dyn Display)]) -> String {
+    let mut s = t(en).to_string();
+    for (k, v) in args {
+        s = s.replace(&format!("{{{k}}}"), &v.to_string());
+    }
+    s
+}
+
+/// 英語 → 日本語
+const JA: &[(&str, &str)] = &[
+    // 設定
+    ("Auto (system)", "自動（OS に合わせる）"),
+    ("Language", "言語"),
+    ("Settings", "設定"),
+    ("Bots", "Bot"),
+    ("No bots.", "Bot はありません。"),
+    ("Delete", "削除"),
+    ("Cancel", "キャンセル"),
+    ("Saving…", "保存中…"),
+    ("Save and reload", "保存して読み直す"),
+    ("Save and reload all", "保存してすべて読み直す"),
+    ("Edit as TOML", "TOML で編集"),
+    ("Back to the form", "フォームに戻る"),
+    ("Back to conversation", "会話に戻る"),
+    ("Saved. {bot_id} reloaded its settings.", "保存しました。{bot_id} が設定を読み直しました。"),
+    ("Saved config.toml. All bots reloaded their settings.", "config.toml を保存しました。すべての Bot が設定を読み直しました。"),
+    ("Fix the TOML before going back to the form: {e}", "フォームに戻る前に TOML を直してください: {e}"),
+    ("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", "~/.botness/bots/{bot}/bot.toml。保存すると Bot が読み直します。読めない設定は元に戻します。"),
+    ("Anything not shown here: use Edit as TOML. Scheduled routines are files in routines/ next to bot.toml.", "ここに無い項目は「TOML で編集」から。定期実行（routines）は bot.toml の隣の routines/ にあるファイルです。"),
+    ("Deleting {del}…", "{del} を削除しています…"),
+    // 設定のフォーム（settings.rs）
+    ("Model", "モデル"),
+    ("Name", "名前"),
+    ("Defaults to the bot id", "空なら bot id"),
+    ("Provider", "プロバイダ"),
+    ("A [providers.*] name in config.toml; empty uses the default", "config.toml の [providers.*] の名前。空なら既定"),
+    ("Empty uses the default in config.toml", "空なら config.toml の既定"),
+    ("Context window", "コンテキスト長"),
+    ("Tokens; empty uses the default", "トークン数。空なら既定"),
+    ("Max steps per wake", "1 回に進める最大ステップ"),
+    ("Pauses and asks you after this many steps", "このステップ数で止まって確認します"),
+    ("Look", "見た目"),
+    ("Color", "色"),
+    ("#rrggbb; empty picks one from the bot id", "#rrggbb。空なら bot id から決めます"),
+    ("Icon", "アイコン"),
+    ("An emoji or 1-2 letters; empty uses two letters of the name", "絵文字か 1〜2 文字。空なら名前の 2 文字"),
+    ("Container", "コンテナ"),
+    ("Docker image", "Docker イメージ"),
+    ("Used the next time the container is created", "次にコンテナを作るときから使います"),
+    ("Approval", "承認"),
+    ("MCP tools", "MCP ツール"),
+    ("What to do with MCP tools not listed below", "下に無い MCP ツールの扱い"),
+    ("Always allow", "常に許可"),
+    ("Comma separated, wildcards ok: mcp__github__get_*", "カンマ区切り。ワイルドカード可: mcp__github__get_*"),
+    ("Always deny", "常に拒否"),
+    ("Comma separated", "カンマ区切り"),
+    // 最初の設定
+    ("Set up your first bot", "最初の Bot を設定する"),
+    ("Welcome to botness.", "botness へようこそ。"),
+    ("API key", "API キー"),
+    ("Base URL", "ベース URL"),
+    ("Bot id", "Bot id"),
+    ("Assistant", "アシスタント"),
+    ("The id names its folders and is used to @mention it: a-z, 0-9, _ and -. The name is what you see.", "id はフォルダ名と @ での呼びかけに使います（a-z、0-9、_、-）。名前は画面に出る表示名です。"),
+    ("Pick a model", "モデルを選ぶ"),
+    ("Search models", "モデルを検索"),
+    ("Loading models…", "モデルの一覧を取得しています…"),
+    ("Couldn't list models ({e}). Check the API key, or type the model id.", "モデルの一覧を取得できませんでした（{e}）。API キーを確かめるか、モデル名を入力してください。"),
+    ("The provider returned no models. Type the model id.", "プロバイダからモデルが返りませんでした。モデル名を入力してください。"),
+    ("OpenAI compatible", "OpenAI 互換"),
+    ("Create bot", "Bot を作る"),
+    ("Setting up…", "設定しています…"),
+    ("Which WSL distribution should run botnessd?", "botnessd をどの WSL ディストリビューションで動かしますか？"),
+    ("Setting up botnessd in {name}…", "{name} に botnessd を用意しています…"),
+    // 接続
+    ("Connecting to botnessd…", "botnessd に接続しています…"),
+    ("Can't reach botnessd. Retrying every 2 seconds.", "botnessd に接続できません。2 秒ごとに再試行します。"),
+    ("Waiting for botnessd. Start it with `botnessd` and this window connects on its own.", "botnessd を待っています。`botnessd` で起動すると、この画面は自動で接続します。"),
+    ("Pick a bot on the left to see what it is doing.", "左の Bot を選ぶと、作業の様子が見られます。"),
+    ("relay, E2EE", "リレー、E2EE"),
+    ("local", "ローカル"),
+    ("paired with the daemon through {relay}", "{relay} 経由で daemon とペアリングしました"),
+    ("pairing failed: {error}", "ペアリングに失敗しました: {error}"),
+    ("paired a new device: {name}", "新しい端末とペアリングしました: {name}"),
+    ("botnessd reported an error: {message}", "botnessd のエラー: {message}"),
+    // WSL への導入（local.rs）
+    ("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.", "WSL が入っていません。PowerShell で `wsl --install` を実行し、Windows を再起動してから botness を開き直してください。"),
+    ("No WSL 2 distribution found. Run `wsl --install -d Ubuntu` in PowerShell and open botness again.", "WSL 2 のディストリビューションがありません。PowerShell で `wsl --install -d Ubuntu` を実行してから botness を開き直してください。"),
+    ("No WSL distribution was chosen.", "WSL のディストリビューションが選ばれていません。"),
+    ("Docker is not available inside WSL. Install Docker in your WSL distribution (or turn on WSL integration in Docker Desktop), then reopen botness.", "WSL の中で Docker が使えません。WSL のディストリビューションに Docker を入れる（か Docker Desktop の WSL 連携を有効にする）と、botness を開き直してください。"),
+    ("Installing botnessd into WSL…", "WSL に botnessd を入れています…"),
+    ("could not install {name} into WSL: {e}", "WSL に {name} を入れられませんでした: {e}"),
+    ("botnessd is not in ~/.botness/bin inside WSL, and this build of botness does not bundle it.", "WSL の ~/.botness/bin に botnessd が無く、この botness にも同梱されていません。"),
+    ("botnessd is already running in WSL but not listening on TCP. Add daemon_tcp = \"127.0.0.1:7878\" to ~/.botness/config.toml and restart it.", "WSL で botnessd が動いていますが、TCP で待ち受けていません。~/.botness/config.toml に daemon_tcp = \"127.0.0.1:7878\" を足して起動し直してください。"),
+    ("Starting botnessd in WSL…", "WSL で botnessd を起動しています…"),
+    ("botnessd did not start. See ~/.botness/botnessd.log inside WSL.", "botnessd が起動しませんでした。WSL の ~/.botness/botnessd.log を見てください。"),
+    // サイドバー
+    ("Waiting on you", "あなた待ち"),
+    ("New bot", "新しい Bot"),
+    ("In progress", "進行中"),
+    ("Done", "完了"),
+    ("in progress", "進行中"),
+    ("done", "完了"),
+    ("failed", "失敗"),
+    ("queued", "待機中"),
+    ("running", "実行中"),
+    ("from {who}", "{who} から"),
+    ("Created {bot_id}. Set it up, then press Start.", "{bot_id} を作りました。設定してから Start を押してください。"),
+    // Bot の状態
+    ("Working", "作業中"),
+    ("Stopped on an error", "エラーで停止"),
+    ("Idle", "待機中"),
+    ("Container stopped", "コンテナ停止中"),
+    ("{who} is working", "{who} が作業中"),
+    ("· no output for {time}", "· {time} 出力なし"),
+    ("Thinking", "考えています"),
+    ("Writing a reply", "返事を書いています"),
+    ("Preparing a tool call", "ツールの呼び出しを準備しています"),
+    ("Waiting for the model", "モデルの応答を待っています"),
+    // 上のボタン
+    ("Interrupt", "中断"),
+    ("Start", "起動"),
+    ("Stop container", "コンテナを止める"),
+    ("Reload settings", "設定を読み直す"),
+    // タイムライン
+    ("You", "あなた"),
+    ("Answer", "回答"),
+    ("Mention", "メンション"),
+    ("Scheduled", "定期実行"),
+    ("Shared task", "共有タスク"),
+    ("Changes requested", "修正の依頼"),
+    ("Shared context", "共有コンテキスト"),
+    ("{n} update(s) from other bots", "ほかの Bot からの更新 {n} 件"),
+    ("Earlier turns were summarized", "以前のやり取りは要約しました"),
+    ("Hide summary", "要約を隠す"),
+    ("Thought", "思考"),
+    ("… {n} more lines", "… ほか {n} 行"),
+    ("Output cleared from context: the file was read again later", "コンテキストから外しました: あとで同じファイルを読み直したため"),
+    ("Output cleared from context: the file changed afterwards", "コンテキストから外しました: あとでファイルが変わったため"),
+    ("Output trimmed from context after a few turns", "数ターン後にコンテキストから縮めました"),
+    ("Unloaded from context when the task finished", "タスクの完了でコンテキストから外しました"),
+    ("Cleared from context", "コンテキストから外しました"),
+    ("Stopped without a tool call; asked to continue or call finish_task", "ツールを呼ばずに止まったため、続けるか finish_task を呼ぶよう促しました"),
+    ("Reply was cut off by the output limit; asked to continue", "出力の上限で返事が切れたため、続けるよう促しました"),
+    // ツール（進行中）
+    ("Running", "実行中"),
+    ("Reading", "読んでいます"),
+    ("Editing", "編集しています"),
+    ("Writing", "書いています"),
+    ("Waiting for a subagent", "サブエージェントを待っています"),
+    ("Asking you", "あなたに質問中"),
+    ("Using {tool}", "{tool} を使用中"),
+    // ツール（済み）
+    ("Ran", "実行"),
+    ("Read", "読んだ"),
+    ("Edited", "編集"),
+    ("Wrote", "書き込み"),
+    ("Loaded skill", "スキルを読み込み"),
+    ("Searched history for", "履歴を検索"),
+    ("Read history", "履歴を読んだ"),
+    ("Read memory", "メモリを読んだ"),
+    ("Updated memory", "メモリを更新"),
+    ("Condensed turns", "やり取りを要約"),
+    ("Asked a subagent", "サブエージェントに依頼"),
+    ("Queued a task for", "タスクを依頼"),
+    ("Shared a fact", "事実を共有"),
+    ("Posted a correction", "訂正を投稿"),
+    ("Submitted", "提出"),
+    ("Asked you", "あなたに質問"),
+    ("Mentioned", "メンション"),
+    ("Opened artifacts of", "成果物を展開"),
+    ("Applied artifact", "成果物を適用"),
+    // ワークスペース
+    ("Refresh", "更新"),
+    ("Loading…", "読み込み中…"),
+    ("No git repository", "git リポジトリがありません"),
+    ("No commits yet", "まだコミットがありません"),
+    ("Changes", "変更"),
+    ("No uncommitted changes.", "コミットしていない変更はありません。"),
+    ("No subagents yet", "サブエージェントはまだありません"),
+    ("No shared tasks yet", "共有タスクはまだありません"),
+    ("{n} steps · {state}", "{n} ステップ · {state}"),
+    ("{n}s ago", "{n} 秒前"),
+    ("{n}m ago", "{n} 分前"),
+    ("{n}h ago", "{n} 時間前"),
+    ("{n}d ago", "{n} 日前"),
+    ("Copied {copy}", "{copy} をコピーしました"),
+    ("Copied {path}", "{path} をコピーしました"),
+    // 共有タスク
+    ("Waits for", "待っているタスク"),
+    ("Unblocks", "このあとに進むタスク"),
+    ("Request", "依頼"),
+    ("Artifacts", "成果物"),
+    ("Activity", "経過"),
+    // 判断待ちの帯
+    ("{who}'s shared work failed", "{who} の共有タスクが失敗しました"),
+    ("{who} wants to change its role (SOUL.md)", "{who} が役割（SOUL.md）の変更を求めています"),
+    ("{who} wants to run", "{who} が実行の許可を求めています"),
+    ("{who} paused after many steps", "{who} が多くのステップを進めたので止まりました"),
+    ("{who} asks", "{who} からの質問"),
+    ("{who} asks and waits", "{who} からの質問（返事待ち）"),
+    ("Questions ({n})", "質問（{n}）"),
+    ("{who} submitted work for review", "{who} が成果物を提出しました"),
+    ("{who} suggests", "{who} からの提案"),
+    ("Approve", "承認"),
+    ("Edit arguments", "引数を編集"),
+    ("Deny", "拒否"),
+    ("Retry", "やり直す"),
+    ("Continue", "続ける"),
+    ("Give new instructions", "指示を出し直す"),
+    ("Stop here", "ここで止める"),
+    ("Reply", "返信"),
+    ("Review changes", "変更を見る"),
+    ("Go ahead", "進めて"),
+    ("Dismiss", "閉じる"),
+    ("Approve with these arguments", "この引数で承認"),
+    ("Send reply", "返信する"),
+    ("Write a reply", "返信を書く"),
+    ("Why not? The bot sees this (optional)", "理由（Bot に伝わります。任意）"),
+    ("Arguments as JSON", "引数（JSON）"),
+    ("Those arguments are not valid JSON: {e}", "引数が JSON として正しくありません: {e}"),
+    ("Approved", "承認しました"),
+    ("Denied", "拒否しました"),
+    ("Sent", "送りました"),
+    ("Dismissed", "閉じました"),
+    ("{who} is waiting on you: {title}", "{who} があなたを待っています: {title}"),
+    ("shared a fact", "が事実を共有しました"),
+    ("posted a correction", "が訂正を投稿しました"),
+    ("finished shared work", "が共有タスクを終えました"),
+    ("mentioned someone", "がメンションしました"),
+    // レビュー
+    ("Comment on {path}, line {line}", "{path} の {line} 行目へのコメント"),
+    ("Save comment", "コメントを保存"),
+    ("Click a line to leave a comment.", "行をクリックするとコメントできます。"),
+    ("Request changes", "修正を依頼"),
+    ("What should change overall? (optional)", "全体として何を変えてほしいか（任意）"),
+    ("Add a comment on a line or a summary before requesting changes.", "修正を依頼する前に、行へのコメントか全体のコメントを書いてください。"),
+    // 入力欄
+    ("Message a bot", "Bot にメッセージ"),
+    ("Message {id}", "{id} にメッセージ"),
+    ("Attach", "添付"),
+    ("Send", "送信"),
+    ("{name} is larger than 10 MB.", "{name} は 10 MB を超えています。"),
+    ("Attaching {name}…", "{name} を添付しています…"),
+    ("Could not read {name}: {e}", "{name} を読めませんでした: {e}"),
+    ("Attached {path}. It is sent with your message.", "{path} を添付しました。メッセージと一緒に送ります。"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ソースの t("…") / tf("…") の鍵を取り出す
+    fn keys(src: &str) -> Vec<String> {
+        let mut out = vec![];
+        for pat in ["t(\"", "tf(\""] {
+            let mut rest = src;
+            while let Some(i) = rest.find(pat) {
+                let before = rest[..i].chars().last();
+                rest = &rest[i + pat.len()..];
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let mut key = String::new();
+                let mut chars = rest.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => match chars.next() {
+                            Some('n') => key.push('\n'),
+                            Some(c) => key.push(c),
+                            None => {}
+                        },
+                        '"' => break,
+                        c => key.push(c),
+                    }
+                }
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    fn holes(s: &str) -> Vec<&str> {
+        let mut v: Vec<&str> = s.split('{').skip(1).filter_map(|p| p.split_once('}').map(|(k, _)| k)).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn every_string_has_a_japanese_translation_with_the_same_holes() {
+        let srcs = [include_str!("app.rs"), include_str!("model.rs"), include_str!("bridge.rs"), include_str!("local.rs"), include_str!("settings.rs")];
+        assert!(table().contains_key("Auto (system)"));
+        // 設定のフォームの見出し・項目名・説明は表から引く（ソースには t("…") の形で書いていない）
+        let form = crate::settings::SECTIONS.iter().flat_map(|(title, fs)| std::iter::once(title.to_string()).chain(fs.iter().flat_map(|f| [f.label.to_string(), f.hint.to_string()])));
+        let missing: Vec<String> = srcs.iter().flat_map(|s| keys(s)).chain(form).filter(|k| !k.is_empty() && !table().contains_key(k.as_str())).collect();
+        assert!(missing.is_empty(), "no Japanese for:\n{}", missing.join("\n"));
+        for (en, ja) in JA {
+            assert_eq!(holes(en), holes(ja), "placeholders differ: {en}");
+        }
+    }
+
+    #[test]
+    fn fills_placeholders_and_falls_back_to_english() {
+        apply(Lang::En);
+        assert_eq!(tf("{who} asks", &[("who", &"qa")]), "qa asks");
+        assert_eq!(t("not in the table"), "not in the table");
+    }
+}

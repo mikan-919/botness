@@ -76,12 +76,12 @@ fn pick_distro(choose: &dyn Fn(Vec<Distro>) -> Option<String>) -> Result<(), Str
     let out = std::process::Command::new("wsl.exe").args(["-l", "-v"]).creation_flags(NO_WINDOW).output();
     let list = match out {
         Ok(o) if o.status.success() => parse_wsl_list(&o.stdout),
-        _ => return Err("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.".into()),
+        _ => return Err(crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").into()),
     };
     let name = match list.len() {
-        0 => return Err("No WSL 2 distribution found. Run `wsl --install -d Ubuntu` in PowerShell and open botness again.".into()),
+        0 => return Err(crate::i18n::t("No WSL 2 distribution found. Run `wsl --install -d Ubuntu` in PowerShell and open botness again.").into()),
         1 => list[0].name.clone(),
-        _ => choose(list).ok_or("No WSL distribution was chosen.")?,
+        _ => choose(list).ok_or(crate::i18n::t("No WSL distribution was chosen."))?,
     };
     botness_client::save_wsl_distro(&name).map_err(|e| format!("{e:#}"))
 }
@@ -139,35 +139,35 @@ fn fingerprint(parts: &[&[u8]]) -> String {
 #[cfg(windows)]
 fn start(notice: &dyn Fn(String)) -> Result<(), String> {
     const BIN: &str = "$HOME/.botness/bin";
-    wsl("true", None).map_err(|_| "WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.".to_string())?;
+    wsl("true", None).map_err(|_| crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").to_string())?;
     wsl("docker info > /dev/null 2>&1", None)
-        .map_err(|_| "Docker is not available inside WSL. Install Docker in your WSL distribution (or turn on WSL integration in Docker Desktop), then reopen botness.".to_string())?;
+        .map_err(|_| crate::i18n::t("Docker is not available inside WSL. Install Docker in your WSL distribution (or turn on WSL integration in Docker Desktop), then reopen botness.").to_string())?;
     match BUNDLE {
         Some((daemon, runner)) => {
             let fp = fingerprint(&[daemon, runner]);
             if wsl(&format!("cat {BIN}/.bundle 2>/dev/null || true"), None)?.trim() != fp {
-                notice("Installing botnessd into WSL…".into());
+                notice(crate::i18n::t("Installing botnessd into WSL…").into());
                 for (name, bytes) in [("botnessd", daemon), ("botness-runner", runner)] {
                     wsl(&format!("mkdir -p {BIN} && cat > {BIN}/{name}.tmp && chmod 755 {BIN}/{name}.tmp && mv {BIN}/{name}.tmp {BIN}/{name}"), Some(bytes))
-                        .map_err(|e| format!("could not install {name} into WSL: {e}"))?;
+                        .map_err(|e| crate::i18n::tf("could not install {name} into WSL: {e}", &[("name", &name), ("e", &e)]))?;
                 }
                 wsl(&format!("echo {fp} > {BIN}/.bundle"), None)?;
             }
         }
         None => {
             wsl(&format!("test -x {BIN}/botnessd"), None)
-                .map_err(|_| "botnessd is not in ~/.botness/bin inside WSL, and this build of botness does not bundle it.".to_string())?;
+                .map_err(|_| crate::i18n::t("botnessd is not in ~/.botness/bin inside WSL, and this build of botness does not bundle it.").to_string())?;
         }
     }
     if wsl("pgrep -x botnessd > /dev/null", None).is_ok() {
-        return Err("botnessd is already running in WSL but not listening on TCP. Add daemon_tcp = \"127.0.0.1:7878\" to ~/.botness/config.toml and restart it.".into());
+        return Err(crate::i18n::t("botnessd is already running in WSL but not listening on TCP. Add daemon_tcp = \"127.0.0.1:7878\" to ~/.botness/config.toml and restart it.").into());
     }
     // daemon_tcp はトップレベルの項目なので、ファイルの先頭に足す
     wsl(
         r#"c="$HOME/.botness/config.toml"; mkdir -p "$HOME/.botness" && touch "$c" && { grep -q '^daemon_tcp' "$c" || { printf 'daemon_tcp = "127.0.0.1:7878"\n' | cat - "$c" > "$c.tmp" && mv "$c.tmp" "$c"; }; }"#,
         None,
     )?;
-    notice("Starting botnessd in WSL…".into());
+    notice(crate::i18n::t("Starting botnessd in WSL…").into());
     let child = wsl_cmd(&format!("exec {BIN}/botnessd >> \"$HOME/.botness/botnessd.log\" 2>&1"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -181,7 +181,7 @@ fn start(notice: &dyn Fn(String)) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    Err("botnessd did not start. See ~/.botness/botnessd.log inside WSL.".into())
+    Err(crate::i18n::t("botnessd did not start. See ~/.botness/botnessd.log inside WSL.").into())
 }
 
 /// 子プロセスを、閉じると中のプロセスを止める Job Object に入れる。ハンドルはアプリが終わるまで持ち続ける

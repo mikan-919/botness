@@ -24,4 +24,4 @@ base64 = "0.22"
 
 # アプリの終了と一緒に、WSL で起動した botnessd を止める（Job Object）
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Globalization"] }

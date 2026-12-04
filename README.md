@@ -204,7 +204,8 @@ botness-desktop
 | サイドバー | 接続できないときの表示、あなた待ちの一覧（クリックでその Bot を開く）、Bot 一覧（状態の点。実行中は明滅、判断待ちは琥珀、エラーは赤）、共有タスク |
 | 列の上 | Bot の名前と状態、モデル。状態に応じて Interrupt / Start / Stop container と Reload settings |
 | タイムライン | 指示、返答、ツール呼び出しと結果の組。思考は 1 行目だけ表示し、クリックで全文。ツールの出力は 4 行まで表示し、残りはクリックで展開。Supersede された出力と要約済みの部分は短い注記になる。実行中の出力は末尾に流れる |
-| 判断の帯 | 選択中の Bot が人間を待っていると、入力欄の直上に琥珀色の帯で出る。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Review changes、ステップ上限での Continue / Stop here、Dismiss |
+| 判断の帯 | 選択中の Bot が人間を待っていると、入力欄の直上に琥珀色の帯で出る。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss |
+| 設定 | Bot の一覧と削除、config.toml の編集、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存） |
 | 入力欄 | Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る |
 | diff レビュー | 行をクリックしてその行にコメントし、全体の要約を添えて Request changes で差し戻す |
 
