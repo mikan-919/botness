@@ -60,9 +60,24 @@ impl Home {
     /// /focuson（人）か focus_on（Bot）で決めた作業場所（コンテナ内の絶対パス）。無ければ /workspace。
     /// bash の既定の cwd、相対パスの基点、ワークスペース欄で走査する場所に使う
     pub fn focus(&self, bot: &str) -> String {
-        std::fs::read_to_string(self.bot_dir(bot).join("focus")).ok().map(|s| s.trim().to_string()).filter(|s| s.starts_with("/workspace")).unwrap_or("/workspace".into())
+        std::fs::read_to_string(self.bot_dir(bot).join("focus"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| self.container_to_host(bot, s).is_some())
+            .unwrap_or("/workspace".into())
     }
-    /// 作業場所を変える。path は /workspace からの場所か /workspace の下の絶対パス。None で /workspace に戻す。戻り値は新しい作業場所
+    /// コンテナ内の /workspace と /shared の下の場所を、ホスト側の場所に直す。それ以外は None
+    pub fn container_to_host(&self, bot: &str, path: &str) -> Option<PathBuf> {
+        [("/workspace", self.workspace(bot)), ("/shared", self.shared())].into_iter().find_map(|(root, host)| {
+            let rest = path.strip_prefix(root)?;
+            match rest.strip_prefix('/') {
+                _ if rest.is_empty() => Some(host),
+                Some(rel) => Some(host.join(rel)),
+                None => None,
+            }
+        })
+    }
+    /// 作業場所を変える。path は /workspace からの相対パスか、/workspace・/shared の下の絶対パス。None で /workspace に戻す。戻り値は新しい作業場所
     pub fn set_focus(&self, bot: &str, path: Option<&str>) -> anyhow::Result<String> {
         let file = self.bot_dir(bot).join("focus");
         let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) else {
@@ -70,17 +85,14 @@ impl Home {
             return Ok("/workspace".into());
         };
         let f = crate::tools::norm_path("/workspace", p);
-        anyhow::ensure!(f == "/workspace" || f.starts_with("/workspace/"), "`{p}` is outside /workspace");
-        let host = self.workspace(bot).join(f.trim_start_matches("/workspace").trim_start_matches('/'));
-        anyhow::ensure!(host.is_dir(), "`{f}` is not a directory in {bot}'s workspace");
+        let host = self.container_to_host(bot, &f).ok_or_else(|| anyhow::anyhow!("`{p}` is outside /workspace and /shared"))?;
+        anyhow::ensure!(host.is_dir(), "`{f}` is not a directory");
         std::fs::write(&file, &f)?;
         Ok(f)
     }
     /// focus をホスト側の場所に直す
     pub fn focus_host(&self, bot: &str) -> PathBuf {
-        let f = self.focus(bot);
-        let rel = f.trim_start_matches("/workspace").trim_start_matches('/');
-        if rel.is_empty() { self.workspace(bot) } else { self.workspace(bot).join(rel) }
+        self.container_to_host(bot, &self.focus(bot)).unwrap_or_else(|| self.workspace(bot))
     }
 
     /// 永続コンテナ名。既定の ~/.botness なら botness-<bot_id>、別の場所なら場所のハッシュを挟んで衝突を避ける
@@ -355,6 +367,24 @@ pub fn load_mcp(home: &Home, bot_id: &str) -> Result<McpJson, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_maps_workspace_and_shared() {
+        let dir = std::env::temp_dir().join(format!("bn-focus-{}", std::process::id()));
+        let h = Home::new(&dir);
+        std::fs::create_dir_all(h.shared().join("Leibniz")).unwrap();
+        std::fs::create_dir_all(h.workspace("b").join("proj")).unwrap();
+        std::fs::create_dir_all(h.bot_dir("b")).unwrap();
+        assert_eq!(h.container_to_host("b", "/shared/Leibniz"), Some(h.shared().join("Leibniz")));
+        assert_eq!(h.container_to_host("b", "/workspace"), Some(h.workspace("b")));
+        assert_eq!(h.container_to_host("b", "/workspacefoo"), None);
+        assert_eq!(h.container_to_host("b", "/etc"), None);
+        assert_eq!(h.set_focus("b", Some("/shared/Leibniz")).unwrap(), "/shared/Leibniz");
+        assert_eq!(h.focus_host("b"), h.shared().join("Leibniz"));
+        assert_eq!(h.set_focus("b", Some("proj")).unwrap(), "/workspace/proj");
+        assert!(h.set_focus("b", Some("../../etc")).is_err() && h.set_focus("b", Some("/shared/none")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn bot_overrides_defaults_and_env_expands() {

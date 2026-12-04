@@ -85,7 +85,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "read_routine" => def("read_routine", "Read one of your routine files (the list is in your system prompt).", obj(json!({"name": s}), &["name"])),
         "focus_on" => def(
             "focus_on",
-            "Make a directory under /workspace your working directory: bash runs there by default, relative paths resolve from there, and the human's workspace panel shows the git repositories there. Use it when you start working in one project.",
+            "Make a directory under /workspace or /shared your working directory: bash runs there by default, relative paths resolve from there, and the human's workspace panel shows the git repositories there. Use it when you start working in one project.",
             obj(json!({"path": s}), &["path"]),
         ),
         "focus_off" => def("focus_off", "Set your working directory back to /workspace.", obj(json!({}), &[])),
