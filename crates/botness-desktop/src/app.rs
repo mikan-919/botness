@@ -2738,7 +2738,8 @@ impl BotnessApp {
                     .child(button(k("reply"), t("Give new instructions"), Kind::Quiet).on_click(act(Action::Reply, String::new())))
                     .child(button(k("stop"), t("Stop here"), Kind::Danger).on_click(decide(ItemDecision::Deny { reason: None })));
             }
-            "ask" => actions = actions.child(button(k("reply"), t("Reply"), Kind::Primary).on_click(act(Action::Reply, String::new()))),
+            // 質問は自由回答の欄をいつも出すので、返信のボタンは要らない
+            "ask" => {}
             "deliverable" => {
                 actions = actions.child(button(k("accept"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)));
                 if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
@@ -2774,6 +2775,24 @@ impl BotnessApp {
                 d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
             })
             .when(!options.is_empty(), |d| d.child(v_flex().gap_1p5().py_1().children(options)))
+            // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
+            .when(i.kind == "ask" && !failed && !is_fuse && !editing, |d| {
+                d.child(
+                    div()
+                        .id(k("reply"))
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .bg(c(pal::BG))
+                        .text_sm()
+                        .text_color(c(pal::FAINT))
+                        .cursor_text()
+                        .child(t("Write a reply"))
+                        .on_click(act(Action::Reply, String::new())),
+                )
+            })
             .when(editing, |d| {
                 let label = match &self.action {
                     Some(Action::Deny(_)) => t("Deny"),
