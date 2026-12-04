@@ -49,7 +49,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
     Some(match name {
         "fs_read" => def(
             "fs_read",
-            "Read a text file. Returns `LINE:HASH| content` lines. offset is the 1-indexed first line (default 1), limit the line count (default 2000). Relative paths are under /workspace.",
+            "Read a text file. Returns `LINE:HASH| content` lines. offset is the 1-indexed first line (default 1), limit the line count (default 2000). Relative paths resolve from your working directory (/workspace unless focused elsewhere).",
             obj(json!({"path": s, "offset": i, "limit": i}), &["path"]),
         ),
         "fs_edit" => def(
@@ -68,7 +68,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "fs_write" => def("fs_write", "Create a file or overwrite a whole file.", obj(json!({"path": s, "content": s}), &["path", "content"])),
         "bash" => def(
             "bash",
-            "Run a shell command in your container (cwd defaults to /workspace). Background processes are killed when the command ends.",
+            "Run a shell command in your container (cwd defaults to your working directory, /workspace unless the human focused you elsewhere). Background processes are killed when the command ends.",
             obj(json!({"cmd": s, "cwd": s, "timeout_ms": i}), &["cmd"]),
         ),
         "load_skill" => def("load_skill", "Load the full text of a skill from the catalog in your system prompt.", obj(json!({"name": s}), &["name"])),
@@ -82,13 +82,23 @@ fn builtin(name: &str) -> Option<ToolDef> {
             obj(json!({"from_turn": i, "to_turn": i, "summary": s}), &["from_turn", "to_turn", "summary"]),
         ),
         "read_routine" => def("read_routine", "Read one of your routine files (the list is in your system prompt).", obj(json!({"name": s}), &["name"])),
+        "focus_on" => def(
+            "focus_on",
+            "Make a directory under /workspace your working directory: bash runs there by default, relative paths resolve from there, and the human's workspace panel shows the git repositories there. Use it when you start working in one project.",
+            obj(json!({"path": s}), &["path"]),
+        ),
+        "focus_off" => def("focus_off", "Set your working directory back to /workspace.", obj(json!({}), &[])),
         "write_routine" => def(
             "write_routine",
             "Create or replace your routine file routines/<name>.md, which wakes you on a schedule. content is the whole file: front matter between --- lines with `cron:` (5 fields, local time, required), `mode:` (normal | look_around | memory_upkeep; default normal), `only_on_active_days:` (true skips days you did not work; default false) and `enabled:` (default true), then the body, which is the message you receive when it fires. Empty content deletes the routine.",
             obj(json!({"name": s, "content": s}), &["name", "content"]),
         ),
         "propose_soul_edit" => def("propose_soul_edit", "Propose new content for SOUL.md (your role). A human must approve it.", obj(json!({"content": s, "reason": s}), &["content", "reason"])),
-        "ask_user" => def("ask_user", "Ask the human a question and wait for the answer.", obj(json!({"title": s, "question": s}), &["title", "question"])),
+        "ask_user" => def(
+            "ask_user",
+            "Ask the human a question. mode sync (default) pauses you until the answer comes back as this tool's result. mode async returns at once so you can keep working; the answer arrives later as a message. Use async when you can make progress without the answer. options lists likely answers the human can pick (radio buttons; checkboxes when multiple is true); the human can always write a free answer as well.",
+            obj(json!({"title": s, "question": s, "mode": {"type": "string", "enum": ["sync", "async"]}, "options": {"type": "array", "items": s}, "multiple": {"type": "boolean"}}), &["title", "question"]),
+        ),
         "submit_deliverable" => def(
             "submit_deliverable",
             "Hand a finished result to the human for review (branch name, diff, artifact path). Does not merge anything.",
@@ -137,6 +147,8 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "update_memory",
             "read_routine",
             "write_routine",
+            "focus_on",
+            "focus_off",
             "condense",
             "propose_soul_edit",
             "ask_user",
@@ -190,7 +202,7 @@ pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
 pub fn replay_policy(name: &str) -> &'static str {
     match name {
         // mention は tool_call_id ごとに一度しか配達されないので、再実行しても重ならない
-        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "ask_user" | "subagent" | "expand" | "mention" => "safe",
+        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "focus_on" | "focus_off" | "subagent" | "expand" | "mention" => "safe",
         _ => "unsafe",
     }
 }
@@ -227,10 +239,14 @@ pub fn glob(pat: &str, s: &str) -> bool {
     true
 }
 
-pub fn policy(cfg: &BotConfig, name: &str) -> Policy {
+pub fn policy(cfg: &BotConfig, name: &str, args: &Value) -> Policy {
     let a = &cfg.approval;
     if a.deny.iter().any(|p| glob(p, name)) {
         return Policy::Deny;
+    }
+    // async の質問は待たないので、execute で項目だけ作る
+    if name == "ask_user" && args["mode"] == "async" {
+        return Policy::Allow;
     }
     if name == "propose_soul_edit" || name == "ask_user" {
         return Policy::Ask;
@@ -286,8 +302,9 @@ impl ToolOutput {
 }
 
 /// `..` と `.` を字面で畳む。相対パスは /workspace 起点
-pub fn norm_path(p: &str) -> String {
-    let full = if p.starts_with('/') { p.to_string() } else { format!("/workspace/{p}") };
+/// 相対パスは base（focus）から解く
+pub fn norm_path(base: &str, p: &str) -> String {
+    let full = if p.starts_with('/') { p.to_string() } else { format!("{base}/{p}") };
     let mut parts: Vec<&str> = Vec::new();
     for c in full.split('/') {
         match c {
@@ -383,7 +400,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
     let bot_id = ctx.bot.cfg.bot_id.as_str();
     match name {
         "fs_read" => {
-            let path = norm_path(str_arg(a, "path")?);
+            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
             let offset = a["offset"].as_u64().unwrap_or(1).max(1) as usize;
             let limit = a["limit"].as_u64().map_or(READ_LIMIT, |l| l as usize);
             let (body, sha, total) = ctx.bot.runner.fs_read(&path, Some(offset), Some(limit)).await?;
@@ -397,7 +414,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             })
         }
         "fs_edit" | "fs_write" => {
-            let path = norm_path(str_arg(a, "path")?);
+            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
             let sha = if name == "fs_edit" && ctx.bot.opts.edit_mode == EditMode::OldString {
                 old_string_edit(ctx, &path, a).await?
             } else if name == "fs_edit" {
@@ -426,13 +443,15 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let ro = ctx.mode.read_only_bash();
             let host = ctx.host;
             let nested = ctx.nested;
+            let focus = ctx.home.focus(bot_id);
+            let cwd = a["cwd"].as_str().map_or(focus.clone(), |c| norm_path(&focus, c));
             let r = ctx
                 .bot
                 .runner
                 .exec(
                     ctx.exec_id,
                     cmd,
-                    a["cwd"].as_str(),
+                    Some(&cwd),
                     timeout,
                     ro,
                     |_, chunk| {
@@ -482,6 +501,10 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
                 _ => Ok(ToolOutput::error(format!("no routine `{n}`"))),
             }
         }
+        "focus_on" | "focus_off" => {
+            let f = ctx.home.set_focus(bot_id, if name == "focus_on" { Some(str_arg(a, "path")?) } else { None })?;
+            Ok(ToolOutput::text(format!("your working directory is now {f}")))
+        }
         "write_routine" => {
             let msg = crate::routine::write(ctx.home, bot_id, str_arg(a, "name")?, str_arg(a, "content")?)?;
             Ok(ToolOutput::text(msg))
@@ -505,6 +528,14 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             })?;
             ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
             Ok(ToolOutput::text(format!("recorded suggestion {}", item.item_id)))
+        }
+        "ask_user" => {
+            let task = ctx.bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
+            let payload = json!({"question": a["question"], "tool_name": "ask_user", "mode": "async", "options": a["options"], "multiple": a["multiple"]});
+            let item =
+                ctx.store.with(|db| db.create_item(bot_id, "ask", false, str_arg(a, "title")?, &payload, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref()))?;
+            ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
+            Ok(ToolOutput::text(format!("asked as {}; keep working, the answer arrives later as a message", item.item_id)))
         }
         "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
         "mention" => {
@@ -702,8 +733,9 @@ mod tests {
         assert!(glob("mcp__github__get_*", "mcp__github__get_issue"));
         assert!(!glob("mcp__github__get_*", "mcp__github__create_issue"));
         assert!(glob("*", "x") && glob("a*c*e", "abcde") && !glob("a*c", "abd"));
-        assert_eq!(norm_path("src/../a/./b.rs"), "/workspace/a/b.rs");
-        assert_eq!(norm_path("/shared/x"), "/shared/x");
+        assert_eq!(norm_path("/workspace", "src/../a/./b.rs"), "/workspace/a/b.rs");
+        assert_eq!(norm_path("/workspace/proj", "src/x"), "/workspace/proj/src/x");
+        assert_eq!(norm_path("/workspace/proj", "/shared/x"), "/shared/x");
         assert_eq!(sh_quote("a'b"), r"'a'\''b'");
         assert!(safe_rel("../x").is_err() && safe_rel("/x").is_err() && safe_rel("a/b").is_ok());
     }

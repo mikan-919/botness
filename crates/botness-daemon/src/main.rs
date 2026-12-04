@@ -235,6 +235,19 @@ impl Daemon {
         let _ = self.events.send(ev);
     }
 
+    fn queue(&self, id: &str) -> Result<DaemonToTui> {
+        let messages = self.store.with(|db| db.pending(id))?;
+        let messages = messages.into_iter().map(|p| botness_protocol::QueuedMessage { msg_id: p.msg_id, source: p.source, content: p.content }).collect();
+        Ok(DaemonToTui::Queue { bot_id: id.into(), messages })
+    }
+
+    /// 送信待ちが変わったことを画面に知らせる（人の送信と Bot の取り込み。ほかの経路は画面が数秒ごとに取り直す）
+    fn emit_queue(&self, id: &str) {
+        if let Ok(ev) = self.queue(id) {
+            self.emit(ev);
+        }
+    }
+
     fn error(&self, ctx: &str, e: &anyhow::Error) {
         eprintln!("botnessd: {ctx}: {e:#}");
         self.emit(DaemonToTui::Error { code: "error".into(), message: format!("{ctx}: {e:#}") });
@@ -465,7 +478,11 @@ impl Daemon {
             let mode = if engine::has_work(&entries) {
                 Mode::Normal
             } else {
-                match self.ingest_next(&rt)? {
+                let next = self.ingest_next(&rt)?;
+                if next.is_some() {
+                    self.emit_queue(id);
+                }
+                match next {
                     Some(m) => m,
                     None => {
                         let st = self.store.with(|db| db.bot(id))?.map(|b| b.status);
@@ -744,6 +761,10 @@ impl Daemon {
                 known(&bot_id)?;
                 let expanded = attach::expand(&self.home.workspace(&bot_id), &self.home.list_bots(), &content);
                 self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &expanded))?;
+                // 作業中なら次に起きるまで待つので、送信待ちとして見せる（手が空いていればすぐ読むので出さない）
+                if self.slot(&bot_id).is_some_and(|s| s.worker.lock().unwrap().running) {
+                    self.emit_queue(&bot_id);
+                }
                 self.kick(&bot_id);
                 // 本文中の @bot にも届ける（添付の中身の @ は拾わないよう、展開前の本文で探す）
                 delm::deliver_human_mentions(&self.store, self.engine.host.as_ref(), &request_id, &content, Some(&bot_id))?;
@@ -869,9 +890,13 @@ impl Daemon {
                 };
                 let _ = tx.send(DaemonToTui::SharedTaskDetail { detail });
             }
+            TuiToDaemon::GetQueue { bot_id } => {
+                known(&bot_id)?;
+                let _ = tx.send(self.queue(&bot_id)?);
+            }
             TuiToDaemon::GetWorkspace { bot_id } => {
                 known(&bot_id)?;
-                let root = self.home.workspace(&bot_id);
+                let root = self.home.focus_host(&bot_id);
                 let host_root = root.display().to_string();
                 let repos = tokio::task::spawn_blocking(move || workspace::find_repos(&root).iter().map(|r| workspace::status(&root, r)).collect()).await?;
                 // この Bot が受けた shared task の受け渡し場所（新しい順）
@@ -913,7 +938,8 @@ impl Daemon {
                         }
                     })
                     .collect();
-                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, subagents });
+                let focus = self.home.focus(&bot_id);
+                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, focus, subagents });
             }
             TuiToDaemon::CreatePairLink => {
                 let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
@@ -930,12 +956,21 @@ impl Daemon {
             }
             TuiToDaemon::GetRepoDiff { bot_id, repo } => {
                 known(&bot_id)?;
-                let root = self.home.workspace(&bot_id);
+                let root = self.home.focus_host(&bot_id);
                 // 見つけたリポジトリ以外（.. など）は読まない
                 anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
                 let r = repo.clone();
                 let diff = tokio::task::spawn_blocking(move || workspace::diff(&root, &r)).await?;
                 let _ = tx.send(DaemonToTui::RepoDiff { bot_id, repo, diff });
+            }
+            TuiToDaemon::SetFocus { bot_id, path } => {
+                known(&bot_id)?;
+                let focus = self.home.set_focus(&bot_id, path.as_deref())?;
+                let msg = format!(
+                    "[botness] The human set your working directory to {focus}. bash runs there by default and relative paths resolve from there."
+                );
+                self.store.with(|db| db.push_pending(&bot_id, &format!("focus:{}", chrono::Local::now().timestamp_millis()), "system", &msg))?;
+                self.kick(&bot_id);
             }
             TuiToDaemon::AttachFile { bot_id, request_id, name, data_base64 } => {
                 use base64::Engine as _;

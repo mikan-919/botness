@@ -30,8 +30,8 @@ pub fn start(pair_link: Option<String>, distro_rx: std::sync::mpsc::Receiver<Str
             rt.block_on(async move {
                 if let Some(link) = pair_link {
                     let msg = match botness_client::pairing::pair(&link, &botness_client::pairing::device_name()).await {
-                        Ok(p) => format!("paired with the daemon through {}", p.relay),
-                        Err(e) => format!("pairing failed: {e:#}"),
+                        Ok(p) => crate::i18n::tf("paired with the daemon through {relay}", &[("relay", &p.relay)]),
+                        Err(e) => crate::i18n::tf("pairing failed: {error}", &[("error", &format!("{e:#}"))]),
                     };
                     let _ = ev_tx.unbounded_send(Incoming::Notice(msg));
                 }
@@ -55,9 +55,9 @@ pub fn start(pair_link: Option<String>, distro_rx: std::sync::mpsc::Receiver<Str
                     let reason = match conn {
                         Ok(c) => {
                             let route = match &ep {
-                                Ok(Endpoint::Relay(_)) => "relay, E2EE",
+                                Ok(Endpoint::Relay(_)) => crate::i18n::t("relay, E2EE"),
                                 Ok(Endpoint::Tcp { .. }) => "TCP",
-                                _ => "local",
+                                _ => crate::i18n::t("local"),
                             };
                             let _ = ev_tx.unbounded_send(Incoming::Connected(route.into()));
                             let (mut w, mut lines) = c.split();

@@ -1,5 +1,6 @@
 //! 画面に依存しない状態。daemon のイベントを反映し、追加で送る要求を返す。
 
+use crate::i18n::{t, tf};
 use botness_protocol::{BotItemSummary, BotStatus, BotSummary, DaemonToTui, SharedTaskSummary, TimelineEntry, TuiToDaemon};
 use std::collections::{HashMap, HashSet};
 
@@ -41,6 +42,8 @@ pub struct Model {
     pub touched: bool,
     /// @ の候補に出すワークスペースのファイル（取得時刻と相対パス）
     pub files: HashMap<String, (std::time::Instant, Vec<String>)>,
+    /// 送信待ち（Bot がまだ読んでいない）のメッセージ。Bot ごと
+    pub queue: HashMap<String, Vec<botness_protocol::QueuedMessage>>,
     /// 処理中になった時刻（処理中の表示に経過時間を出す）
     pub running_since: HashMap<String, std::time::Instant>,
     /// 最後に届いたストリームの種類と、最後に何か届いた時刻（止まっているように見えるかを出す）
@@ -83,6 +86,7 @@ impl Model {
             dirty: HashSet::new(),
             touched: false,
             files: HashMap::new(),
+            queue: HashMap::new(),
             running_since: HashMap::new(),
             live_kind: HashMap::new(),
             last_output: HashMap::new(),
@@ -239,7 +243,7 @@ impl Model {
                         b.open_blocking_items += 1;
                     }
                 }
-                self.set_status(format!("{} is waiting on you: {}", item.bot_id, item.title));
+                self.set_status(tf("{who} is waiting on you: {title}", &[("who", &item.bot_id), ("title", &item.title)]));
                 if !self.items.iter().any(|i| i.item_id == item.item_id) {
                     self.items.push(item);
                 }
@@ -247,10 +251,10 @@ impl Model {
             DaemonToTui::ItemResolved { item_id, status } => {
                 let title = self.items.iter().find(|i| i.item_id == item_id).map(|i| i.title.clone()).unwrap_or_default();
                 let verb = match status.as_str() {
-                    "approved" => "Approved",
-                    "denied" => "Denied",
-                    "commented" => "Sent",
-                    _ => "Dismissed",
+                    "approved" => t("Approved"),
+                    "denied" => t("Denied"),
+                    "commented" => t("Sent"),
+                    _ => t("Dismissed"),
                 };
                 self.set_status(format!("{verb}: {title}"));
                 if let Some(i) = self.items.iter().find(|i| i.item_id == item_id) {
@@ -267,15 +271,15 @@ impl Model {
             }
             DaemonToTui::SharedContextAppended { author_bot, kind, content, .. } => {
                 let what = match kind.as_str() {
-                    "fact" => "shared a fact",
-                    "correction" => "posted a correction",
-                    "artifact_ref" => "finished shared work",
-                    _ => "mentioned someone",
+                    "fact" => t("shared a fact"),
+                    "correction" => t("posted a correction"),
+                    "artifact_ref" => t("finished shared work"),
+                    _ => t("mentioned someone"),
                 };
                 self.set_status(format!("{author_bot} {what}: {}", botness_client::short(&content, 120)));
             }
-            DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
-            DaemonToTui::DevicePaired { device } => self.set_status(format!("paired a new device: {}", device.name)),
+            DaemonToTui::Error { message, .. } => self.set_status(tf("botnessd reported an error: {message}", &[("message", &message)])),
+            DaemonToTui::DevicePaired { device } => self.set_status(tf("paired a new device: {name}", &[("name", &device.name)])),
             DaemonToTui::DaemonInfo { host_name } => self.daemon_host = Some(host_name),
             DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::Models { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
@@ -285,6 +289,9 @@ impl Model {
             | DaemonToTui::RepoDiff { .. }
             | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. } => {}
+            DaemonToTui::Queue { bot_id, messages } => {
+                self.queue.insert(bot_id, messages);
+            }
             DaemonToTui::WorkspaceFiles { bot_id, paths } => {
                 self.files.insert(bot_id, (std::time::Instant::now(), paths));
             }

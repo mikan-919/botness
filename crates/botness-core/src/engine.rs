@@ -387,7 +387,7 @@ impl Engine {
         }
 
         let mut decided: Option<ToolOutput> = None;
-        match tools::policy(&bot.cfg, name) {
+        match tools::policy(&bot.cfg, name, &args) {
             Policy::Deny => decided = Some(ToolOutput::error(format!("`{name}` is denied by the approval policy of this bot"))),
             Policy::Allow => {}
             Policy::Ask => {
@@ -443,7 +443,7 @@ impl Engine {
                 let exec_id = next_id();
                 let entries = self.store.with(|db| db.entries(id))?;
                 let expected_sha = match name {
-                    "fs_edit" | "fs_write" => args["path"].as_str().and_then(|p| context::latest_sha(&entries, &tools::norm_path(p))),
+                    "fs_edit" | "fs_write" => args["path"].as_str().and_then(|p| context::latest_sha(&entries, &tools::norm_path(&self.home.focus(id), p))),
                     _ => None,
                 };
                 self.store
@@ -472,7 +472,7 @@ impl Engine {
         let id = bot.cfg.bot_id.as_str();
         let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
         let (kind, title, payload) = if call.name == "ask_user" {
-            ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name}))
+            ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name, "options": call.arguments["options"], "multiple": call.arguments["multiple"]}))
         } else if call.name == "propose_soul_edit" {
             ("approval", "SOUL.md edit".to_string(), json!({"tool_name": call.name, "args": call.arguments}))
         } else {
@@ -706,6 +706,14 @@ impl Engine {
                 ItemDecision::Approve if failed_task.is_some() => {
                     db.reopen_shared_task(failed_task.as_deref().unwrap())?;
                 }
+                // 成果物と提案は Bot を待たせていないので、承認したことを知らせる
+                ItemDecision::Approve if item.kind == "deliverable" || item.kind == "suggestion" => {
+                    let msg = match item.kind.as_str() {
+                        "deliverable" => format!("The human approved your deliverable \"{}\" ({item_id}).", item.title),
+                        _ => format!("The human accepted your suggestion \"{}\" ({item_id}). Go ahead with it.", item.title),
+                    };
+                    db.push_pending(&bot_id, &format!("approved:{item_id}"), "item_decision", &msg)?;
+                }
                 ItemDecision::RequestChanges { line_comments, summary } => {
                     let mut msg = format!("The human requested changes on your deliverable \"{}\" ({item_id}).", item.title);
                     if let Some(s) = summary {
@@ -715,6 +723,11 @@ impl Engine {
                         msg.push_str(&format!("\n- {}:{}: {}", c.path, c.line, c.comment));
                     }
                     db.push_pending(&bot_id, &format!("changes:{item_id}"), "deliverable_changes", &msg)?;
+                }
+                // async の質問は Bot を待たせていないので、答えを知らせとして届ける
+                ItemDecision::Reply { message } if item.payload["mode"] == "async" => {
+                    let msg = format!("The human answered your question \"{}\" ({item_id}): {message}", item.title);
+                    db.push_pending(&bot_id, &format!("reply:{item_id}"), "answer", &msg)?;
                 }
                 ItemDecision::Reply { message } if is_fuse || item.kind == "suggestion" || item.kind == "deliverable" => {
                     db.push_pending(&bot_id, &format!("reply:{item_id}"), "user", message)?;
