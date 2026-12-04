@@ -73,7 +73,8 @@ jobs:
       - name: Build botness-desktop.exe
         env:
           # WSL に置く botnessd と botness-runner を exe に埋め込む（crates/botness-desktop/build.rs）
-          BOTNESS_EMBED_DIR: botness-x86_64-linux
+          # ビルドスクリプトはクレートのディレクトリで動くので、絶対パスで渡す
+          BOTNESS_EMBED_DIR: ${{ github.workspace }}/botness-x86_64-linux
           # cargo-xwin が取得する MSVC の CRT と Windows SDK のライセンスへの同意
           XWIN_ACCEPT_LICENSE: "1"
         run: nix develop .#windows -c cargo xwin build --release --locked -p botness-desktop --target x86_64-pc-windows-msvc
