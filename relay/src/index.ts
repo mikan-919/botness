@@ -4,8 +4,10 @@
 //   GET /d/<room>  daemon が接続する。Authorization: Bearer <secret>、room = sha256(secret) の先頭 32 桁
 //   GET /c/<room>  クライアントが接続する。daemon が接続していなければ 503
 //   GET /pair      ペアリングのリンクの入口。#以降（サーバーには届かない）を botness:// に渡してアプリを開く
+//   POST /h/<room>/<hook>  Webhook。Bot が create_webhook で作った URL。本文と一部のヘッダーを daemon に渡す（暗号化しない）。
+//                  daemon がつながっていなければ部屋に預け、次につながったときに渡す
 //
-// daemon との間のフレーム: [接続番号 u32 BE][種類 u8][本文]。種類 0 = データ、1 = 開いた、2 = 閉じた。
+// daemon との間のフレーム: [接続番号 u32 BE][種類 u8][本文]。種類 0 = データ、1 = 開いた、2 = 閉じた、3 = Webhook（本文は JSON）。
 // クライアントとの間は本文だけを送る。
 
 import { DurableObject } from "cloudflare:workers";
@@ -17,6 +19,12 @@ interface Env {
 const DATA = 0;
 const OPEN = 1;
 const CLOSE = 2;
+const HOOK = 3;
+const MAX_HOOK_BODY = 60_000; // フレームの上限に収まる大きさ
+const MAX_HELD_HOOKS = 200; // daemon がつながっていない間に預かる数
+const HOOK_RE = /^[0-9a-f]{32}$/;
+// daemon に渡すヘッダー。認証情報や Cloudflare が足したものは渡さない
+const HOOK_HEADERS = /^(content-type|user-agent|x-(?!forwarded)[a-z0-9-]+)$/;
 const MAX_FRAME = 70_000; // Noise の 1 メッセージ（65535）+ ヘッダー
 const MAX_CLIENTS = 16;
 const ROOM_RE = /^[0-9a-f]{32}$/;
@@ -25,6 +33,19 @@ export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url);
     if (url.pathname === "/pair") return new Response(PAIR_HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+    const h = url.pathname.match(/^\/h\/([^/]+)\/([^/]+)$/);
+    if (h) {
+      if (!ROOM_RE.test(h[1]) || !HOOK_RE.test(h[2])) return new Response("not found", { status: 404 });
+      if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
+      const body = await req.text();
+      if (body.length > MAX_HOOK_BODY) return new Response("payload too large", { status: 413 });
+      const headers: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        if (HOOK_HEADERS.test(k) && !k.startsWith("x-real")) headers[k] = v;
+      });
+      const hook = JSON.stringify({ hook: h[2], headers, body });
+      return env.ROOM.get(env.ROOM.idFromName(h[1])).fetch("https://room/hook", { method: "POST", body: hook });
+    }
     const m = url.pathname.match(/^\/([dc])\/([^/]+)$/);
     if (!m || !ROOM_RE.test(m[2])) return new Response("not found", { status: 404 });
     if (req.headers.get("upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
@@ -51,6 +72,7 @@ function frame(conn: number, kind: number, body?: ArrayBuffer): ArrayBuffer {
 
 export class Room extends DurableObject<Env> {
   async fetch(req: Request): Promise<Response> {
+    if (new URL(req.url).pathname === "/hook") return this.hook(new Uint8Array(await req.arrayBuffer()));
     const isDaemon = new URL(req.url).pathname.startsWith("/d/");
     if (isDaemon) {
       // 新しい daemon の接続が古いものを置き換える。古い daemon と張った暗号のセッションは使えないので、クライアントも切る
@@ -62,6 +84,12 @@ export class Room extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair());
     if (isDaemon) {
       this.ctx.acceptWebSocket(server, ["d"]);
+      // つながっていない間に預かった Webhook を渡す
+      const held = await this.ctx.storage.list<Uint8Array>({ prefix: "hook:" });
+      for (const [k, v] of held) {
+        server.send(frame(0, HOOK, v.buffer as ArrayBuffer));
+        await this.ctx.storage.delete(k);
+      }
     } else {
       const id = crypto.getRandomValues(new Uint32Array(1))[0];
       this.ctx.acceptWebSocket(server, ["c", `c:${id}`]);
@@ -69,6 +97,20 @@ export class Room extends DurableObject<Env> {
       this.daemon()!.send(frame(id, OPEN));
     }
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  /// Webhook を daemon に渡す。つながっていなければ預かる（古い順に名前を付ける）
+  async hook(json: Uint8Array): Promise<Response> {
+    if (json.byteLength + 5 > MAX_FRAME) return new Response("payload too large", { status: 413 });
+    const d = this.daemon();
+    if (d) {
+      d.send(frame(0, HOOK, json.buffer as ArrayBuffer));
+      return new Response("accepted", { status: 202 });
+    }
+    const held = await this.ctx.storage.list({ prefix: "hook:" });
+    if (held.size >= MAX_HELD_HOOKS) return new Response("too many held webhooks", { status: 429 });
+    await this.ctx.storage.put(`hook:${String(Date.now()).padStart(15, "0")}:${crypto.randomUUID()}`, json);
+    return new Response("accepted", { status: 202 });
   }
 
   daemon(): WebSocket | undefined {

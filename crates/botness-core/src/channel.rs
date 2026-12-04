@@ -64,6 +64,10 @@ pub trait Host: Send + Sync {
     fn mail(&self, _bot_id: &str) {}
     /// shared_tasks が増えた（ディスパッチャを起こす）
     fn shared_tasks_changed(&self) {}
+    /// Webhook の URL の頭（`<relay>/h/<room>`）。リレーを使っていなければ None
+    fn webhook_base(&self) -> Option<String> {
+        None
+    }
 }
 
 /// チャネル群へ配るだけの Host（ヘッドレス用。daemon は独自に実装する）

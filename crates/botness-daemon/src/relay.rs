@@ -22,6 +22,8 @@ pub struct Relay {
     home: Home,
     pairings: Mutex<HashMap<[u8; 8], ([u8; 32], Instant)>>,
     events: broadcast::Sender<DaemonToTui>,
+    /// 受けた Webhook を daemon に渡す
+    ctl: tokio::sync::mpsc::UnboundedSender<crate::Ctl>,
 }
 
 fn write_private(p: &Path, s: &str) -> Result<()> {
@@ -45,10 +47,10 @@ fn load_or(p: &Path, make: impl FnOnce() -> String) -> Result<String> {
 }
 
 impl Relay {
-    pub fn open(home: &Home, url: &str, events: broadcast::Sender<DaemonToTui>) -> Result<Relay> {
+    pub fn open(home: &Home, url: &str, events: broadcast::Sender<DaemonToTui>, ctl: tokio::sync::mpsc::UnboundedSender<crate::Ctl>) -> Result<Relay> {
         let key = Keypair::from_text(&load_or(&home.root.join("relay.key"), || Keypair::generate().to_text())?).context("relay.key")?;
         let secret = load_or(&home.root.join("relay.secret"), botness_relay::random_secret)?;
-        Ok(Relay { url: url.trim_end_matches('/').to_string(), key, secret, home: home.clone(), pairings: Mutex::default(), events })
+        Ok(Relay { url: url.trim_end_matches('/').to_string(), key, secret, home: home.clone(), pairings: Mutex::default(), events, ctl })
     }
 
     pub fn pair_link(&self) -> String {
@@ -104,5 +106,9 @@ impl Gate for Relay {
         }
         eprintln!("botnessd: paired a new device \"{}\" ({})", device.name, device.public_key);
         let _ = self.events.send(DaemonToTui::DevicePaired { device });
+    }
+
+    fn webhook(&self, json: &[u8]) {
+        let _ = self.ctl.send(crate::Ctl::Hook(json.to_vec()));
     }
 }

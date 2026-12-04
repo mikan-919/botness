@@ -95,6 +95,19 @@ impl Home {
         self.container_to_host(bot, &self.focus(bot)).unwrap_or_else(|| self.workspace(bot))
     }
 
+    /// Bot が作った Webhook（名前 → 推測できない ID）。bots/<bot_id>/webhooks.json
+    pub fn webhooks(&self, bot: &str) -> std::collections::BTreeMap<String, String> {
+        std::fs::read_to_string(self.bot_dir(bot).join("webhooks.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+    pub fn save_webhooks(&self, bot: &str, hooks: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+        std::fs::write(self.bot_dir(bot).join("webhooks.json"), serde_json::to_string_pretty(hooks)?)?;
+        Ok(())
+    }
+    /// Webhook の ID から (bot_id, 名前) を引く
+    pub fn find_webhook(&self, id: &str) -> Option<(String, String)> {
+        self.list_bots().into_iter().find_map(|b| self.webhooks(&b).into_iter().find(|(_, v)| v == id).map(|(n, _)| (b, n)))
+    }
+
     /// 永続コンテナ名。既定の ~/.botness なら botness-<bot_id>、別の場所なら場所のハッシュを挟んで衝突を避ける
     pub fn container_name(&self, bot: &str) -> String {
         let default = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".botness");

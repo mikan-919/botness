@@ -40,5 +40,30 @@ c.close();
 const cf = new DataView(await closed);
 assert(cf.getUint32(0) === conn && cf.getUint8(4) === 2, "daemon sees CLOSE");
 d.close();
+
+// Webhook: daemon が居ない間は部屋に預け、つながったら渡す。居ればすぐ渡す。認証のヘッダーは渡さない
+const http = base.replace(/^ws/, "http");
+const secret2 = crypto.randomUUID();
+const h2 = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret2)));
+const room2 = [...h2.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const hook = "0123456789abcdef0123456789abcdef";
+let r = await fetch(`${http}/h/${room2}/${hook}`, { method: "POST", body: "held", headers: { "x-github-event": "push", authorization: "Bearer x" } });
+assert(r.status === 202, "webhook held while daemon offline");
+const d2 = new WebSocket(`${base}/d/${room2}`, { headers: { authorization: `Bearer ${secret2}` } } as any);
+d2.binaryType = "arraybuffer";
+const first = next(d2);
+await open(d2);
+const hookOf = (b: ArrayBuffer) => {
+  const u = new Uint8Array(b);
+  return { kind: u[4], json: JSON.parse(new TextDecoder().decode(u.slice(5))) };
+};
+const held = hookOf(await first);
+assert(held.kind === 3 && held.json.hook === hook && held.json.body === "held", "held webhook delivered on connect");
+assert(held.json.headers["x-github-event"] === "push" && !("authorization" in held.json.headers), "webhook headers filtered");
+const live = next(d2);
+r = await fetch(`${http}/h/${room2}/${hook}`, { method: "POST", body: "live" });
+assert(r.status === 202 && hookOf(await live).json.body === "live", "webhook delivered while online");
+assert((await fetch(`${http}/h/${room2}/nothex`, { method: "POST" })).status === 404, "bad hook id rejected");
+d2.close();
 console.log("ok");
 process.exit(0);

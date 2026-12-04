@@ -36,6 +36,8 @@ const NOISE_MAX: usize = 65_535;
 const DATA: u8 = 0;
 const OPEN: u8 = 1;
 const CLOSE: u8 = 2;
+/// Webhook。本文は {"hook", "headers", "body"} の JSON（リレーが平文で受けたもの）
+const HOOK: u8 = 3;
 /// 最初のメッセージの先頭 1 バイト
 const MODE_KNOWN: u8 = 0;
 const MODE_PAIR: u8 = 1;
@@ -230,6 +232,8 @@ pub trait Gate: Send + Sync + 'static {
     fn take_pairing(&self, id: &[u8; 8]) -> Option<[u8; 32]>;
     /// ペアリングが済んだクライアントを登録する
     fn paired(&self, client: &[u8; 32], name: &str);
+    /// リレーが受けた Webhook（JSON）
+    fn webhook(&self, _json: &[u8]) {}
 }
 
 pub struct Accepted {
@@ -302,6 +306,7 @@ async fn serve_once(
                 match b[4] {
                     OPEN => { sessions.insert(conn, Sess::Pending); }
                     CLOSE => { sessions.remove(&conn); }
+                    HOOK => gate.webhook(body),
                     DATA => match sessions.get_mut(&conn) {
                         Some(Sess::Pending) => match handshake(body, me, gate.as_ref(), &mut buf) {
                             Ok((reply, transport, client)) => {
