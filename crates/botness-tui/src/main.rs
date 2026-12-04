@@ -9,7 +9,10 @@ const USAGE: &str = "usage:
   botness                      open the TUI (botnessd must be running)
   botness run --headless ...   run one task without the daemon (see `botness run --help`)
   botness ctl <command>        script the daemon (see `botness ctl`)
-  botness repo push-clone|fetch ...";
+  botness repo push-clone|fetch ...
+  botness pair                 print a link that pairs a device through the relay
+  botness pair <link>          pair this machine with a daemon through the relay
+  botness devices [rm <key>]   list or remove paired devices";
 
 #[tokio::main]
 async fn main() {
@@ -22,6 +25,8 @@ async fn main() {
         "run" => headless::main(args).await,
         "ctl" => ctl::main(args).await,
         "repo" => repo::main(args),
+        "pair" if !args.is_empty() => pair_this(&args[0]).await,
+        "pair" | "devices" => ctl::main(std::iter::once(cmd.clone()).chain(args).collect()).await,
         _ => {
             eprintln!("{USAGE}");
             Ok(1)
@@ -34,4 +39,10 @@ async fn main() {
             std::process::exit(1);
         }
     }
+}
+
+async fn pair_this(link: &str) -> anyhow::Result<i32> {
+    let p = botness_client::pairing::pair(link, &botness_client::pairing::device_name()).await?;
+    eprintln!("paired with the daemon in room {} (saved to {}). Connect with BOTNESS_DAEMON=relay.", p.room, botness_client::pairing::path().display());
+    Ok(0)
 }

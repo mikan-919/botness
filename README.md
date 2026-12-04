@@ -254,6 +254,33 @@ gpui は Windows で DirectX 11 を使い、本来はビルド時に Windows SDK
 
 開発中は `nix develop .#windows -c scripts/dev-desktop.sh` を動かしておくと、`botness-desktop`・`botness-client`・`botness-protocol` のソースを保存するたびに Windows 版をビルドし直し、起動中の `botness-desktop.exe` を終了して新しいものを起動します。GPUI にはホットリロード（実行中のプロセスにコードの変更を反映する仕組み）が無いため、プロセスごと入れ替えています。exe は `%LOCALAPPDATA%\botness-dev\` に置きます。
 
+### リレー経由の接続（E2EE）
+
+daemon とクライアントが別の計算機にあっても、ポートを開けずに接続できます。daemon とクライアントは、どちらも Cloudflare Workers に置いたリレー（`relay/`）へ外向きに WebSocket（双方向に送り続けられる通信路）で接続します。通信の中身は Noise Protocol Framework（WireGuard などが使っている鍵交換の枠組み）で daemon とクライアントの間だけが読めるように暗号化し、リレーは暗号文を中継するだけです。リレーから見えるのは、部屋の ID、通信の時刻、メッセージの大きさです。
+
+1. `config.toml` にリレーの URL を指定して、`botnessd` を起動し直します。
+
+   ```toml
+   relay_url = "https://relay.example.com"
+   ```
+
+   初回の起動で、daemon の鍵（`relay.key`）とリレー上の部屋の秘密（`relay.secret`）を BOTNESS_HOME に 0600 で作ります。
+
+2. `botness pair` でペアリングのリンクを出します。リンクは 1 回だけ使え、10 分で期限が切れます。
+
+   ```text
+   $ botness pair
+   https://relay.example.com/pair#v1.e2ec…
+   ```
+
+3. 接続したい端末でリンクを開きます。リンクの `#` 以降（コード）はブラウザがサーバーへ送らないので、リレーには届きません。
+   - Windows: デスクトップアプリを一度起動しておくと `botness://` の URL スキームが登録され、リンクを開くとアプリが起動してペアリングします。以降はリレー経由で接続します（`%APPDATA%\botness\pairing.json`）。
+   - Linux: `botness pair '<リンク>'` でペアリングし、`BOTNESS_DAEMON=relay` を指定して接続します（`BOTNESS_HOME/pairing.json`）。
+
+ペアリングが済むと、daemon はログに端末の名前を出し、接続中のクライアントにも知らせます。`botness devices` で一覧を見て、`botness devices rm <公開鍵>` で外せます。外した端末の、すでにつながっている接続は、切れるまで残ります。
+
+リレーを手元で動かすには `cd relay && bun install && bunx wrangler dev` を使い、`relay_url = "http://localhost:8787"` を指定します。`relay/test/relay.test.ts` と、`BOTNESS_TEST_RELAY=http://localhost:8787 cargo test -p botness-relay` で中継と鍵交換を確認できます。
+
 ## botness ctl
 
 スクリプトから daemon を操作するための CLI です。
@@ -283,6 +310,9 @@ gpui は Windows で DirectX 11 を使い、本来はビルド時に Windows SDK
 ├── .env                   秘密情報（KEY=VALUE）。mcp.json の ${VAR} から参照
 ├── daemon.sock            botnessd との通信（0600）
 ├── daemon.token           daemon_tcp を使うときの認証トークン（0600）
+├── relay.key              relay_url を使うときの daemon の鍵（0600）
+├── relay.secret           リレー上の部屋の秘密（0600）
+├── devices.json           ペアリング済みの端末（0600）
 ├── botness.db             SQLite（WAL、FTS5）
 ├── traces/botnessd.jsonl  daemon 実行時の計測
 ├── run/<bot_id>/          runner のソケット
@@ -307,6 +337,7 @@ AGENTS.md、SOUL.md、MEMORY.md、Skill の一覧（名前と 1 行説明）は�
 ```toml
 runner_path = "/opt/botness/botness-runner"   # 省略可
 daemon_tcp = "127.0.0.1:7878"                 # 省略可。Windows 版デスクトップアプリからの接続用
+relay_url = "https://relay.example.com"       # 省略可。リレー経由の E2EE の接続用
 
 [defaults]
 model_provider = "openai_main"

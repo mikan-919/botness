@@ -9,12 +9,16 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 
 pub enum Incoming {
-    Connected,
+    /// 接続の経路（"relay, E2EE" など）
+    Connected(String),
     Disconnected(String),
+    /// 画面の下の行に出す知らせ
+    Notice(String),
     Event(DaemonToTui),
 }
 
-pub fn start() -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<Incoming>) {
+/// pair_link があれば、接続の前にそのリンクでペアリングする（botness:// のリンクから起動されたとき）
+pub fn start(pair_link: Option<String>) -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<Incoming>) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TuiToDaemon>();
     let (ev_tx, ev_rx) = fmpsc::unbounded::<Incoming>();
     std::thread::Builder::new()
@@ -22,6 +26,13 @@ pub fn start() -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
             rt.block_on(async move {
+                if let Some(link) = pair_link {
+                    let msg = match botness_client::pairing::pair(&link, &botness_client::pairing::device_name()).await {
+                        Ok(p) => format!("paired with the daemon through {}", p.relay),
+                        Err(e) => format!("pairing failed: {e:#}"),
+                    };
+                    let _ = ev_tx.unbounded_send(Incoming::Notice(msg));
+                }
                 loop {
                     // トークンは daemon の起動後に作られるので、接続のたびに解決し直す
                     let ep = Endpoint::from_env();
@@ -31,7 +42,12 @@ pub fn start() -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<
                     };
                     let reason = match conn {
                         Ok(c) => {
-                            let _ = ev_tx.unbounded_send(Incoming::Connected);
+                            let route = match &ep {
+                                Ok(Endpoint::Relay(_)) => "relay, E2EE",
+                                Ok(Endpoint::Tcp { .. }) => "TCP",
+                                _ => "local",
+                            };
+                            let _ = ev_tx.unbounded_send(Incoming::Connected(route.into()));
                             let (mut w, mut lines) = c.split();
                             let sub = serde_json::to_string(&TuiToDaemon::Subscribe { bot_id: None }).unwrap() + "\n";
                             if w.write_all(sub.as_bytes()).await.is_err() {

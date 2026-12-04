@@ -1,0 +1,20 @@
+[package]
+name = "botness-relay"
+version = "0.1.0"
+edition.workspace = true
+
+# botnessd とクライアントを、リレー（relay/）経由の Noise で暗号化した通信路でつなぐ。daemon とクライアントの両方で使う
+[dependencies]
+snow = "0.10.3"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+base64 = "0.22"
+sha2 = "0.10"
+getrandom = "0.3"
+anyhow = "1"
+# wss の TLS。暗号の実装は ring に固定する（ワークスペースの reqwest と同じ）
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

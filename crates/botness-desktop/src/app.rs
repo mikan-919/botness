@@ -575,11 +575,14 @@ impl BotnessApp {
                     self.send(m);
                 }
             }
-            Incoming::Connected => {
+            Incoming::Connected(route) => {
                 self.model.conn = Conn::Connected;
+                self.model.route = route;
+                self.model.daemon_host = None;
                 self.model.status.clear();
             }
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
+            Incoming::Notice(s) => self.model.set_status(s),
             Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts, subagents }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
                     self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts, subagents });
@@ -1126,6 +1129,9 @@ impl BotnessApp {
             .border_r_1()
             .border_color(c(pal::LINE))
             .child(div().px_4().pt_5().pb_1().text_lg().font_weight(FontWeight::SEMIBOLD).child("botness"))
+            .when_some(self.model.daemon_host.clone().filter(|_| matches!(self.model.conn, Conn::Connected)), |d, host| {
+                d.child(div().px_4().pb_1().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("{host} · {}", self.model.route)))
+            })
             .when_some(conn, |d, msg| d.child(div().px_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
             .child(
                 div().flex_1().min_h_0().child(

@@ -1,6 +1,7 @@
 //! botnessd: Bot 管理、Docker 制御、ホスト側 MCP、DeLM 基板、TUI IPC（仕様 2・7・8・9 章）。
 
 mod attach;
+mod relay;
 mod workspace;
 
 use anyhow::{bail, Context, Result};
@@ -80,6 +81,8 @@ struct Daemon {
     dispatch: Notify,
     /// Bot ごとに前回 schedules へ同期したルーチン（とエラー）。変わったときだけ同期し直す
     routines_seen: Mutex<HashMap<String, String>>,
+    /// relay_url を指定したときだけ
+    relay: Option<Arc<relay::Relay>>,
 }
 
 #[tokio::main]
@@ -108,7 +111,21 @@ async fn run() -> Result<()> {
     let host = Arc::new(DaemonHost { tui: TuiChannel { tx: events.clone() }, ctl: ctl_tx });
     let tracer = Tracer::append_file(&home.traces().join("botnessd.jsonl")).ok().map(Arc::new);
     let engine = Engine { home: home.clone(), store: store.clone(), host, tracer };
-    let d = Arc::new(Daemon { home: home.clone(), store, engine, events, slots: Mutex::default(), runner_path, dispatch: Notify::new(), routines_seen: Mutex::default() });
+    let relay = match &global.relay_url {
+        Some(url) => Some(Arc::new(relay::Relay::open(&home, url, events.clone())?)),
+        None => None,
+    };
+    let d = Arc::new(Daemon {
+        home: home.clone(),
+        store,
+        engine,
+        events,
+        slots: Mutex::default(),
+        runner_path,
+        dispatch: Notify::new(),
+        routines_seen: Mutex::default(),
+        relay: relay.clone(),
+    });
 
     let _ = std::fs::remove_file(home.daemon_sock());
     let listener = UnixListener::bind(home.daemon_sock())?;
@@ -124,6 +141,13 @@ async fn run() -> Result<()> {
         }
         None => None,
     };
+    // リレー経由の接続。鍵交換が済んだものだけが届く
+    let (relay_tx, mut relay_rx) = mpsc::unbounded_channel::<botness_relay::Accepted>();
+    if let Some(r) = &relay {
+        eprintln!("botnessd: relay {} (pair a device with `botness pair`)", r.url);
+        let gate: Arc<dyn botness_relay::Gate> = r.clone();
+        tokio::spawn(botness_relay::serve(r.url.clone(), r.secret.clone(), r.key.clone(), gate, relay_tx));
+    }
 
     // 既存 Bot の取り込みと再開
     for id in home.list_bots() {
@@ -172,6 +196,9 @@ async fn run() -> Result<()> {
                     let (r, w) = s.into_split();
                     tokio::spawn(d.clone().client(r, w, tcp.as_ref().map(|t| t.1.clone())));
                 }
+            }
+            Some(a) = relay_rx.recv() => {
+                tokio::spawn(d.clone().client(a.reader, a.writer, None));
             }
             _ = &mut shutdown => break,
         }
@@ -668,6 +695,7 @@ impl Daemon {
             };
             if let TuiToDaemon::Subscribe { bot_id } = &msg {
                 let _ = tx.send(self.snapshot());
+                let _ = tx.send(DaemonToTui::DaemonInfo { host_name: host_name() });
                 if let Some(f) = forward.take() {
                     f.abort();
                 }
@@ -886,6 +914,19 @@ impl Daemon {
                     .collect();
                 let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, subagents });
             }
+            TuiToDaemon::CreatePairLink => {
+                let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
+                let _ = tx.send(DaemonToTui::PairLink { url: r.pair_link() });
+            }
+            TuiToDaemon::ListDevices => {
+                let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
+                let _ = tx.send(DaemonToTui::Devices { devices: r.devices() });
+            }
+            TuiToDaemon::RemoveDevice { public_key } => {
+                let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
+                anyhow::ensure!(r.remove(&public_key)?, "no device with key `{public_key}`");
+                let _ = tx.send(DaemonToTui::Devices { devices: r.devices() });
+            }
             TuiToDaemon::GetRepoDiff { bot_id, repo } => {
                 known(&bot_id)?;
                 let root = self.home.workspace(&bot_id);
@@ -974,6 +1015,11 @@ fn ensure_token(home: &Home) -> Result<String> {
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p)?;
     std::io::Write::write_all(&mut f, t.as_bytes())?;
     Ok(t)
+}
+
+/// このマシンの名前（クライアントの画面に出す）
+fn host_name() -> String {
+    std::fs::read_to_string("/etc/hostname").ok().or_else(|| std::env::var("HOSTNAME").ok()).map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "botnessd".into())
 }
 
 /// 比較にかかる時間が一致位置で変わらない比較

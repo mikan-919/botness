@@ -2,6 +2,9 @@
 //!
 //! 接続先は Unix ドメインソケット（Linux の既定）か TCP（Windows の既定）。TCP では最初の行で
 //! `{"auth": "<token>"}` を送り、daemon の `daemon.token` と一致しなければ切断される。
+//! ペアリング済みなら、リレー経由の E2EE の接続も使える（[`pairing`]）。
+
+pub mod pairing;
 
 use anyhow::{bail, Context, Result};
 use botness_protocol::{BotItemSummary, DaemonToTui, TimelineEntry, TuiToDaemon};
@@ -20,6 +23,7 @@ pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 pub enum Endpoint {
     Unix(PathBuf),
     Tcp { addr: String, token: String },
+    Relay(pairing::Pairing),
 }
 
 /// BOTNESS_HOME、なければ ~/.botness
@@ -62,13 +66,17 @@ pub fn resolve_token() -> Result<String> {
 }
 
 impl Endpoint {
-    /// BOTNESS_DAEMON が `tcp://host:port` なら TCP、パスなら Unix ソケット。未設定なら Linux は
-    /// BOTNESS_HOME/daemon.sock、Windows は 127.0.0.1:7878
+    /// BOTNESS_DAEMON が `relay` ならリレー、`tcp://host:port` なら TCP、パスなら Unix ソケット。未設定なら Linux は
+    /// BOTNESS_HOME/daemon.sock、Windows はペアリング済みならリレー、でなければ 127.0.0.1:7878
     pub fn from_env() -> Result<Endpoint> {
         match std::env::var("BOTNESS_DAEMON") {
+            Ok(v) if v == "relay" => Ok(Endpoint::Relay(pairing::load()?.context("not paired; run `botness pair <link>`")?)),
             Ok(v) if v.starts_with("tcp://") => Ok(Endpoint::Tcp { addr: v.trim_start_matches("tcp://").to_string(), token: resolve_token()? }),
             Ok(v) if !v.is_empty() => Ok(Endpoint::Unix(v.into())),
-            _ if cfg!(windows) => Ok(Endpoint::Tcp { addr: DEFAULT_TCP.into(), token: resolve_token()? }),
+            _ if cfg!(windows) => match pairing::load()? {
+                Some(p) => Ok(Endpoint::Relay(p)),
+                None => Ok(Endpoint::Tcp { addr: DEFAULT_TCP.into(), token: resolve_token()? }),
+            },
             _ => Ok(Endpoint::Unix(botness_home().join("daemon.sock"))),
         }
     }
@@ -77,6 +85,7 @@ impl Endpoint {
         match self {
             Endpoint::Unix(p) => p.display().to_string(),
             Endpoint::Tcp { addr, .. } => format!("tcp://{addr}"),
+            Endpoint::Relay(p) => format!("relay {} (room {})", p.relay, p.room),
         }
     }
 }
@@ -101,6 +110,7 @@ impl Client {
                 let (r, w) = tokio::net::TcpStream::connect(addr).await.with_context(hint)?.into_split();
                 (Box::new(r), Box::new(w))
             }
+            Endpoint::Relay(p) => botness_relay::connect(&p.relay, &p.room, &p.daemon, &p.key, botness_relay::Hello::Known).await.with_context(hint)?,
         };
         if let Endpoint::Tcp { token, .. } = ep {
             w.write_all((serde_json::json!({ "auth": token }).to_string() + "\n").as_bytes()).await?;

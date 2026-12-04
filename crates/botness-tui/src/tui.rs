@@ -142,6 +142,8 @@ impl App {
                 self.status = format!("shared {kind} by @{author_bot}: {}", short(&content, 100));
             }
             DaemonToTui::Error { message, .. } => self.status = format!("error: {message}"),
+            DaemonToTui::DevicePaired { device } => self.status = format!("paired a new device: {}", device.name),
+            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::DaemonInfo { .. } => {}
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::GlobalConfig { .. }
             | DaemonToTui::WorkspaceFiles { .. }

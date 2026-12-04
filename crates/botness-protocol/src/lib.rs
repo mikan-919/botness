@@ -344,6 +344,24 @@ pub enum TuiToDaemon {
     GetWorkspace { bot_id: String },
     /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
     GetRepoDiff { bot_id: String, repo: String },
+    /// リレー経由のペアリングのリンクを PairLink で返す（1 回限り、PAIR_LINK_TTL_SECS で期限切れ）
+    CreatePairLink,
+    /// ペアリング済みの端末を Devices で返す
+    ListDevices,
+    /// 端末の登録を消す。今つながっている接続は、切れるまで残る
+    RemoveDevice { public_key: String },
+}
+
+pub const PAIR_LINK_TTL_SECS: u64 = 600;
+
+/// リレー経由で接続できる端末
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Device {
+    /// Noise の公開鍵（base64url）
+    pub public_key: String,
+    pub name: String,
+    /// RFC 3339
+    pub paired_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +405,12 @@ pub enum DaemonToTui {
     },
     RepoDiff { bot_id: String, repo: String, diff: String },
     SharedTaskDetail { detail: SharedTaskDetail },
+    /// Subscribe への応答で Snapshot の後に送る。daemon の動いているマシンの名前
+    DaemonInfo { host_name: String },
+    PairLink { url: String },
+    Devices { devices: Vec<Device> },
+    /// 新しい端末のペアリングが済んだ（全購読者向け）
+    DevicePaired { device: Device },
     Error { code: String, message: String },
 }
 

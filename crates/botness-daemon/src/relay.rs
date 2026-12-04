@@ -1,0 +1,108 @@
+//! リレー経由の接続の受け入れ。鍵、部屋の秘密、ペアリング済みの端末を BOTNESS_HOME に置く。
+//!
+//! - relay.key: daemon の Noise の鍵（0600）
+//! - relay.secret: リレーの部屋の秘密（0600）。部屋の ID はこのハッシュ
+//! - devices.json: ペアリング済みの端末（0600）
+
+use anyhow::{Context, Result};
+use botness_core::config::Home;
+use botness_protocol::{DaemonToTui, Device, PAIR_LINK_TTL_SECS};
+use botness_relay::{b64, random_bytes, Gate, Keypair, PairCode};
+use std::collections::HashMap;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+
+pub struct Relay {
+    pub url: String,
+    pub key: Keypair,
+    pub secret: String,
+    home: Home,
+    pairings: Mutex<HashMap<[u8; 8], ([u8; 32], Instant)>>,
+    events: broadcast::Sender<DaemonToTui>,
+}
+
+fn write_private(p: &Path, s: &str) -> Result<()> {
+    let tmp = p.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+    std::io::Write::write_all(&mut f, s.as_bytes())?;
+    std::fs::rename(&tmp, p)?;
+    Ok(())
+}
+
+/// ファイルにあれば読み、無ければ作って保存する
+fn load_or(p: &Path, make: impl FnOnce() -> String) -> Result<String> {
+    match std::fs::read_to_string(p) {
+        Ok(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
+        _ => {
+            let s = make();
+            write_private(p, &s)?;
+            Ok(s)
+        }
+    }
+}
+
+impl Relay {
+    pub fn open(home: &Home, url: &str, events: broadcast::Sender<DaemonToTui>) -> Result<Relay> {
+        let key = Keypair::from_text(&load_or(&home.root.join("relay.key"), || Keypair::generate().to_text())?).context("relay.key")?;
+        let secret = load_or(&home.root.join("relay.secret"), botness_relay::random_secret)?;
+        Ok(Relay { url: url.trim_end_matches('/').to_string(), key, secret, home: home.clone(), pairings: Mutex::default(), events })
+    }
+
+    pub fn pair_link(&self) -> String {
+        let (id, psk) = (random_bytes::<8>(), random_bytes::<32>());
+        let mut p = self.pairings.lock().unwrap();
+        p.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(PAIR_LINK_TTL_SECS));
+        p.insert(id, (psk, Instant::now()));
+        botness_relay::pair_link(&self.url, &PairCode { room: botness_relay::room_of(&self.secret), daemon: self.key.public, id, psk })
+    }
+
+    fn devices_path(&self) -> std::path::PathBuf {
+        self.home.root.join("devices.json")
+    }
+
+    pub fn devices(&self) -> Vec<Device> {
+        std::fs::read_to_string(self.devices_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, d: &[Device]) -> Result<()> {
+        write_private(&self.devices_path(), &serde_json::to_string_pretty(d)?)
+    }
+
+    /// 消したら true
+    pub fn remove(&self, public_key: &str) -> Result<bool> {
+        let mut d = self.devices();
+        let n = d.len();
+        d.retain(|x| x.public_key != public_key);
+        self.save(&d)?;
+        Ok(d.len() != n)
+    }
+}
+
+impl Gate for Relay {
+    fn known(&self, client: &[u8; 32]) -> bool {
+        let k = b64(client);
+        self.devices().iter().any(|d| d.public_key == k)
+    }
+
+    fn take_pairing(&self, id: &[u8; 8]) -> Option<[u8; 32]> {
+        let (psk, t) = self.pairings.lock().unwrap().remove(id)?;
+        (t.elapsed() < Duration::from_secs(PAIR_LINK_TTL_SECS)).then_some(psk)
+    }
+
+    fn paired(&self, client: &[u8; 32], name: &str) {
+        let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+        let device =
+            Device { public_key: b64(client), name: if name.is_empty() { "unnamed".into() } else { name }, paired_at: chrono::Utc::now().to_rfc3339() };
+        let mut d = self.devices();
+        d.retain(|x| x.public_key != device.public_key);
+        d.push(device.clone());
+        if let Err(e) = self.save(&d) {
+            eprintln!("botnessd: save devices.json: {e:#}");
+        }
+        eprintln!("botnessd: paired a new device \"{}\" ({})", device.name, device.public_key);
+        let _ = self.events.send(DaemonToTui::DevicePaired { device });
+    }
+}
