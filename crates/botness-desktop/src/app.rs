@@ -2708,7 +2708,9 @@ impl BotnessApp {
                     .id(eid)
                     .gap_2p5()
                     .px_3()
-                    .py_1p5()
+                    .h(px(34.))
+                    .items_center()
+                    .bg(c(pal::BG))
                     .rounded(px(6.))
                     .border_1()
                     .border_color(c(if on { pal::AMBER } else { pal::LINE }))
@@ -2774,14 +2776,16 @@ impl BotnessApp {
                 let is_code = i.kind == "approval";
                 d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
             })
-            .when(!options.is_empty(), |d| d.child(v_flex().gap_1p5().py_1().children(options)))
+            .when(!options.is_empty(), |d| d.child(v_flex().gap_2().children(options)))
             // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
             .when(i.kind == "ask" && !failed && !is_fuse && !editing, |d| {
                 d.child(
                     div()
                         .id(k("reply"))
                         .px_3()
-                        .py_1p5()
+                        .h(px(34.))
+                        .flex()
+                        .items_center()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(c(pal::LINE))
@@ -2802,8 +2806,6 @@ impl BotnessApp {
                 // 入力欄は選択肢の行と同じ枠で 1 行使い、ボタンは普段のボタンと同じ位置に置く
                 d.child(
                     div()
-                        .px_3()
-                        .py_0p5()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(c(pal::LINE))
