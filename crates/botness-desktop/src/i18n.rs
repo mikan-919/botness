@@ -189,7 +189,8 @@ const JA: &[(&str, &str)] = &[
     ("Starting botnessd in WSL…", "WSL で botnessd を起動しています…"),
     ("botnessd did not start. See ~/.botness/botnessd.log inside WSL.", "botnessd が起動しませんでした。WSL の ~/.botness/botnessd.log を見てください。"),
     // サイドバー
-    ("Waiting on you", "あなた待ち"),
+    ("Waiting on you", "判断待ち"),
+    ("Nothing is waiting on you.", "判断待ちはありません。"),
     ("New bot", "新しい Bot"),
     ("In progress", "進行中"),
     ("Done", "完了"),

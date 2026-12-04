@@ -188,6 +188,8 @@ pub struct BotnessApp {
     adding_bot: bool,
     /// 全体の設定画面を開いているか、削除の確認を出している Bot
     app_settings: bool,
+    /// 判断待ちの一覧のページを出しているか
+    inbox: bool,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -596,6 +598,7 @@ impl BotnessApp {
             form_vals,
             adding_bot: false,
             app_settings: false,
+            inbox: false,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -731,6 +734,7 @@ impl BotnessApp {
     fn select_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         // Bot を選んだら全体の設定画面から会話に戻る
         self.app_settings = false;
+        self.inbox = false;
         self.ws = None;
         self.diff_pane = None;
         if self.ws_open {
@@ -1237,7 +1241,32 @@ impl BotnessApp {
                 div().flex_1().min_h_0().child(
                     v_flex()
                         .pb_4()
-                        .when(!self.model.items.is_empty(), |d| d.child(Self::section(t("Waiting on you"))).children(waiting))
+                        .child(
+                            // 判断待ちの一覧のページを開く
+                            h_flex()
+                                .id("inbox")
+                                .mx_2()
+                                .mt_3()
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .rounded(px(6.))
+                                .text_sm()
+                                .cursor_pointer()
+                                .when(self.inbox, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .when(!self.inbox, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                                .child(div().flex_1().child(t("Waiting on you")))
+                                .when(!self.model.items.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(self.model.items.len().to_string())))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.inbox = true;
+                                    this.app_settings = false;
+                                    this.review = None;
+                                    this.settings = None;
+                                    this.action = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .children(waiting)
                         .child(Self::section(t("Bots")))
                         .children(bots)
                         .child(if self.adding_bot {
@@ -1295,6 +1324,7 @@ impl BotnessApp {
                         .child(t("Settings"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_settings = true;
+                            this.inbox = false;
                             this.send(TuiToDaemon::GetGlobalConfig);
                             this.confirm_delete = None;
                             this.review = None;
@@ -1304,6 +1334,43 @@ impl BotnessApp {
                         })),
                 ),
             )
+    }
+
+    /// 判断待ちの一覧。全 Bot の未処理の項目を Bot ごとにまとめ、その場で答えられる
+    fn render_inbox(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut body = v_flex().px_5().pb_8().gap_2();
+        for b in &self.model.bots {
+            let items: Vec<AnyElement> =
+                self.model.items.iter().enumerate().filter(|(_, i)| i.bot_id == b.bot_id).map(|(ix, i)| self.render_decision(ix, i, true, cx)).collect();
+            if items.is_empty() {
+                continue;
+            }
+            let id = b.bot_id.clone();
+            body = body
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!("inbox-{}", b.bot_id)))
+                        .mx_3()
+                        .pt_4()
+                        .pb_1()
+                        .gap_2()
+                        .items_center()
+                        .cursor_pointer()
+                        .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.))
+                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).hover(|s| s.underline()).child(b.name.clone()))
+                        .child(div().text_xs().text_color(c(pal::MUTED)).child(items.len().to_string()))
+                        .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx))),
+                )
+                .children(items);
+        }
+        if self.model.items.is_empty() {
+            body = body.child(div().mx_3().pt_4().text_sm().text_color(c(pal::MUTED)).child(t("Nothing is waiting on you.")));
+        }
+        v_flex()
+            .size_full()
+            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Waiting on you")))
+            .child(div().id("inbox-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
+            .into_any_element()
     }
 
     /// 全体の設定画面。Bot の一覧と削除、config.toml の編集
@@ -3093,6 +3160,11 @@ impl Render for BotnessApp {
                 .justify_center()
                 .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_review(r, cx)))
                 .into_any_element(),
+            _ if self.inbox => h_flex()
+                .size_full()
+                .justify_center()
+                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_inbox(cx)))
+                .into_any_element(),
             None if self.settings.is_some() => {
                 let bot = self.settings.clone().unwrap_or_default();
                 h_flex()
@@ -3187,7 +3259,7 @@ impl Render for BotnessApp {
         };
         let preview = self.render_task_preview(window, cx);
         // 右上の操作ボタン（全体の設定画面では出さない）
-        let toolbar = if self.app_settings { None } else { self.render_toolbar(cx) };
+        let toolbar = if self.app_settings || self.inbox { None } else { self.render_toolbar(cx) };
         h_flex()
             .size_full()
             .bg(c(pal::BG))
