@@ -11,8 +11,6 @@ use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt};
-use gpui_component::checkbox::Checkbox;
-use gpui_component::radio::Radio;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::text::{TextView, TextViewStyle};
@@ -2612,7 +2610,7 @@ impl BotnessApp {
             .enumerate()
             .map(|(n, label)| {
                 let oid = id.clone();
-                let click = cx.listener(move |this, _: &bool, window, cx| {
+                let click = cx.listener(move |this, _, window, cx| {
                     let sel = this.picked.entry(oid.clone()).or_default();
                     match sel.iter().position(|x| *x == n) {
                         Some(at) if multiple => _ = sel.remove(at),
@@ -2625,11 +2623,36 @@ impl BotnessApp {
                     cx.notify();
                 });
                 let (eid, on) = (k(&format!("opt{n}")), picked.contains(&n));
-                if multiple {
-                    Checkbox::new(eid).label(label.to_string()).checked(on).on_click(click).into_any_element()
-                } else {
-                    Radio::new(eid).label(label.to_string()).checked(on).on_click(click).into_any_element()
-                }
+                // 選択肢は枠付きの行にして、選んだ行は琥珀色で示す
+                let mark = div()
+                    .size(px(16.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(c(if on { pal::AMBER } else { pal::MUTED }))
+                    .when(on, |d| d.bg(c(pal::AMBER)))
+                    .when(!multiple, |d| d.rounded_full())
+                    .when(multiple, |d| d.rounded(px(4.)))
+                    .when(on && multiple, |d| d.child(Icon::new(IconName::Check).size_3().text_color(c(pal::BG))))
+                    .when(on && !multiple, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::BG))));
+                h_flex()
+                    .id(eid)
+                    .gap_2p5()
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c(if on { pal::AMBER } else { pal::LINE }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .text_sm()
+                    .text_color(c(pal::TEXT))
+                    .child(mark)
+                    .child(label.to_string())
+                    .on_click(click)
+                    .into_any_element()
             })
             .collect();
         let mut actions = h_flex().gap_1().flex_wrap();
@@ -2675,7 +2698,8 @@ impl BotnessApp {
             .p_4()
             .gap_2()
             .rounded(px(8.))
-            .bg(c(pal::AMBER_BG))
+            .when(!in_panel, |d| d.bg(c(pal::AMBER_BG)))
+            .when(in_panel, |d| d.bg(c(pal::BG)).border_1().border_color(c(pal::LINE)))
             .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
             .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
             .when_some(detail, |d, text| {
