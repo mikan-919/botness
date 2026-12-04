@@ -2538,9 +2538,10 @@ impl BotnessApp {
             }
             "ask" => actions = actions.child(button(k("reply"), "Reply", Kind::Primary).on_click(act(Action::Reply, String::new()))),
             "deliverable" => {
+                actions = actions.child(button(k("accept"), "Approve", Kind::Primary).on_click(decide(ItemDecision::Approve)));
                 if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
                     let (rid, title, diff) = (id.clone(), i.title.clone(), diff.to_string());
-                    actions = actions.child(button(k("review"), "Review changes", Kind::Primary).on_click(cx.listener(move |this, _, _, cx| {
+                    actions = actions.child(button(k("review"), "Review changes", Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
                         this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![] });
                         this.action = None;
                         cx.notify();
@@ -2548,9 +2549,25 @@ impl BotnessApp {
                 }
                 actions = actions.child(button(k("reply"), "Reply", Kind::Quiet).on_click(act(Action::Reply, String::new())));
             }
-            _ => actions = actions.child(button(k("reply"), "Reply", Kind::Quiet).on_click(act(Action::Reply, String::new()))),
+            _ => {
+                actions = actions
+                    .child(button(k("accept"), "Go ahead", Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("reply"), "Reply", Kind::Quiet).on_click(act(Action::Reply, String::new())))
+            }
         }
         actions = actions.child(button(k("dismiss"), "Dismiss", Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
+        // ボタンが何をするかを 1 行で添える。Bot が止まって待っているかもここで分かるようにする
+        let waits = if i.blocks_bot { format!("{who} is waiting for you. ") } else { String::new() };
+        let help = match i.kind.as_str() {
+            "approval" => format!("{waits}Approve runs it as shown. Deny tells {who} not to, with an optional reason."),
+            "ask" if failed => "Retry hands the task out again. Dismiss leaves it failed.".to_string(),
+            "ask" if is_fuse => format!("{waits}Continue lets it keep going. Stop here ends this run."),
+            "ask" => format!("{waits}Reply sends your answer."),
+            "deliverable" => format!(
+                "Approve tells {who} the work is accepted. Review changes lets you comment on lines and send it back. Dismiss closes this without telling {who}."
+            ),
+            _ => format!("Go ahead tells {who} to do it. Reply sends a message instead. Dismiss closes this without telling {who}."),
+        };
 
         v_flex()
             .ml(px(32. + GUTTER))
@@ -2586,6 +2603,7 @@ impl BotnessApp {
                         }))),
                 )
             })
+            .when(!editing, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(help)))
             .when(!editing, |d| d.child(actions))
             .into_any_element()
     }

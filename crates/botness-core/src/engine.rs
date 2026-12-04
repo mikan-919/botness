@@ -706,6 +706,14 @@ impl Engine {
                 ItemDecision::Approve if failed_task.is_some() => {
                     db.reopen_shared_task(failed_task.as_deref().unwrap())?;
                 }
+                // 成果物と提案は Bot を待たせていないので、承認したことを知らせる
+                ItemDecision::Approve if item.kind == "deliverable" || item.kind == "suggestion" => {
+                    let msg = match item.kind.as_str() {
+                        "deliverable" => format!("The human approved your deliverable \"{}\" ({item_id}).", item.title),
+                        _ => format!("The human accepted your suggestion \"{}\" ({item_id}). Go ahead with it.", item.title),
+                    };
+                    db.push_pending(&bot_id, &format!("approved:{item_id}"), "item_decision", &msg)?;
+                }
                 ItemDecision::RequestChanges { line_comments, summary } => {
                     let mut msg = format!("The human requested changes on your deliverable \"{}\" ({item_id}).", item.title);
                     if let Some(s) = summary {
