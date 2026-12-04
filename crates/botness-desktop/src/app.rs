@@ -78,6 +78,8 @@ const WS_MIN_WINDOW: f32 = 1100.;
 
 /// ストリーム出力のうち持っておく末尾の行数
 const LIVE_KEEP_LINES: usize = 200;
+/// 開閉の矢印の回転と、開いた中身が現れるまでの時間
+const MORPH: Duration = Duration::from_millis(220);
 
 /// 判断の帯やレビューで、入力欄に何を書いているか
 #[derive(Debug, Clone, PartialEq)]
@@ -176,6 +178,8 @@ pub struct BotnessApp {
     setup: Setup,
     /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
     expanded: HashSet<String>,
+    /// 開閉を切り替えた時刻。押した直後だけ矢印の回転と中身の現れ方を補間する
+    toggled: HashMap<String, std::time::Instant>,
     /// 作業の枠ごとのスクロール状態（キーはまとまりの先頭の seq）
     /// 入力欄の placeholder を合わせた Bot
     placeholder_for: Option<String>,
@@ -593,6 +597,7 @@ impl BotnessApp {
             new_bot_input,
             setup,
             expanded: HashSet::new(),
+            toggled: HashMap::new(),
             placeholder_for: None,
             mention: None,
             last_sent: None,
@@ -1001,12 +1006,45 @@ impl BotnessApp {
     }
 
     fn toggle(&mut self, key: String, cx: &mut Context<Self>) {
+        self.toggled.insert(key.clone(), std::time::Instant::now());
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
         let n = self.rows.len();
         self.list.splice(0..n, n);
         cx.notify();
+    }
+
+    /// key を切り替えたばかりなら、その時刻（アニメーションの id に入れて、押すたびに最初から動かす）
+    fn just_toggled(&self, key: &str) -> Option<std::time::Instant> {
+        self.toggled.get(key).copied().filter(|t| t.elapsed() < MORPH)
+    }
+
+    /// 開閉の矢印。closed の向きから turn 回転（1 で 1 周）した向きが開いた状態。押した直後は向きを補間して回す
+    fn chevron(&self, key: &str, open: bool, closed: IconName, turn: f32, color: Hsla) -> AnyElement {
+        let (from, to) = if open { (0., turn) } else { (turn, 0.) };
+        let icon = ico(closed, color);
+        match self.just_toggled(key) {
+            Some(at) => icon
+                .with_animation(SharedString::from(format!("chev-{key}-{at:?}")), Animation::new(MORPH).with_easing(ease_out_quint()), move |i, t| {
+                    i.transform(Transformation::rotate(percentage(from + (to - from) * t)))
+                })
+                .into_any_element(),
+            None => icon.transform(Transformation::rotate(percentage(to))).into_any_element(),
+        }
+    }
+
+    /// 開いた中身。開いた直後は薄い状態から少し下がりながら現れる
+    fn appear(&self, key: &str, el: impl IntoElement + 'static) -> AnyElement {
+        match self.just_toggled(key) {
+            Some(at) => div()
+                .child(el)
+                .with_animation(SharedString::from(format!("appear-{key}-{at:?}")), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| {
+                    d.opacity(t).mt(px(-6. * (1. - t)))
+                })
+                .into_any_element(),
+            None => el.into_any_element(),
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1052,7 +1090,7 @@ impl BotnessApp {
                 .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
                 .child(div().flex_1().child(label))
                 .child(div().text_xs().text_color(c(pal::FAINT)).child(count.to_string()))
-                .child(ico(if open { IconName::ChevronDown } else { IconName::ChevronRight }, c(pal::FAINT)))
+                .child(self.chevron(key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.to_string(), cx)))
         };
         let mut list = v_flex().gap_1();
@@ -1613,6 +1651,7 @@ impl BotnessApp {
                 .text_sm()
                 .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(source_label(&m.source)))
                 .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(line))
+                .with_animation(("queue", m.msg_id as usize), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t))
         });
         Some(
             div()
@@ -1854,7 +1893,7 @@ impl BotnessApp {
             let mut sec = section()
                 .child(
                     row(SharedString::from(format!("ws-branch-{ix}")), ico(Ico::GitBranch, c(pal::MUTED)), strong(r.branch.clone()), Some(
-                        right.child(ico(if open { IconName::ChevronUp } else { IconName::ChevronDown }, c(pal::MUTED))).into_any_element(),
+                        right.child(self.chevron(&toggle_key, open, IconName::ChevronDown, 0.5, c(pal::MUTED))).into_any_element(),
                     ))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(pal::HOVER)))
@@ -1962,7 +2001,7 @@ impl BotnessApp {
             let k = key.clone();
             subs = subs.child(
                 h_flex()
-                    .id(SharedString::from(key))
+                    .id(SharedString::from(key.clone()))
                     .h(px(34.))
                     .px_5()
                     .gap_3()
@@ -2000,7 +2039,7 @@ impl BotnessApp {
                 if let Some(sum) = &s.summary {
                     detail = detail.child(div().pt_1().border_t_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).line_height(relative(1.5)).child(sum.clone()));
                 }
-                subs = subs.child(detail);
+                subs = subs.child(self.appear(&key, detail));
             }
         }
         card = card.child(subs);
@@ -2089,7 +2128,7 @@ impl BotnessApp {
                     .text_sm()
                     .cursor_pointer()
                     .hover(|s| s.bg(c(pal::HOVER)))
-                    .child(ico(if open { IconName::ChevronDown } else { IconName::ChevronRight }, c(pal::FAINT)))
+                    .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
                     .child(div().w(px(12.)).flex_none().text_xs().font_family(mono.clone()).text_color(status_color).child(f.status))
                     .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
                     .child(counts(f.added, f.removed))
@@ -2116,7 +2155,7 @@ impl BotnessApp {
                 if f.lines.len() > DIFF_FILE_LINES {
                     lines = lines.child(div().px_2().text_color(c(pal::FAINT)).child(tf("… {n} more lines", &[("n", &(f.lines.len() - DIFF_FILE_LINES))])));
                 }
-                body = body.child(lines);
+                body = body.child(self.appear(&key, lines));
             }
         }
         v_flex()
@@ -2300,7 +2339,7 @@ impl BotnessApp {
             .hover(|s| s.text_color(c(pal::TEXT)))
             .child(div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(icon))
             .children(parts)
-            .child(ico(if open { IconName::ChevronDown } else { IconName::ChevronRight }, c(pal::FAINT)))
+            .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)));
         let row = if pulse {
             row.with_animation(
@@ -2316,7 +2355,7 @@ impl BotnessApp {
             .w_full()
             .min_w_0()
             .child(row)
-            .when_some(body.filter(|_| open), |d, b| d.child(div().pl(px(26.)).pt_1().pb_1p5().child(b)))
+            .when_some(body.filter(|_| open), |d, b| d.child(self.appear(&key, div().pl(px(26.)).pt_1().pb_1p5().child(b))))
             .into_any_element()
     }
 
@@ -2802,6 +2841,10 @@ impl BotnessApp {
                 )
             })
             .when(!editing, |d| d.child(actions))
+            // 現れるときは薄い状態から少し上がりながら
+            .with_animation(SharedString::from(format!("card-{id}-{in_panel}")), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| {
+                d.opacity(t).mt(px(6. * (1. - t)))
+            })
             .into_any_element()
     }
 

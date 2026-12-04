@@ -44,7 +44,8 @@ fn apply_theme(cx: &mut App) {
     col.input = c(pal::LINE);
     col.ring = c(pal::FAINT);
     col.caret = c(pal::TEXT);
-    col.selection = c(pal::LINE);
+    // 文章の選択は文字の上に塗られるので、半透明にしないと文字が隠れる
+    col.selection = c(pal::AMBER).opacity(0.3);
     col.primary = c(pal::TEXT);
     col.primary_foreground = c(pal::BG);
     col.popover = c(pal::SURFACE);
