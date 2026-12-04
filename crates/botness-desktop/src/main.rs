@@ -5,6 +5,7 @@
 mod app;
 mod assets;
 mod bridge;
+mod local;
 mod model;
 mod settings;
 

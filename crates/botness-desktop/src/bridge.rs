@@ -33,6 +33,10 @@ pub fn start(pair_link: Option<String>) -> (mpsc::UnboundedSender<TuiToDaemon>, 
                     };
                     let _ = ev_tx.unbounded_send(Incoming::Notice(msg));
                 }
+                // Windows で接続先が無ければ、WSL に botnessd を置いて起動する（時間がかかるので画面の下に進み具合を出す）
+                crate::local::ensure(&|m| {
+                    let _ = ev_tx.unbounded_send(Incoming::Notice(m));
+                });
                 loop {
                     // トークンは daemon の起動後に作られるので、接続のたびに解決し直す
                     let ep = Endpoint::from_env();

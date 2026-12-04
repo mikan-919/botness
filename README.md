@@ -221,6 +221,17 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
 
 `botnessd` は Linux（WSL2 を含む）でしか動きませんが、`botness-desktop` は Windows でネイティブに動かせます。WSL2 の中の daemon には TCP で接続します。WSL2 は別の仮想マシンなので、Windows のプロセスからは Linux 側の Unix ソケットに接続できないためです。
 
+リリースの `botness-v*-windows-x64.exe` は、Linux 版の `botnessd` と `botness-runner`（musl の静的リンク）を埋め込んでいます。接続先を指定しておらず（`BOTNESS_DAEMON` も `pairing.json` も無い）、`127.0.0.1:7878` に daemon がいなければ、起動時に次のことを自動で行います。
+
+1. WSL と、WSL の中の Docker があるかを確かめる（無ければ、入れ方を画面の下に出す）
+2. 埋め込んだ 2 つのファイルを WSL の `~/.botness/bin` に置く（中身が同じなら置き直さない）
+3. `~/.botness/config.toml` に `daemon_tcp` が無ければ足す
+4. `wsl.exe` の子プロセスとして `botnessd` を起動する（ログは WSL の `~/.botness/botnessd.log`）
+
+起動した daemon はアプリと一緒に止まります（Windows の Job Object に入れています）。アプリを閉じている間も Bot を動かしたい場合は、WSL で `botnessd` を自分で起動しておいてください。アプリはそれにつなぎます。使う WSL のディストリビューションは既定のもので、`BOTNESS_WSL_DISTRO` で変えられます。
+
+自分で daemon を起動する場合の手順は次のとおりです。
+
 1. WSL 側の `~/.botness/config.toml` に待ち受けアドレスを追加して、`botnessd` を起動し直します。
 
    ```toml
