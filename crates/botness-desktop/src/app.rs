@@ -1005,6 +1005,16 @@ impl BotnessApp {
         }
     }
 
+    /// 判断待ちの一覧のページを開く
+    fn open_inbox(&mut self, cx: &mut Context<Self>) {
+        self.inbox = true;
+        self.app_settings = false;
+        self.review = None;
+        self.settings = None;
+        self.action = None;
+        cx.notify();
+    }
+
     fn toggle(&mut self, key: String, cx: &mut Context<Self>) {
         self.toggled.insert(key.clone(), std::time::Instant::now());
         if !self.expanded.remove(&key) {
@@ -1208,7 +1218,6 @@ impl BotnessApp {
         let dock = self.render_task_dock(cx);
         let selected = self.model.selected.clone();
         let waiting = self.model.items.iter().enumerate().map(|(ix, i)| {
-            let bot = i.bot_id.clone();
             v_flex()
                 .id(("waiting", ix))
                 .mx_2()
@@ -1225,7 +1234,7 @@ impl BotnessApp {
                         .child(div().text_sm().truncate().child(i.title.clone())),
                 )
                 .child(div().pl(px(14.)).text_xs().text_color(c(pal::MUTED)).child(tf("from {who}", &[("who", &self.model.name_of(&i.bot_id))])))
-                .on_click(cx.listener(move |this, _, window, cx| this.select_bot(bot.clone(), window, cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx)))
         });
         let bots = self.model.bots.iter().enumerate().map(|(ix, b)| {
             let id = b.bot_id.clone();
@@ -1283,14 +1292,7 @@ impl BotnessApp {
                                 .when(!self.inbox, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
                                 .child(div().flex_1().child(t("Waiting on you")))
                                 .when(!self.model.items.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(self.model.items.len().to_string())))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inbox = true;
-                                    this.app_settings = false;
-                                    this.review = None;
-                                    this.settings = None;
-                                    this.action = None;
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))),
                         )
                         .children(waiting)
                         .child(Self::section(t("Bots")))
