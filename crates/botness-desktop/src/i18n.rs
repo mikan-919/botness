@@ -331,6 +331,7 @@ const JA: &[(&str, &str)] = &[
     ("Sent", "送りました"),
     ("Dismissed", "閉じました"),
     ("{who} is waiting on you: {title}", "{who} があなたを待っています: {title}"),
+    ("{who} finished", "{who} の作業が終わりました"),
     ("shared a fact", "が事実を共有しました"),
     ("posted a correction", "が訂正を投稿しました"),
     ("finished shared work", "が共有タスクを終えました"),

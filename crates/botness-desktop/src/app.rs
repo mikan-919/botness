@@ -411,6 +411,13 @@ fn clock(ms: i64) -> String {
     chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%M:%S").to_string()).unwrap_or_default()
 }
 
+/// OS の通知を出す。通知の仕組みが応えるまで待つことがあるので、別のスレッドで出す
+fn notify(title: String, body: String) {
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new().appname("botness").summary(&title).body(&body).show();
+    });
+}
+
 fn source_label(source: &str) -> &'static str {
     match source {
         "mention" => t("Mention"),
@@ -736,9 +743,28 @@ impl BotnessApp {
             }
             Incoming::Event(ev) => {
                 let files = matches!(ev, DaemonToTui::WorkspaceFiles { .. });
+                // アプリが前に出ていないときは、人の判断が要ることと作業が終わったことを OS の通知で知らせる
+                if !window.is_window_active() {
+                    match &ev {
+                        DaemonToTui::ItemCreated { item } => {
+                            let who = self.model.name_of(&item.bot_id);
+                            let body = item.payload_json["question"].as_str().unwrap_or("").to_string();
+                            notify(tf("{who} is waiting on you: {title}", &[("who", &who), ("title", &item.title)]), body);
+                        }
+                        DaemonToTui::BotStatusChanged { bot_id, status: BotStatus::Idle }
+                            if self.model.bots.iter().any(|b| &b.bot_id == bot_id && b.status == BotStatus::Running) =>
+                        {
+                            notify(tf("{who} finished", &[("who", &self.model.name_of(bot_id))]), String::new());
+                        }
+                        _ => {}
+                    }
+                }
                 for m in self.model.apply(ev) {
                     self.send(m);
                 }
+                // 判断待ちの数をウィンドウの題名にも出す（タスクバーで見える）
+                let n = self.model.items.len();
+                window.set_window_title(&if n > 0 { format!("botness ({n})") } else { "botness".into() });
                 // 候補を出している最中に一覧が届いたら並べ直す
                 if files {
                     self.update_mention(cx);
