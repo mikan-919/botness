@@ -348,7 +348,7 @@ fn tool_icon(name: &str) -> Icon {
         "fs_read" | "expand" => Ico::FileText.into(),
         "fs_write" | "fs_edit" | "apply" => Ico::FilePen.into(),
         "load_skill" => IconName::BookOpen.into(),
-        "search_history" | "read_history" | "condense" => IconName::Search.into(),
+        "search_history" | "read_history" | "condense" | "web_search" => IconName::Search.into(),
         "read_memory" | "update_memory" => Ico::Brain.into(),
         "mention" => Ico::AtSign.into(),
         "create_shared_task" => Ico::Package.into(),
@@ -413,6 +413,7 @@ fn active_verb(name: &str) -> String {
         "fs_edit" => t("Editing").into(),
         "fs_write" => t("Writing").into(),
         "subagent" => t("Waiting for a subagent").into(),
+        "web_search" => t("Searching the web").into(),
         "ask_user" => t("Asking you").into(),
         _ => tf("Using {tool}", &[("tool", &name.strip_prefix("mcp__").map(|n| n.replacen("__", " · ", 1)).unwrap_or_else(|| name.to_string()))]),
     }
@@ -426,6 +427,7 @@ fn call_verb(name: &str) -> String {
         "fs_write" => t("Wrote"),
         "load_skill" => t("Loaded skill"),
         "search_history" => t("Searched history for"),
+        "web_search" => t("Searched the web for"),
         "read_history" => t("Read history"),
         "read_memory" => t("Read memory"),
         "update_memory" => t("Updated memory"),
@@ -445,7 +447,7 @@ fn call_verb(name: &str) -> String {
 }
 
 fn key_arg(args: &Value) -> String {
-    for k in ["path", "cmd", "name", "query", "prompt", "task_id", "target_bot", "title", "content"] {
+    for k in ["path", "cmd", "name", "query", "objective", "prompt", "task_id", "target_bot", "title", "content"] {
         if let Some(v) = args[k].as_str() {
             return short(v, 140);
         }

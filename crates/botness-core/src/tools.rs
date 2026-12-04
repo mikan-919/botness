@@ -105,6 +105,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             "Hand a finished result to the human for review (branch name, diff, artifact path). Does not merge anything.",
             obj(json!({"title": s, "branch": s, "diff": s, "artifact_path": s, "summary": s}), &["title", "summary"]),
         ),
+        "web_search" => def(
+            "web_search",
+            "Search the web (Parallel Search). objective says in plain language what you want to find out, with any source or freshness requirements; queries are 1 to 5 short keyword queries (3 to 6 words each). Returns ranked pages with title, URL, date and excerpts. Use bash (curl) to read a page in full.",
+            obj(json!({"objective": s, "queries": {"type": "array", "items": s}}), &["objective", "queries"]),
+        ),
         "subagent" => def(
             "subagent",
             "Run a disposable subagent in your container for a focused sub-task; only its final summary comes back. mode read_only (default) or full.",
@@ -154,6 +159,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "propose_soul_edit",
             "ask_user",
             "submit_deliverable",
+            "web_search",
             "subagent",
             "mention",
             "publish_fact",
@@ -163,10 +169,10 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "expand",
             "apply",
         ],
-        ToolMode::LookAround => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "suggest"],
+        ToolMode::LookAround => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "web_search", "suggest"],
         ToolMode::MemoryUpkeep => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "update_memory"],
-        ToolMode::SubReadOnly => &["fs_read", "bash", "load_skill", "search_history", "read_history"],
-        ToolMode::SubFull => &["fs_read", "fs_edit", "fs_write", "bash", "load_skill", "search_history", "read_history"],
+        ToolMode::SubReadOnly => &["fs_read", "bash", "load_skill", "search_history", "read_history", "web_search"],
+        ToolMode::SubFull => &["fs_read", "fs_edit", "fs_write", "bash", "load_skill", "search_history", "read_history", "web_search"],
     }
 }
 
@@ -177,6 +183,8 @@ pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
         .iter()
         .filter_map(|n| match *n {
             "condense" if !bot.opts.condense => None,
+            // PARALLEL_API_KEY が無ければ見せない
+            "web_search" if bot.web_search.is_none() => None,
             "fs_edit" if old => Some(def(
                 "fs_edit",
                 "Replace an exact string in a file. old_string must match exactly once unless replace_all is true. Include enough surrounding lines to make it unique.",
@@ -197,13 +205,14 @@ pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
 }
 
 pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
-    (tool_names(mode).contains(&name) && (name != "condense" || bot.opts.condense)) || (mode == ToolMode::Normal && bot.mcp.has(name))
+    (tool_names(mode).contains(&name) && (name != "condense" || bot.opts.condense) && (name != "web_search" || bot.web_search.is_some()))
+        || (mode == ToolMode::Normal && bot.mcp.has(name))
 }
 
 pub fn replay_policy(name: &str) -> &'static str {
     match name {
         // mention は tool_call_id ごとに一度しか配達されないので、再実行しても重ならない
-        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "focus_on" | "focus_off" | "subagent" | "expand" | "mention" => "safe",
+        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "focus_on" | "focus_off" | "web_search" | "subagent" | "expand" | "mention" => "safe",
         _ => "unsafe",
     }
 }
@@ -335,6 +344,31 @@ fn safe_id(id: &str) -> Result<&str> {
         bail!("bad task_id `{id}`");
     }
     Ok(id)
+}
+
+const PARALLEL_SEARCH_URL: &str = "https://api.parallel.ai/v1/search";
+
+/// Parallel Search の応答（results: url, title, publish_date, excerpts）を番号付きの読み物にする
+fn search_results(v: &Value) -> String {
+    let mut out = String::new();
+    for (i, r) in v["results"].as_array().into_iter().flatten().enumerate() {
+        let title = r["title"].as_str().unwrap_or("(no title)");
+        let url = r["url"].as_str().unwrap_or("");
+        let date = r["publish_date"].as_str().map(|d| format!(" ({d})")).unwrap_or_default();
+        out.push_str(&format!("{}. {title}\n   {url}{date}\n", i + 1));
+        for x in r["excerpts"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            out.push_str(&format!("   {}\n", x.trim().replace('\n', "\n   ")));
+        }
+        out.push('\n');
+    }
+    for w in v["warnings"].as_array().into_iter().flatten() {
+        out.push_str(&format!("warning: {}\n", w.get("message").and_then(Value::as_str).unwrap_or(&w.to_string())));
+    }
+    if out.is_empty() {
+        "no results".into()
+    } else {
+        out
+    }
 }
 
 /// 先頭 head + 末尾 tail を残して中を詰める
@@ -560,6 +594,25 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
             Ok(ToolOutput::text(format!("asked as {}; keep working, the answer arrives later as a message", item.item_id)))
         }
+        "web_search" => {
+            let key = ctx.bot.web_search.as_deref().ok_or_else(|| anyhow!("PARALLEL_API_KEY is not set in ~/.botness/.env"))?;
+            let queries: Vec<&str> = a["queries"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|q| !q.trim().is_empty()).take(5).collect();
+            anyhow::ensure!(!queries.is_empty(), "queries needs at least one keyword query");
+            // 検索はすべて fast（約 0.7 秒。Parallel が多くのエージェントに勧める既定）
+            let body = json!({"objective": str_arg(a, "objective")?, "search_queries": queries, "mode": "fast"});
+            let resp = reqwest::Client::new()
+                .post(PARALLEL_SEARCH_URL)
+                .header("x-api-key", key)
+                .timeout(std::time::Duration::from_secs(90))
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            anyhow::ensure!(status.is_success(), "Parallel Search returned {status}: {}", clip(&text, 600, 0));
+            let v: Value = serde_json::from_str(&text)?;
+            Ok(ToolOutput::text(clip(&search_results(&v), 48 * 1024, 4 * 1024)))
+        }
         "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
         "mention" => {
             let target = str_arg(a, "target_bot")?.trim_start_matches('@');
@@ -750,6 +803,18 @@ pub fn runner_code(e: &anyhow::Error) -> Option<botness_protocol::ErrorCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_search_results() {
+        let v = json!({"results": [
+            {"url": "https://a.example", "title": "A", "publish_date": "2026-01-02", "excerpts": ["one\ntwo"]},
+            {"url": "https://b.example", "title": null, "publish_date": null, "excerpts": []}
+        ], "warnings": [{"message": "dropped a query"}]});
+        let s = search_results(&v);
+        assert!(s.starts_with("1. A\n   https://a.example (2026-01-02)\n   one\n   two\n"));
+        assert!(s.contains("2. (no title)\n   https://b.example\n") && s.ends_with("warning: dropped a query\n"));
+        assert_eq!(search_results(&json!({"results": []})), "no results");
+    }
 
     #[test]
     fn glob_and_paths() {

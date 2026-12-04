@@ -222,6 +222,8 @@ const JA: &[(&str, &str)] = &[
     ("You", "あなた"),
     ("Answer", "回答"),
     ("Background task", "バックグラウンド"),
+    ("Searched the web for", "ウェブ検索"),
+    ("Searching the web", "ウェブを検索中"),
     ("Ran {n} command(s)", "{n} 個のコマンドを実行しました"),
     ("Changed {n} file(s)", "{n} 個のファイルを変更しました"),
     ("{n} other action(s)", "その他 {n} 件の操作"),

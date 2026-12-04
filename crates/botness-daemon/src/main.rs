@@ -315,6 +315,7 @@ impl Daemon {
         }
         Ok(BotRt {
             llm: Llm::from_provider(&cfg.provider, &env),
+            web_search: env.get("PARALLEL_API_KEY").filter(|k| !k.is_empty()).cloned(),
             cfg,
             runner: client,
             mcp: Arc::new(hub),

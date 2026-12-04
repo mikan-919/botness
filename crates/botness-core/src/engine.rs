@@ -25,6 +25,8 @@ pub struct BotRt {
     pub runner: RunnerClient,
     pub mcp: Arc<McpHub>,
     pub llm: Llm,
+    /// Parallel Search の API キー（.env の PARALLEL_API_KEY）。無ければ web_search を見せない
+    pub web_search: Option<String>,
     /// 実行中の shared task (task_id, attempt_id)
     pub shared_task: Mutex<Option<(String, i64)>>,
     /// 実行中の shared task で finish_task が呼ばれたときの要約。あれば wake の終わりに done、無ければ failed にする
