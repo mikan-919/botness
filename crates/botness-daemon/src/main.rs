@@ -659,6 +659,15 @@ impl Daemon {
                 }
             };
             for s in due {
+                // 見張り付きのルーチンは、コマンドの出力が変わったときだけ起こす（コマンドは裏で走らせる）
+                let name = s.schedule_id.strip_prefix(&format!("{}:", s.bot_id)).unwrap_or_default().to_string();
+                if let Some(cmd) = routine::load(&self.home, &s.bot_id, &name).ok().flatten().and_then(|r| r.watch) {
+                    if let Err(e) = self.store.with(|db| db.set_next_run(&s.schedule_id, routine::next_run(&s.cron_expr).unwrap_or(i64::MAX))) {
+                        self.error("scheduler", &e);
+                    }
+                    tokio::spawn(self.clone().watch(s, name, cmd));
+                    continue;
+                }
                 let rid = format!("schedule:{}:{}", s.schedule_id, s.next_run_at);
                 let prefix = format!("schedule:{}:", s.schedule_id);
                 let r = self.store.with(|db| {
@@ -676,6 +685,35 @@ impl Daemon {
                     Err(e) => self.error("scheduler", &e),
                 }
             }
+        }
+    }
+
+    /// ルーチンの見張り。Bot のコンテナで cmd を走らせ、出力（終了コード込み）が前回と変わったら、出力を添えてルーチンとして起こす。
+    /// 前回の出力は run/<bot>/watch-<name> に置く。初回は覚えるだけ
+    async fn watch(self: Arc<Self>, s: Schedule, name: String, cmd: String) {
+        let Some(slot) = self.slot(&s.bot_id) else { return };
+        let Some(rt) = slot.rt.lock().await.clone() else { return };
+        let cwd = self.home.focus(&s.bot_id);
+        let r = rt.runner.exec(runner::next_id(), &cmd, Some(&cwd), 120_000, false, |_, _| {}, &CancellationToken::new()).await;
+        let out = match r {
+            Ok(r) => format!("exit_code={}\n{}{}", r.exit_code.map_or("none".into(), |c| c.to_string()), r.stdout, r.stderr),
+            Err(e) => return eprintln!("botnessd: watch {} failed: {e:#}", s.schedule_id),
+        };
+        let file = self.home.run_dir(&s.bot_id).join(format!("watch-{name}"));
+        let last = std::fs::read_to_string(&file).ok();
+        let _ = std::fs::create_dir_all(self.home.run_dir(&s.bot_id));
+        let _ = std::fs::write(&file, &out);
+        if last.is_none() || last.as_deref() == Some(out.as_str()) {
+            return;
+        }
+        let msg = format!("{}\n\n[watch] The output of `{cmd}` changed:\n{}", s.prompt, botness_core::tools::clip(&out, 8 * 1024, 2 * 1024));
+        let rid = format!("schedule:{}:{}", s.schedule_id, s.next_run_at);
+        match self.store.with(|db| db.push_pending(&s.bot_id, &rid, "schedule", &msg)) {
+            Ok(_) => {
+                eprintln!("botnessd: watch {} changed", s.schedule_id);
+                self.kick(&s.bot_id);
+            }
+            Err(e) => self.error("watch", &e),
         }
     }
 

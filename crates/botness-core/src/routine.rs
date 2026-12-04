@@ -7,6 +7,7 @@
 //! mode: memory_upkeep        # normal（既定）| look_around（読取専用）| memory_upkeep（読取専用 + update_memory）
 //! only_on_active_days: true  # その日に Bot が動いていなければ起こさない（既定 false）
 //! enabled: true              # 既定 true
+//! watch: gh run list -L1      # 書けば時刻ごとにこのコマンドを走らせ、出力が前回と変わったときだけ起こす（初回は基準を覚えるだけ）
 //! ---
 //! Review today's timeline ...
 //! ```
@@ -24,6 +25,8 @@ pub struct Routine {
     pub only_on_active_days: bool,
     pub enabled: bool,
     pub prompt: String,
+    /// 見張るコマンド。あれば出力が変わったときだけ起こす
+    pub watch: Option<String>,
 }
 
 pub fn dir(home: &Home, bot_id: &str) -> PathBuf {
@@ -40,7 +43,7 @@ pub fn next_run(expr: &str) -> Result<i64> {
 pub fn parse(name: &str, text: &str) -> Result<Routine> {
     let text = text.replace("\r\n", "\n");
     let (fm, body) = text.strip_prefix("---\n").and_then(|r| r.split_once("\n---")).ok_or_else(|| anyhow!("missing --- front matter ---"))?;
-    let mut r = Routine { name: name.into(), cron: String::new(), mode: Mode::Normal, only_on_active_days: false, enabled: true, prompt: String::new() };
+    let mut r = Routine { name: name.into(), cron: String::new(), mode: Mode::Normal, only_on_active_days: false, enabled: true, prompt: String::new(), watch: None };
     for line in fm.lines() {
         let line = line.split_once(" #").map_or(line, |(l, _)| l).trim();
         let Some((k, v)) = line.split_once(':') else { continue };
@@ -55,6 +58,7 @@ pub fn parse(name: &str, text: &str) -> Result<Routine> {
             "mode" => r.mode = Mode::parse(v).ok_or_else(|| anyhow!("unknown mode `{v}` (normal, look_around, memory_upkeep)"))?,
             "only_on_active_days" => r.only_on_active_days = flag()?,
             "enabled" => r.enabled = flag()?,
+            "watch" if !v.is_empty() => r.watch = Some(v.into()),
             k => bail!("unknown key `{k}`"),
         }
     }
@@ -116,6 +120,13 @@ pub fn write(home: &Home, bot_id: &str, name: &str, content: &str) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_watch() {
+        let r = parse("ci", "---\ncron: */5 * * * *\nwatch: gh run list -L1 --json conclusion\n---\nCheck CI.\n").unwrap();
+        assert_eq!(r.watch.as_deref(), Some("gh run list -L1 --json conclusion"));
+        assert_eq!(parse("x", "---\ncron: 0 9 * * *\n---\nHi.\n").unwrap().watch, None);
+    }
 
     #[test]
     fn parse_write_and_delete() {

@@ -91,7 +91,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "focus_off" => def("focus_off", "Set your working directory back to /workspace.", obj(json!({}), &[])),
         "write_routine" => def(
             "write_routine",
-            "Create or replace your routine file routines/<name>.md, which wakes you on a schedule. content is the whole file: front matter between --- lines with `cron:` (5 fields, local time, required), `mode:` (normal | look_around | memory_upkeep; default normal), `only_on_active_days:` (true skips days you did not work; default false) and `enabled:` (default true), then the body, which is the message you receive when it fires. Empty content deletes the routine.",
+            "Create or replace your routine file routines/<name>.md, which wakes you on a schedule. content is the whole file: front matter between --- lines with `cron:` (5 fields, local time, required), `mode:` (normal | look_around | memory_upkeep; default normal), `only_on_active_days:` (true skips days you did not work; default false), `enabled:` (default true) and `watch:` (a shell command run in your container at each cron time; you are woken only when its output or exit code differs from the previous run, with the new output attached; use it to react to outside events such as CI results, new issues or a changed web page), then the body, which is the message you receive when it fires. Empty content deletes the routine.",
             obj(json!({"name": s, "content": s}), &["name", "content"]),
         ),
         "propose_soul_edit" => def("propose_soul_edit", "Propose new content for SOUL.md (your role). A human must approve it.", obj(json!({"content": s, "reason": s}), &["content", "reason"])),

@@ -420,6 +420,7 @@ cron: 0 23 * * *             # 必須。5 項目（分 時 日 月 曜日）、�
 mode: memory_upkeep          # normal（既定）| look_around | memory_upkeep
 only_on_active_days: true    # その日に Bot が動いていなければ起こさない（既定 false）
 enabled: true                # 既定 true
+watch: gh run list -L1       # 書けば、その時刻にこのコマンドを Bot のコンテナで走らせ、出力か終了コードが前回と変わったときだけ起こす
 ---
 Review today's timeline and tidy MEMORY.md with update_memory.
 ```
@@ -429,6 +430,8 @@ Review today's timeline and tidy MEMORY.md with update_memory.
 | `normal` | 通常の作業と同じ |
 | `look_around` | 読取専用のツールと `suggest`（見回り。提案を受信箱に積む） |
 | `memory_upkeep` | 読取専用のツールと `update_memory`（記憶整理。半分以上を消す書き換えは差し戻す） |
+
+`watch:` を書いたルーチンは見張りになります。時刻ごとにコマンドを作業場所で走らせ、出力か終了コードが前回と変わったときだけ、本文に新しい出力を添えて Bot を起こします。初回は出力を覚えるだけで起こしません。前回の出力は `run/<bot_id>/watch-<name>` に置きます。Bot は `write_routine` で見張りを自分で登録できるので、`gh` や `curl` を使えば CI の結果、新しい Issue、Web ページの変化に反応できます。
 
 `examples/software-factory/common/routines/memory-upkeep.md`（記憶整理）と `examples/software-factory/bots/qa/routines/look-around.md`（見回り）が例です。
 
