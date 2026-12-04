@@ -90,4 +90,7 @@ jobs:
             echo "Not a tag push; the artifacts are attached to this workflow run only."
             exit 0
           fi
+          # どのバージョンのファイルかを名前で分かるようにする
+          mv dist/botness-desktop.exe "dist/botness-$TAG-windows-x64.exe"
+          mv dist/botness-x86_64-linux.tar.gz "dist/botness-$TAG-linux-x64.tar.gz"
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
