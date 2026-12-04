@@ -1338,7 +1338,7 @@ impl BotnessApp {
 
     /// 判断待ちの一覧。全 Bot の未処理の項目を Bot ごとにまとめ、その場で答えられる
     fn render_inbox(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = v_flex().px_5().pb_8().gap_2();
+        let mut body = v_flex().px_5().pb_8();
         for b in &self.model.bots {
             let items: Vec<AnyElement> =
                 self.model.items.iter().enumerate().filter(|(_, i)| i.bot_id == b.bot_id).map(|(ix, i)| self.render_decision(ix, i, true, cx)).collect();
@@ -1351,8 +1351,8 @@ impl BotnessApp {
                     h_flex()
                         .id(SharedString::from(format!("inbox-{}", b.bot_id)))
                         .mx_3()
-                        .pt_4()
-                        .pb_1()
+                        .pt_5()
+                        .pb_2()
                         .gap_2()
                         .items_center()
                         .cursor_pointer()
