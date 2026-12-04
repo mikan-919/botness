@@ -585,9 +585,23 @@ cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
 | `botness-core` | エージェントループ、コンテキスト管理、LLM 層、MCP クライアント、SQLite、ツール |
 | `botness-daemon` | `botnessd`。Bot の管理、Docker の制御、shared task の割り当て、スケジューラ、IPC |
 | `botness-tui` | `botness`。TUI、ヘッドレス実行、`ctl`、`repo` |
-| `botness-client` | daemon へのクライアント（Unix ソケットと TCP）と表示用の関数。Windows でもビルドできる |
+| `botness-client` | daemon へのクライアント（Unix ソケット、TCP、リレー）と表示用の関数。Windows でもビルドできる |
+| `botness-relay` | リレー経由の Noise の通信路とペアリング（daemon とクライアントで共有） |
 | `botness-desktop` | `botness-desktop`。GPUI 製のデスクトップアプリ（Linux、Windows） |
+| `relay/` | リレーの Cloudflare Worker（TypeScript） |
 
 daemon を試すときは、`BOTNESS_HOME=/tmp/bnt` のように別の場所を使うと手元の設定と分けられます。Unix ドメインソケットのパスは 108 バイトまでなので、`BOTNESS_HOME` は短いパスにしてください。既定以外の `BOTNESS_HOME` では、コンテナ名に場所のハッシュが入ります（`botness-f0f0a238-alice` など）。
 
 `botness-desktop` が依存する gpui 0.2.2 は、`xattr` 0.2.3 を経由して、新しい `libc` では消えた定数 `ENOATTR` を参照しています。そのため `vendor/xattr` に 1 行だけ直した版を置き、ルートの `Cargo.toml` の `[patch.crates-io]` で差し替えています（Linux では `ENOATTR` と `ENODATA` は同じ値です）。gpui を更新してこの問題が解消したら、この差し替えは外せます。同じく `vendor/gpui` は、Windows 向けのシェーダーを実行時にコンパイルするよう直した gpui 0.2.2 です（[Windows 版](#windows-版)）。
+
+### CI/CD
+
+GitHub Actions のワークフローを `.github/workflows/` に置いています。
+
+| ワークフロー | きっかけ | 内容 |
+| --- | --- | --- |
+| `ci.yml` | main への push、PR | `wrangler dev` でリレーを起動し、中継のテスト、Rust のテスト（リレーを通した鍵交換の結合テストを含む）、runner（musl）のビルド、デスクトップアプリの `cargo check` |
+| `release.yml` | `v*` のタグの push | Linux 版（`botnessd`、`botness`、`botness-runner`）と Windows 版の `botness-desktop.exe` をビルドし、GitHub Release に置く |
+| `deploy-relay.yml` | main の `relay/` の変更 | リレーを Cloudflare にデプロイする。secrets の `CLOUDFLARE_API_TOKEN` と `CLOUDFLARE_ACCOUNT_ID` が無ければ飛ばす |
+
+Release の Linux 版の `botnessd` と `botness` は、nix の外（Ubuntu 22.04 の glibc）でビルドします。nix の中でビルドした実行ファイルは `/nix/store` の動的リンカを指すので、nix の無い環境では動かないためです。

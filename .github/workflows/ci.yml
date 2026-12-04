@@ -1,0 +1,63 @@
+# main への push と PR で、Rust のテスト、リレーの中継と鍵交換の結合テスト、runner（musl）と
+# デスクトップアプリのビルドを確かめる。Rust は手元と同じく flake の devShell で動かす。
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-ci-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-ci-
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - name: Relay — install and type-check
+        working-directory: relay
+        run: |
+          bun install --frozen-lockfile
+          ./node_modules/.bin/tsc -p .
+      - name: Relay — start wrangler dev
+        working-directory: relay
+        run: |
+          ./node_modules/.bin/wrangler dev --port 8787 > "$RUNNER_TEMP/wrangler.log" 2>&1 &
+          for _ in $(seq 90); do curl -sf localhost:8787/pair > /dev/null && exit 0; sleep 1; done
+          cat "$RUNNER_TEMP/wrangler.log"
+          exit 1
+      - name: Relay — forwarding test
+        working-directory: relay
+        run: bun run test/relay.test.ts
+
+      - name: Rust tests (with the relay end-to-end test)
+        env:
+          BOTNESS_TEST_RELAY: http://localhost:8787
+        run: nix develop -c cargo test --workspace --exclude botness-desktop
+      - name: Build botness-runner (musl)
+        run: nix develop -c cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
+      - name: Check botness-desktop
+        run: nix develop -c cargo check -p botness-desktop
