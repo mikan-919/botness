@@ -223,12 +223,13 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
 
 リリースの `botness-v*-windows-x64.exe` は、Linux 版の `botnessd` と `botness-runner`（musl の静的リンク）を埋め込んでいます。接続先を指定しておらず（`BOTNESS_DAEMON` も `pairing.json` も無い）、`127.0.0.1:7878` に daemon がいなければ、起動時に次のことを自動で行います。
 
-1. WSL と、WSL の中の Docker があるかを確かめる（無ければ、入れ方を画面の下に出す）
-2. 埋め込んだ 2 つのファイルを WSL の `~/.botness/bin` に置く（中身が同じなら置き直さない）
-3. `~/.botness/config.toml` に `daemon_tcp` が無ければ足す
-4. `wsl.exe` の子プロセスとして `botnessd` を起動する（ログは WSL の `~/.botness/botnessd.log`）
+1. botnessd を置く WSL 2 のディストリビューションを決める。1 つならそれを使い、複数あれば画面で選んでもらう（Docker Desktop の `docker-desktop` は除く）。選んだものは `%APPDATA%\botness\wsl_distro` に覚える
+2. そのディストリビューションと、その中の Docker が使えるかを確かめる（使えなければ、入れ方を画面の下に出す）
+3. 埋め込んだ 2 つのファイルを WSL の `~/.botness/bin` に置く（中身が同じなら置き直さない）
+4. `~/.botness/config.toml` に `daemon_tcp` が無ければ足す
+5. `wsl.exe` の子プロセスとして `botnessd` を起動する（ログは WSL の `~/.botness/botnessd.log`）
 
-起動した daemon はアプリと一緒に止まります（Windows の Job Object に入れています）。アプリを閉じている間も Bot を動かしたい場合は、WSL で `botnessd` を自分で起動しておいてください。アプリはそれにつなぎます。使う WSL のディストリビューションは既定のもので、`BOTNESS_WSL_DISTRO` で変えられます。
+起動した daemon はアプリと一緒に止まります（Windows の Job Object に入れています）。アプリを閉じている間も Bot を動かしたい場合は、WSL で `botnessd` を自分で起動しておいてください。アプリはそれにつなぎます。選び直すときは `%APPDATA%\botness\wsl_distro` を消してください。環境変数 `BOTNESS_WSL_DISTRO` を指定すると、そちらが優先されます。
 
 自分で daemon を起動する場合の手順は次のとおりです。
 
@@ -249,7 +250,7 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
 | `BOTNESS_DAEMON` | `tcp://host:port` で TCP、パスなら Unix ソケット。Windows の既定は `tcp://127.0.0.1:7878` |
 | `BOTNESS_TOKEN` | トークンそのもの |
 | `BOTNESS_TOKEN_FILE` | トークンを書いたファイル |
-| `BOTNESS_WSL_DISTRO` | トークンを読む WSL のディストリビューション（既定のものと違う場合） |
+| `BOTNESS_WSL_DISTRO` | botnessd を置き、トークンを読む WSL のディストリビューション。初回の設定で選んだもの（`%APPDATA%\botness\wsl_distro`）より優先 |
 
 Linux の `botness`（TUI と `ctl`）も、`BOTNESS_DAEMON=tcp://127.0.0.1:7878` を指定すると TCP で接続します（トークンは `~/.botness/daemon.token` から読みます）。
 

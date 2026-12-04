@@ -34,6 +34,28 @@ pub fn botness_home() -> PathBuf {
     }
 }
 
+/// Windows 版が botnessd を置く WSL のディストリビューションを覚えておくファイル（pairing.json と同じ場所）
+fn wsl_distro_file() -> PathBuf {
+    pairing::path().with_file_name("wsl_distro")
+}
+
+/// 使う WSL のディストリビューション: BOTNESS_WSL_DISTRO > 初回の設定で選んだもの。None なら WSL の既定
+pub fn wsl_distro() -> Option<String> {
+    std::env::var("BOTNESS_WSL_DISTRO")
+        .ok()
+        .or_else(|| std::fs::read_to_string(wsl_distro_file()).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_wsl_distro(name: &str) -> Result<()> {
+    let p = wsl_distro_file();
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&p, name).with_context(|| format!("write {}", p.display()))
+}
+
 /// TCP のトークン: BOTNESS_TOKEN > BOTNESS_TOKEN_FILE > BOTNESS_HOME/daemon.token（Unix）> WSL から読む（Windows）
 pub fn resolve_token() -> Result<String> {
     if let Ok(t) = std::env::var("BOTNESS_TOKEN") {
@@ -43,9 +65,9 @@ pub fn resolve_token() -> Result<String> {
         return Ok(std::fs::read_to_string(&f).with_context(|| format!("read {}", PathBuf::from(&f).display()))?.trim().to_string());
     }
     if cfg!(windows) {
-        // WSL 内で動く botnessd のトークンを wsl.exe 経由で読む。BOTNESS_WSL_DISTRO で distro を選べる
+        // WSL 内で動く botnessd のトークンを wsl.exe 経由で読む
         let mut c = std::process::Command::new("wsl.exe");
-        if let Ok(d) = std::env::var("BOTNESS_WSL_DISTRO") {
+        if let Some(d) = wsl_distro() {
             c.args(["-d", &d]);
         }
         c.args(["-e", "sh", "-c", "cat \"${BOTNESS_HOME:-$HOME/.botness}/daemon.token\""]);

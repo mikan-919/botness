@@ -21,6 +21,8 @@ pub enum Row {
 
 pub struct Model {
     pub conn: Conn,
+    /// Some のあいだ、botnessd を置く WSL のディストリビューションを選ぶ画面を出す
+    pub distros: Option<Vec<crate::local::Distro>>,
     /// 接続先の daemon のマシン名（DaemonInfo）と、接続の経路
     pub daemon_host: Option<String>,
     pub route: String,
@@ -67,6 +69,7 @@ impl Model {
     pub fn new() -> Model {
         Model {
             conn: Conn::Connecting,
+            distros: None,
             daemon_host: None,
             route: String::new(),
             bots: vec![],

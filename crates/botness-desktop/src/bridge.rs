@@ -14,11 +14,13 @@ pub enum Incoming {
     Disconnected(String),
     /// 画面の下の行に出す知らせ
     Notice(String),
+    /// botnessd を置く WSL のディストリビューションを選んでもらう。選んだ名前は start に渡した distro_rx に返す
+    ChooseDistro(Vec<crate::local::Distro>),
     Event(DaemonToTui),
 }
 
 /// pair_link があれば、接続の前にそのリンクでペアリングする（botness:// のリンクから起動されたとき）
-pub fn start(pair_link: Option<String>) -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<Incoming>) {
+pub fn start(pair_link: Option<String>, distro_rx: std::sync::mpsc::Receiver<String>) -> (mpsc::UnboundedSender<TuiToDaemon>, fmpsc::UnboundedReceiver<Incoming>) {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TuiToDaemon>();
     let (ev_tx, ev_rx) = fmpsc::unbounded::<Incoming>();
     std::thread::Builder::new()
@@ -34,9 +36,15 @@ pub fn start(pair_link: Option<String>) -> (mpsc::UnboundedSender<TuiToDaemon>, 
                     let _ = ev_tx.unbounded_send(Incoming::Notice(msg));
                 }
                 // Windows で接続先が無ければ、WSL に botnessd を置いて起動する（時間がかかるので画面の下に進み具合を出す）
-                crate::local::ensure(&|m| {
-                    let _ = ev_tx.unbounded_send(Incoming::Notice(m));
-                });
+                crate::local::ensure(
+                    &|m| {
+                        let _ = ev_tx.unbounded_send(Incoming::Notice(m));
+                    },
+                    &|list| {
+                        let _ = ev_tx.unbounded_send(Incoming::ChooseDistro(list));
+                        distro_rx.recv().ok()
+                    },
+                );
                 loop {
                     // トークンは daemon の起動後に作られるので、接続のたびに解決し直す
                     let ep = Endpoint::from_env();

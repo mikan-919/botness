@@ -3,11 +3,13 @@
 //! 接続先を指定していない（BOTNESS_DAEMON も pairing.json も無い）のに 127.0.0.1:7878 で daemon が
 //! 待ち受けていなければ、次の順に進める。
 //!
-//! 1. WSL と、WSL の中の Docker があるかを確かめる
-//! 2. 実行ファイルに埋め込んだ botnessd と botness-runner（build.rs の BOTNESS_EMBED_DIR）を
+//! 1. botnessd を置く WSL 2 のディストリビューションを決める。1 つならそれを使い、複数あれば画面で選んでもらう。
+//!    選んだものは %APPDATA%\botness\wsl_distro に覚える（botness_client::wsl_distro）
+//! 2. WSL と、WSL の中の Docker があるかを確かめる
+//! 3. 実行ファイルに埋め込んだ botnessd と botness-runner（build.rs の BOTNESS_EMBED_DIR）を
 //!    WSL の ~/.botness/bin に置く。中身が同じなら置き直さない
-//! 3. ~/.botness/config.toml に daemon_tcp が無ければ足す
-//! 4. `wsl.exe` の子プロセスとして botnessd を起動する。Job Object に入れるので、アプリが終わると
+//! 4. ~/.botness/config.toml に daemon_tcp が無ければ足す
+//! 5. `wsl.exe` の子プロセスとして botnessd を起動する。Job Object に入れるので、アプリが終わると
 //!    `wsl.exe` ごと止まり、WSL の中の botnessd も止まる
 //!
 //! ponytail: アプリを閉じると Bot も止まる。閉じても動かし続けるのは、タスクトレイへの常駐で足す
@@ -19,19 +21,70 @@ mod bundle {
 #[cfg(windows)]
 use bundle::BUNDLE;
 
-/// 進み具合とエラーを画面の下の行に出す
+/// WSL のディストリビューション（`wsl -l -v` の 1 行）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Distro {
+    pub name: String,
+    /// WSL の既定のディストリビューションか
+    pub default: bool,
+}
+
+/// `wsl -l -v` の出力（UTF-16LE）から、botnessd を置ける WSL 2 のディストリビューションを取り出す。
+/// Docker Desktop が作る docker-desktop* は除く
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_wsl_list(raw: &[u8]) -> Vec<Distro> {
+    let text = if raw.len() >= 2 && raw.len() % 2 == 0 && raw.iter().skip(1).step_by(2).all(|b| *b == 0) {
+        String::from_utf16_lossy(&raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+    text.lines()
+        .skip(1) // 見出し（NAME STATE VERSION）
+        .filter_map(|l| {
+            let l = l.trim().trim_start_matches('\u{feff}');
+            let default = l.starts_with('*');
+            let cols: Vec<&str> = l.trim_start_matches('*').split_whitespace().collect();
+            match cols[..] {
+                [name, _, "2"] if !name.starts_with("docker-desktop") => Some(Distro { name: name.to_string(), default }),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// 進み具合とエラーを画面の下の行に出す。choose は複数のディストリビューションから 1 つを選んでもらう（選ばなければ None）
 #[cfg(windows)]
-pub fn ensure(notice: &dyn Fn(String)) {
+pub fn ensure(notice: &dyn Fn(String), choose: &dyn Fn(Vec<Distro>) -> Option<String>) {
     if std::env::var_os("BOTNESS_DAEMON").is_some() || botness_client::pairing::path().exists() || tcp_up() {
         return;
     }
-    if let Err(e) = start(notice) {
+    if let Err(e) = pick_distro(choose).and_then(|()| start(notice)) {
         notice(e);
     }
 }
 
 #[cfg(not(windows))]
-pub fn ensure(_notice: &dyn Fn(String)) {}
+pub fn ensure(_notice: &dyn Fn(String), _choose: &dyn Fn(Vec<Distro>) -> Option<String>) {}
+
+/// まだ決めていなければ、botnessd を置くディストリビューションを決めて覚える
+#[cfg(windows)]
+fn pick_distro(choose: &dyn Fn(Vec<Distro>) -> Option<String>) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if botness_client::wsl_distro().is_some() {
+        return Ok(());
+    }
+    let out = std::process::Command::new("wsl.exe").args(["-l", "-v"]).creation_flags(NO_WINDOW).output();
+    let list = match out {
+        Ok(o) if o.status.success() => parse_wsl_list(&o.stdout),
+        _ => return Err("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.".into()),
+    };
+    let name = match list.len() {
+        0 => return Err("No WSL 2 distribution found. Run `wsl --install -d Ubuntu` in PowerShell and open botness again.".into()),
+        1 => list[0].name.clone(),
+        _ => choose(list).ok_or("No WSL distribution was chosen.")?,
+    };
+    botness_client::save_wsl_distro(&name).map_err(|e| format!("{e:#}"))
+}
 
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
@@ -45,7 +98,7 @@ fn tcp_up() -> bool {
 fn wsl_cmd(script: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new("wsl.exe");
-    if let Ok(d) = std::env::var("BOTNESS_WSL_DISTRO") {
+    if let Some(d) = botness_client::wsl_distro() {
         c.args(["-d", &d]);
     }
     c.args(["-e", "sh", "-c", script]).creation_flags(NO_WINDOW);
@@ -159,6 +212,15 @@ fn kill_with_app(child: &std::process::Child) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_wsl_list() {
+        let text = "  NAME                   STATE           VERSION\r\n* Ubuntu                 Running         2\r\n  docker-desktop         Stopped         2\r\n  Legacy                 Stopped         1\r\n  nix_0                  Stopped         2\r\n";
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let want = vec![super::Distro { name: "Ubuntu".into(), default: true }, super::Distro { name: "nix_0".into(), default: false }];
+        assert_eq!(super::parse_wsl_list(&utf16), want);
+        assert_eq!(super::parse_wsl_list(text.as_bytes()), want);
+    }
+
     #[test]
     fn fingerprint_changes_with_content() {
         assert_eq!(super::fingerprint(&[b"a", b"b"]), super::fingerprint(&[b"a", b"b"]));

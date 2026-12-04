@@ -139,6 +139,8 @@ pub struct Mention {
 pub struct BotnessApp {
     model: Model,
     cmd: UnboundedSender<TuiToDaemon>,
+    /// 初回の設定で選んだ WSL のディストリビューションを bridge に返す
+    distro_tx: std::sync::mpsc::Sender<String>,
     list: ListState,
     rows: Vec<Row>,
     prompt: Entity<InputState>,
@@ -419,6 +421,7 @@ fn key_arg(args: &Value) -> String {
 impl BotnessApp {
     pub fn new(
         cmd: UnboundedSender<TuiToDaemon>,
+        distro_tx: std::sync::mpsc::Sender<String>,
         mut events: futures::channel::mpsc::UnboundedReceiver<Incoming>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -502,6 +505,7 @@ impl BotnessApp {
         BotnessApp {
             model: Model::new(),
             cmd,
+            distro_tx,
             list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
             rows: vec![],
             prompt,
@@ -583,6 +587,7 @@ impl BotnessApp {
             }
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
             Incoming::Notice(s) => self.model.set_status(s),
+            Incoming::ChooseDistro(list) => self.model.distros = Some(list),
             Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts, subagents }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
                     self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts, subagents });
@@ -1303,6 +1308,41 @@ impl BotnessApp {
     // ------------------------------------------------------------------
     // 会話の列
     // ------------------------------------------------------------------
+
+    /// 初回の設定で、botnessd を置く WSL のディストリビューションを選ぶ
+    fn render_distro_choice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let list = self.model.distros.as_ref()?;
+        let rows = list.iter().enumerate().map(|(ix, d)| {
+            let name = d.name.clone();
+            h_flex()
+                .id(("distro", ix))
+                .px_3()
+                .py_2()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::HOVER)))
+                .when(ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
+                .child(div().text_color(c(pal::TEXT)).child(d.name.clone()))
+                .when(d.default, |r| r.child(div().text_xs().text_color(c(pal::FAINT)).child("default")))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.distro_tx.send(name.clone());
+                    this.model.distros = None;
+                    this.model.set_status(format!("Setting up botnessd in {name}…"));
+                    cx.notify();
+                }))
+        });
+        Some(
+            v_flex()
+                .px_8()
+                .pl(px(32. + GUTTER))
+                .gap_3()
+                .max_w(px(560. + 32. + GUTTER))
+                .child(div().text_color(c(pal::TEXT)).child("Which WSL distribution should run botnessd?"))
+                .child(div().text_sm().text_color(c(pal::MUTED)).child("botness installs botnessd into ~/.botness/bin of the distribution you pick and starts it there. Docker must work inside it."))
+                .child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).children(rows))
+                .into_any_element(),
+        )
+    }
 
     fn render_header(&self) -> impl IntoElement {
         let Some(b) = self.model.selected_bot().cloned() else {
@@ -2741,6 +2781,7 @@ impl Render for BotnessApp {
                 let convo = v_flex()
                     .size_full()
                     .child(self.render_header())
+                    .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx)))
                     .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
                     .children(self.render_activity().map(centered))
                     .child(centered(v_flex().children(decisions)))
