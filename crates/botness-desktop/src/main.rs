@@ -1,4 +1,6 @@
 //! botness-desktop: botnessd に接続する GPUI 製のデスクトップクライアント。
+// Windows でコンソールのウィンドウを出さない（GUI サブシステムの exe にする）。ログは起動元が渡した標準エラーがあればそこに出る
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
 mod assets;
@@ -52,9 +54,34 @@ fn apply_theme(cx: &mut App) {
     col.list_active = c(pal::SURFACE);
 }
 
+/// botness:// のリンクで、このアプリが開くようにする（HKCU なので管理者の権限は要らない）。
+/// 起動のたびに書き直すので、exe を動かしても追従する
+#[cfg(windows)]
+fn register_url_scheme() {
+    use std::os::windows::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let key = r"HKCU\Software\Classes\botness";
+    let open = format!("\"{}\" \"%1\"", exe.display());
+    for args in [
+        vec!["add", key, "/ve", "/d", "URL:botness", "/f"],
+        vec!["add", key, "/v", "URL Protocol", "/d", "", "/f"],
+        vec!["add", &format!(r"{key}\shell\open\command"), "/ve", "/d", &open, "/f"],
+    ] {
+        let r = std::process::Command::new("reg.exe").args(&args).creation_flags(0x0800_0000).output(); // CREATE_NO_WINDOW
+        if !matches!(&r, Ok(o) if o.status.success()) {
+            log::warn!("could not register the botness:// URL scheme: {r:?}");
+            return;
+        }
+    }
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
-    let (cmd, events) = bridge::start();
+    #[cfg(windows)]
+    register_url_scheme();
+    // ponytail: すでに開いているアプリがあっても、リンクからはもう 1 つ起動する。1 つにまとめるのは、困ったら足す
+    let pair_link = std::env::args().skip(1).find(|a| a.starts_with("botness://pair"));
+    let (cmd, events) = bridge::start(pair_link);
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             log::warn!("could not load the bundled fonts: {e:#}");

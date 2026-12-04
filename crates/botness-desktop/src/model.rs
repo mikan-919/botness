@@ -21,6 +21,9 @@ pub enum Row {
 
 pub struct Model {
     pub conn: Conn,
+    /// 接続先の daemon のマシン名（DaemonInfo）と、接続の経路
+    pub daemon_host: Option<String>,
+    pub route: String,
     pub bots: Vec<BotSummary>,
     pub items: Vec<BotItemSummary>,
     pub tasks: Vec<SharedTaskSummary>,
@@ -64,6 +67,8 @@ impl Model {
     pub fn new() -> Model {
         Model {
             conn: Conn::Connecting,
+            daemon_host: None,
+            route: String::new(),
             bots: vec![],
             items: vec![],
             tasks: vec![],
@@ -268,6 +273,7 @@ impl Model {
             }
             DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
             DaemonToTui::DevicePaired { device } => self.set_status(format!("paired a new device: {}", device.name)),
+            DaemonToTui::DaemonInfo { host_name } => self.daemon_host = Some(host_name),
             DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
             DaemonToTui::BotConfig { .. }

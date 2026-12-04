@@ -691,6 +691,7 @@ impl Daemon {
             };
             if let TuiToDaemon::Subscribe { bot_id } = &msg {
                 let _ = tx.send(self.snapshot());
+                let _ = tx.send(DaemonToTui::DaemonInfo { host_name: host_name() });
                 if let Some(f) = forward.take() {
                     f.abort();
                 }
@@ -1010,6 +1011,11 @@ fn ensure_token(home: &Home) -> Result<String> {
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p)?;
     std::io::Write::write_all(&mut f, t.as_bytes())?;
     Ok(t)
+}
+
+/// このマシンの名前（クライアントの画面に出す）
+fn host_name() -> String {
+    std::fs::read_to_string("/etc/hostname").ok().or_else(|| std::env::var("HOSTNAME").ok()).map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "botnessd".into())
 }
 
 /// 比較にかかる時間が一致位置で変わらない比較

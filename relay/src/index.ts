@@ -112,17 +112,23 @@ export class Room extends DurableObject<Env> {
 const PAIR_HTML = `<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>botness のペアリング</title>
-<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.7}</style>
+<style>body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.7}
+a.btn{display:inline-block;padding:.6rem 1.2rem;border-radius:6px;background:#222;color:#fff;text-decoration:none}</style>
 </head><body>
 <h1>botness のペアリング</h1>
-<p id="msg">botness を開いています…</p>
-<p>開かない場合は、botness のデスクトップアプリを入れてから、このページを開き直してください。</p>
+<p id="msg">下のボタンを押すと botness のデスクトップアプリが開き、この端末をペアリングします。</p>
+<p><a id="open" class="btn" href="#">botness で開く</a></p>
+<p>アプリが開かない場合は、botness のデスクトップアプリを一度起動してから、このページを開き直してください。</p>
 <script>
   // コードは # の後ろにあり、このサーバーには送られていない
   if (location.hash.length > 1) {
-    location.href = "botness://pair?relay=" + encodeURIComponent(location.origin) + location.hash;
+    const url = "botness://pair?relay=" + encodeURIComponent(location.origin) + location.hash;
+    document.getElementById("open").href = url;
+    // ブラウザによっては、クリックを伴わない外部アプリの起動を止める。止められたらボタンで開く
+    location.href = url;
   } else {
     document.getElementById("msg").textContent = "リンクにペアリングのコードが含まれていません。";
+    document.getElementById("open").remove();
   }
 </script>
 </body></html>`;

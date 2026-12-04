@@ -405,6 +405,8 @@ pub enum DaemonToTui {
     },
     RepoDiff { bot_id: String, repo: String, diff: String },
     SharedTaskDetail { detail: SharedTaskDetail },
+    /// Subscribe への応答で Snapshot の後に送る。daemon の動いているマシンの名前
+    DaemonInfo { host_name: String },
     PairLink { url: String },
     Devices { devices: Vec<Device> },
     /// 新しい端末のペアリングが済んだ（全購読者向け）
