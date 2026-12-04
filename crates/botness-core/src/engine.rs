@@ -387,7 +387,7 @@ impl Engine {
         }
 
         let mut decided: Option<ToolOutput> = None;
-        match tools::policy(&bot.cfg, name) {
+        match tools::policy(&bot.cfg, name, &args) {
             Policy::Deny => decided = Some(ToolOutput::error(format!("`{name}` is denied by the approval policy of this bot"))),
             Policy::Allow => {}
             Policy::Ask => {
@@ -723,6 +723,11 @@ impl Engine {
                         msg.push_str(&format!("\n- {}:{}: {}", c.path, c.line, c.comment));
                     }
                     db.push_pending(&bot_id, &format!("changes:{item_id}"), "deliverable_changes", &msg)?;
+                }
+                // async の質問は Bot を待たせていないので、答えを知らせとして届ける
+                ItemDecision::Reply { message } if item.payload["mode"] == "async" => {
+                    let msg = format!("The human answered your question \"{}\" ({item_id}): {message}", item.title);
+                    db.push_pending(&bot_id, &format!("reply:{item_id}"), "answer", &msg)?;
                 }
                 ItemDecision::Reply { message } if is_fuse || item.kind == "suggestion" || item.kind == "deliverable" => {
                     db.push_pending(&bot_id, &format!("reply:{item_id}"), "user", message)?;

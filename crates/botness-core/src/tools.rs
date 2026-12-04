@@ -88,7 +88,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             obj(json!({"name": s, "content": s}), &["name", "content"]),
         ),
         "propose_soul_edit" => def("propose_soul_edit", "Propose new content for SOUL.md (your role). A human must approve it.", obj(json!({"content": s, "reason": s}), &["content", "reason"])),
-        "ask_user" => def("ask_user", "Ask the human a question and wait for the answer.", obj(json!({"title": s, "question": s}), &["title", "question"])),
+        "ask_user" => def(
+            "ask_user",
+            "Ask the human a question. mode sync (default) pauses you until the answer comes back as this tool's result. mode async returns at once so you can keep working; the answer arrives later as a message. Use async when you can make progress without the answer.",
+            obj(json!({"title": s, "question": s, "mode": {"type": "string", "enum": ["sync", "async"]}}), &["title", "question"]),
+        ),
         "submit_deliverable" => def(
             "submit_deliverable",
             "Hand a finished result to the human for review (branch name, diff, artifact path). Does not merge anything.",
@@ -190,7 +194,7 @@ pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
 pub fn replay_policy(name: &str) -> &'static str {
     match name {
         // mention は tool_call_id ごとに一度しか配達されないので、再実行しても重ならない
-        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "ask_user" | "subagent" | "expand" | "mention" => "safe",
+        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "subagent" | "expand" | "mention" => "safe",
         _ => "unsafe",
     }
 }
@@ -227,10 +231,14 @@ pub fn glob(pat: &str, s: &str) -> bool {
     true
 }
 
-pub fn policy(cfg: &BotConfig, name: &str) -> Policy {
+pub fn policy(cfg: &BotConfig, name: &str, args: &Value) -> Policy {
     let a = &cfg.approval;
     if a.deny.iter().any(|p| glob(p, name)) {
         return Policy::Deny;
+    }
+    // async の質問は待たないので、execute で項目だけ作る
+    if name == "ask_user" && args["mode"] == "async" {
+        return Policy::Allow;
     }
     if name == "propose_soul_edit" || name == "ask_user" {
         return Policy::Ask;
@@ -505,6 +513,14 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             })?;
             ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
             Ok(ToolOutput::text(format!("recorded suggestion {}", item.item_id)))
+        }
+        "ask_user" => {
+            let task = ctx.bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
+            let payload = json!({"question": a["question"], "tool_name": "ask_user", "mode": "async"});
+            let item =
+                ctx.store.with(|db| db.create_item(bot_id, "ask", false, str_arg(a, "title")?, &payload, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref()))?;
+            ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
+            Ok(ToolOutput::text(format!("asked as {}; keep working, the answer arrives later as a message", item.item_id)))
         }
         "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
         "mention" => {
