@@ -47,6 +47,12 @@ const secret2 = crypto.randomUUID();
 const h2 = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret2)));
 const room2 = [...h2.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const hook = "0123456789abcdef0123456789abcdef";
+// 一度もつながったことのない部屋では預からない
+assert((await fetch(`${http}/h/${room2}/${hook}`, { method: "POST", body: "x" })).status === 404, "webhook rejected for an unused room");
+const d1 = new WebSocket(`${base}/d/${room2}`, { headers: { authorization: `Bearer ${secret2}` } } as any);
+await open(d1);
+d1.close();
+await new Promise((ok) => setTimeout(ok, 300));
 let r = await fetch(`${http}/h/${room2}/${hook}`, { method: "POST", body: "held", headers: { "x-github-event": "push", authorization: "Bearer x" } });
 assert(r.status === 202, "webhook held while daemon offline");
 const d2 = new WebSocket(`${base}/d/${room2}`, { headers: { authorization: `Bearer ${secret2}` } } as any);

@@ -84,6 +84,8 @@ export class Room extends DurableObject<Env> {
     const [client, server] = Object.values(new WebSocketPair());
     if (isDaemon) {
       this.ctx.acceptWebSocket(server, ["d"]);
+      // この部屋は使われている。以後、daemon がつながっていない間も Webhook を預かる
+      await this.ctx.storage.put("seen", true);
       // つながっていない間に預かった Webhook を渡す
       const held = await this.ctx.storage.list<Uint8Array>({ prefix: "hook:" });
       for (const [k, v] of held) {
@@ -107,6 +109,8 @@ export class Room extends DurableObject<Env> {
       d.send(frame(0, HOOK, json.buffer as ArrayBuffer));
       return new Response("accepted", { status: 202 });
     }
+    // daemon が一度もつながったことのない部屋では預からない（でたらめな部屋に保存させない）
+    if (!(await this.ctx.storage.get("seen"))) return new Response("not found", { status: 404 });
     const held = await this.ctx.storage.list({ prefix: "hook:" });
     if (held.size >= MAX_HELD_HOOKS) return new Response("too many held webhooks", { status: 429 });
     await this.ctx.storage.put(`hook:${String(Date.now()).padStart(15, "0")}:${crypto.randomUUID()}`, json);
