@@ -940,21 +940,7 @@ impl Daemon {
             }
             TuiToDaemon::SetFocus { bot_id, path } => {
                 known(&bot_id)?;
-                let file = self.home.bot_dir(&bot_id).join("focus");
-                let focus = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-                    Some(p) => {
-                        let f = botness_core::tools::norm_path("/workspace", p);
-                        anyhow::ensure!(f == "/workspace" || f.starts_with("/workspace/"), "`{p}` is outside /workspace");
-                        let host = self.home.workspace(&bot_id).join(f.trim_start_matches("/workspace").trim_start_matches('/'));
-                        anyhow::ensure!(host.is_dir(), "`{f}` is not a directory in {bot_id}'s workspace");
-                        std::fs::write(&file, &f)?;
-                        f
-                    }
-                    None => {
-                        let _ = std::fs::remove_file(&file);
-                        "/workspace".to_string()
-                    }
-                };
+                let focus = self.home.set_focus(&bot_id, path.as_deref())?;
                 let msg = format!(
                     "[botness] The human set your working directory to {focus}. bash runs there by default and relative paths resolve from there."
                 );

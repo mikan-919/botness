@@ -82,6 +82,12 @@ fn builtin(name: &str) -> Option<ToolDef> {
             obj(json!({"from_turn": i, "to_turn": i, "summary": s}), &["from_turn", "to_turn", "summary"]),
         ),
         "read_routine" => def("read_routine", "Read one of your routine files (the list is in your system prompt).", obj(json!({"name": s}), &["name"])),
+        "focus_on" => def(
+            "focus_on",
+            "Make a directory under /workspace your working directory: bash runs there by default, relative paths resolve from there, and the human's workspace panel shows the git repositories there. Use it when you start working in one project.",
+            obj(json!({"path": s}), &["path"]),
+        ),
+        "focus_off" => def("focus_off", "Set your working directory back to /workspace.", obj(json!({}), &[])),
         "write_routine" => def(
             "write_routine",
             "Create or replace your routine file routines/<name>.md, which wakes you on a schedule. content is the whole file: front matter between --- lines with `cron:` (5 fields, local time, required), `mode:` (normal | look_around | memory_upkeep; default normal), `only_on_active_days:` (true skips days you did not work; default false) and `enabled:` (default true), then the body, which is the message you receive when it fires. Empty content deletes the routine.",
@@ -141,6 +147,8 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "update_memory",
             "read_routine",
             "write_routine",
+            "focus_on",
+            "focus_off",
             "condense",
             "propose_soul_edit",
             "ask_user",
@@ -194,7 +202,7 @@ pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
 pub fn replay_policy(name: &str) -> &'static str {
     match name {
         // mention は tool_call_id ごとに一度しか配達されないので、再実行しても重ならない
-        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "subagent" | "expand" | "mention" => "safe",
+        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "focus_on" | "focus_off" | "subagent" | "expand" | "mention" => "safe",
         _ => "unsafe",
     }
 }
@@ -492,6 +500,10 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
                 Ok(t) if crate::config::valid_bot_id(n) => Ok(ToolOutput::text(t)),
                 _ => Ok(ToolOutput::error(format!("no routine `{n}`"))),
             }
+        }
+        "focus_on" | "focus_off" => {
+            let f = ctx.home.set_focus(bot_id, if name == "focus_on" { Some(str_arg(a, "path")?) } else { None })?;
+            Ok(ToolOutput::text(format!("your working directory is now {f}")))
         }
         "write_routine" => {
             let msg = crate::routine::write(ctx.home, bot_id, str_arg(a, "name")?, str_arg(a, "content")?)?;

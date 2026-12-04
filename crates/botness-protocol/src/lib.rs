@@ -342,7 +342,7 @@ pub enum TuiToDaemon {
     GetSharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
     GetWorkspace { bot_id: String },
-    /// /focuson と /focusoff。path は /workspace からの場所。None で /workspace に戻す
+    /// /focuson と /focusoff。path は /workspace からの場所。None で /workspace に戻す（Bot は focus_on / focus_off ツールで変える）
     SetFocus { bot_id: String, path: Option<String> },
     /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
     GetRepoDiff { bot_id: String, repo: String },
