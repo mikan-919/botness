@@ -90,8 +90,8 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "propose_soul_edit" => def("propose_soul_edit", "Propose new content for SOUL.md (your role). A human must approve it.", obj(json!({"content": s, "reason": s}), &["content", "reason"])),
         "ask_user" => def(
             "ask_user",
-            "Ask the human a question. mode sync (default) pauses you until the answer comes back as this tool's result. mode async returns at once so you can keep working; the answer arrives later as a message. Use async when you can make progress without the answer.",
-            obj(json!({"title": s, "question": s, "mode": {"type": "string", "enum": ["sync", "async"]}}), &["title", "question"]),
+            "Ask the human a question. mode sync (default) pauses you until the answer comes back as this tool's result. mode async returns at once so you can keep working; the answer arrives later as a message. Use async when you can make progress without the answer. options lists likely answers the human can pick (radio buttons; checkboxes when multiple is true); the human can always write a free answer as well.",
+            obj(json!({"title": s, "question": s, "mode": {"type": "string", "enum": ["sync", "async"]}, "options": {"type": "array", "items": s}, "multiple": {"type": "boolean"}}), &["title", "question"]),
         ),
         "submit_deliverable" => def(
             "submit_deliverable",
@@ -519,7 +519,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
         }
         "ask_user" => {
             let task = ctx.bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
-            let payload = json!({"question": a["question"], "tool_name": "ask_user", "mode": "async"});
+            let payload = json!({"question": a["question"], "tool_name": "ask_user", "mode": "async", "options": a["options"], "multiple": a["multiple"]});
             let item =
                 ctx.store.with(|db| db.create_item(bot_id, "ask", false, str_arg(a, "title")?, &payload, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref()))?;
             ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });

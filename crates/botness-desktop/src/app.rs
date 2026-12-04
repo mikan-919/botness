@@ -11,6 +11,8 @@ use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt};
+use gpui_component::checkbox::Checkbox;
+use gpui_component::radio::Radio;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::text::{TextView, TextViewStyle};
@@ -155,6 +157,8 @@ pub struct BotnessApp {
     action_input: Entity<InputState>,
     summary_input: Entity<InputState>,
     action: Option<Action>,
+    /// 選択肢つきの質問で選んだもの（item_id → 選択肢の番号）
+    picked: HashMap<String, Vec<usize>>,
     review: Option<Review>,
     /// bot.toml を編集中の Bot と、保存の返事待ちか
     settings: Option<String>,
@@ -575,6 +579,7 @@ impl BotnessApp {
             action_input,
             summary_input,
             action: None,
+            picked: HashMap::new(),
             review: None,
             settings: None,
             saving: false,
@@ -956,10 +961,17 @@ impl BotnessApp {
         let text = self.action_input.read(cx).value().to_string();
         match action {
             Action::Reply(id) => {
-                if text.trim().is_empty() {
+                // 選んだ選択肢を 1 行目に、自由回答をその下に
+                let opts = self.model.items.iter().find(|i| i.item_id == id).map(|i| i.payload_json["options"].clone()).unwrap_or_default();
+                let mut picked = self.picked.get(&id).cloned().unwrap_or_default();
+                picked.sort();
+                let chosen: Vec<&str> = picked.iter().filter_map(|n| opts[*n].as_str()).collect();
+                let message = [chosen.join(", "), text.trim().to_string()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n");
+                if message.is_empty() {
                     return;
                 }
-                self.resolve(id, ItemDecision::Reply { message: text }, cx)
+                self.picked.remove(&id);
+                self.resolve(id, ItemDecision::Reply { message }, cx)
             }
             Action::Deny(id) => self.resolve(id, ItemDecision::Deny { reason: (!text.trim().is_empty()).then_some(text) }, cx),
             Action::Edit(id) => match serde_json::from_str::<Value>(&text) {
@@ -1701,7 +1713,19 @@ impl BotnessApp {
             );
         }
         let Some(ws) = ws else {
-            return card.child(section().child(row("ws-loading".into(), ico(IconName::LoaderCircle, c(pal::FAINT)), muted(t("Loading…").into()), None))).into_any_element();
+            let spin = Icon::new(IconName::LoaderCircle)
+                .size_4()
+                .text_color(c(pal::FAINT))
+                .with_animation("ws-spin", Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))));
+            let loading = h_flex()
+                .h(px(34.))
+                .px_5()
+                .gap_3()
+                .items_center()
+                .text_sm()
+                .child(div().w(px(18.)).flex_none().flex().justify_center().child(spin))
+                .child(muted(t("Loading…").into()));
+            return card.child(section().child(loading)).into_any_element();
         };
 
         // リポジトリごとに 1 節: ブランチ、最新のコミット、コミットしていない変更
@@ -2576,6 +2600,38 @@ impl BotnessApp {
             cx.listener(move |this, _, window, cx| this.start_action(mk(id.clone()), prefill.clone(), window, cx))
         };
         let k = |s: &str| SharedString::from(format!("{s}-{ix}"));
+        // 質問の選択肢。multiple ならチェックボックス、そうでなければラジオボタン。選ぶと自由回答の欄も開く
+        let multiple = p["multiple"].as_bool().unwrap_or(false);
+        let picked = self.picked.get(&id).cloned().unwrap_or_default();
+        let options: Vec<AnyElement> = (i.kind == "ask" && !failed && !is_fuse)
+            .then(|| p["options"].as_array())
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .enumerate()
+            .map(|(n, label)| {
+                let oid = id.clone();
+                let click = cx.listener(move |this, _: &bool, window, cx| {
+                    let sel = this.picked.entry(oid.clone()).or_default();
+                    match sel.iter().position(|x| *x == n) {
+                        Some(at) if multiple => _ = sel.remove(at),
+                        _ if multiple => sel.push(n),
+                        _ => *sel = vec![n],
+                    }
+                    if !matches!(&this.action, Some(Action::Reply(x)) if *x == oid) {
+                        this.start_action(Action::Reply(oid.clone()), String::new(), window, cx);
+                    }
+                    cx.notify();
+                });
+                let (eid, on) = (k(&format!("opt{n}")), picked.contains(&n));
+                if multiple {
+                    Checkbox::new(eid).label(label.to_string()).checked(on).on_click(click).into_any_element()
+                } else {
+                    Radio::new(eid).label(label.to_string()).checked(on).on_click(click).into_any_element()
+                }
+            })
+            .collect();
         let mut actions = h_flex().gap_1().flex_wrap();
         match i.kind.as_str() {
             "approval" => {
@@ -2626,6 +2682,7 @@ impl BotnessApp {
                 let is_code = i.kind == "approval";
                 d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
             })
+            .when(!options.is_empty(), |d| d.child(v_flex().gap_1p5().py_1().children(options)))
             .when(editing, |d| {
                 let label = match &self.action {
                     Some(Action::Deny(_)) => t("Deny"),

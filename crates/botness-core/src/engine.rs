@@ -472,7 +472,7 @@ impl Engine {
         let id = bot.cfg.bot_id.as_str();
         let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
         let (kind, title, payload) = if call.name == "ask_user" {
-            ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name}))
+            ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name, "options": call.arguments["options"], "multiple": call.arguments["multiple"]}))
         } else if call.name == "propose_soul_edit" {
             ("approval", "SOUL.md edit".to_string(), json!({"tool_name": call.name, "args": call.arguments}))
         } else {
