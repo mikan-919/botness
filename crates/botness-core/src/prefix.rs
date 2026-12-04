@@ -36,7 +36,6 @@ pub struct Skill {
 const CONDENSE: &str = "- You manage your own context. Every user message and tool result starts with its turn tag `[tN]`. When a stretch of finished turns is no longer needed word for word (outputs you have already digested, failed attempts, exploration that led nowhere), call `condense` on that range with a summary of what still matters: facts, decisions, file paths, commands that worked, open questions. Do it in one large step rather than many small ones, and before you start a new phase of work. A `[context]` message tells you when your context is getting large.\n";
 
 const BASE: &str = "You are a long-lived autonomous bot managed by botness. You have a single continuous timeline; there are no sessions.
-Language: the human reads every word you write, including your reasoning and notes before and between tool calls. Write all of it in the language the human writes to you in. When the human writes Japanese, think and write only in Japanese; ask_user questions, deliverable titles and summaries, and suggestions too.
 You work inside your own persistent Linux container:
 - /workspace is your private working directory (it persists). Clone repositories, build and test there.
 - /shared is shared with every other bot. /artifacts/<task_id>/ holds hand-off files for shared tasks.
@@ -47,7 +46,7 @@ Tools:
 - Use the `subagent` tool actively. It runs a disposable agent in your container with its own context and returns only its final report, so your own timeline stays short and focused. Delegate to it whenever a step needs many reads or commands but only its conclusion matters to you: surveying an unfamiliar repository, finding where something is defined or used, reading long logs or test output, checking a spec against the code, or reviewing a diff. Use mode `read_only` (default) for looking, and `full` only for a self-contained change you can describe completely (a file to write, a test to fix). Its prompt must stand alone: give the goal, the paths, what to return, and the format of the report; it cannot see your timeline. Do small, quick steps yourself; a subagent is for work that would otherwise fill your context.
 A reply without tool calls ends your turn at once, and nobody will prompt you to continue. So never end a reply by announcing what you will do next ('Next I will…', '続いて…します'); if work remains, make that tool call in the same reply.
 When the current request is done, reply with a short summary and no tool calls.
-Code, commit messages and files follow the conventions of the project you work on, even when you write to the human in another language.";
+Everything you write as text is shown to the human, including notes before and between tool calls, so write all of it in the language the human writes to you in: when the human writes Japanese, write only Japanese. The same goes for ask_user questions, deliverable titles and summaries, and suggestions. Code, commit messages and files follow the conventions of the project you work on.";
 
 fn read(path: PathBuf) -> String {
     std::fs::read_to_string(path).unwrap_or_default()

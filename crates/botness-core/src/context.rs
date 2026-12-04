@@ -18,20 +18,6 @@ pub const COMPACT_RATIO: f64 = 0.9;
 /// この割合を超えるごとに、condense で削るよう Bot に促す
 pub const NUDGE_LEVELS: [f64; 3] = [0.25, 0.5, 0.75];
 pub const CHARS_PER_TOKEN: f64 = 3.5;
-/// 人が最後に日本語で書いていたら、送る配列の末尾（最後の user か tool の結果）に付ける。
-/// システムプロンプトや人の発言の後ろに書いても、ツールを呼ぶ前の独り言が英語になるモデルがいるので、
-/// モデルが次に書くすぐ手前で念を押す。末尾はどのみち新しく読ませる所なので、プロンプトキャッシュは崩れない
-const JA_NOTE: &str = "\n\n（返答も、ツールを呼ぶ前のメモや考えも、すべて日本語で書くこと）";
-
-/// 人（会話、質問への答え、差し戻し）の最後の発言が仮名を含むか
-fn human_writes_japanese(entries: &[Entry]) -> bool {
-    entries
-        .iter()
-        .rev()
-        .find(|e| e.role == "user" && matches!(e.payload["source"].as_str(), None | Some("user" | "answer" | "deliverable_changes")))
-        .and_then(|e| e.payload["text"].as_str())
-        .is_some_and(|t| t.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)))
-}
 
 pub fn stub(seq: u64, reason: SupersedeReason, size: usize) -> String {
     format!("[superseded seq={seq} reason={} ref=read_history({seq}) size={size}B]", reason.as_str())
@@ -123,13 +109,7 @@ pub fn project(entries: &[Entry]) -> Projection {
             _ => msgs.push(Msg::User(format!("[t{}] {}", e.turn, e.payload["text"].as_str().unwrap_or("")))),
         }
     }
-    let mut messages = repair_pairs(msgs);
-    if human_writes_japanese(entries) {
-        match messages.last_mut() {
-            Some(Msg::User(t) | Msg::Tool { content: t, .. }) => t.push_str(JA_NOTE),
-            _ => {}
-        }
-    }
+    let messages = repair_pairs(msgs);
     let chars = messages
         .iter()
         .map(|m| match m {
@@ -327,24 +307,6 @@ mod tests {
     }
     fn file(path: &str, s: usize, t: usize) -> Option<ResourceKey> {
         Some(ResourceKey::File { path: path.into(), start_line: s, end_line: t })
-    }
-
-    #[test]
-    fn japanese_from_the_human_gets_the_language_note() {
-        let last = |entries: &[Entry]| match project(entries).messages.pop() {
-            Some(Msg::User(t) | Msg::Tool { content: t, .. }) => t,
-            _ => String::new(),
-        };
-        let ja = e(1, 1, "user", json!({"text": "プロジェクトを作って", "source": "user"}));
-        let call = e(2, 1, "assistant", json!({"text": "", "tool_calls": [{"id": "c1", "name": "bash", "arguments": {"cmd": "ls"}}]}));
-        let result = e(3, 1, "tool_result", json!({"tool_call_id": "c1", "name": "bash", "content": "ok"}));
-        let note = e(4, 2, "user", json!({"text": "[botness] note", "source": "system"}));
-        let en = e(5, 3, "user", json!({"text": "make a project", "source": "user"}));
-        // 最後の tool の結果に付き、それより前には付かない
-        assert!(last(&[ja.clone(), call, result]).ends_with(JA_NOTE));
-        assert_eq!(project(&[ja.clone(), note.clone()]).messages.iter().filter(|m| matches!(m, Msg::User(t) if t.contains(JA_NOTE))).count(), 1);
-        // 人が最後に英語で書いたら付けない（botness の注記は人の発言に数えない）
-        assert!(!last(&[ja, note, en]).contains(JA_NOTE));
     }
 
     #[test]
