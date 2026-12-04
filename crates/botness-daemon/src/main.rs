@@ -871,7 +871,7 @@ impl Daemon {
             }
             TuiToDaemon::GetWorkspace { bot_id } => {
                 known(&bot_id)?;
-                let root = self.home.workspace(&bot_id);
+                let root = self.home.focus_host(&bot_id);
                 let host_root = root.display().to_string();
                 let repos = tokio::task::spawn_blocking(move || workspace::find_repos(&root).iter().map(|r| workspace::status(&root, r)).collect()).await?;
                 // この Bot が受けた shared task の受け渡し場所（新しい順）
@@ -913,7 +913,8 @@ impl Daemon {
                         }
                     })
                     .collect();
-                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, subagents });
+                let focus = self.home.focus(&bot_id);
+                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, focus, subagents });
             }
             TuiToDaemon::CreatePairLink => {
                 let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
@@ -930,12 +931,35 @@ impl Daemon {
             }
             TuiToDaemon::GetRepoDiff { bot_id, repo } => {
                 known(&bot_id)?;
-                let root = self.home.workspace(&bot_id);
+                let root = self.home.focus_host(&bot_id);
                 // 見つけたリポジトリ以外（.. など）は読まない
                 anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
                 let r = repo.clone();
                 let diff = tokio::task::spawn_blocking(move || workspace::diff(&root, &r)).await?;
                 let _ = tx.send(DaemonToTui::RepoDiff { bot_id, repo, diff });
+            }
+            TuiToDaemon::SetFocus { bot_id, path } => {
+                known(&bot_id)?;
+                let file = self.home.bot_dir(&bot_id).join("focus");
+                let focus = match path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                    Some(p) => {
+                        let f = botness_core::tools::norm_path("/workspace", p);
+                        anyhow::ensure!(f == "/workspace" || f.starts_with("/workspace/"), "`{p}` is outside /workspace");
+                        let host = self.home.workspace(&bot_id).join(f.trim_start_matches("/workspace").trim_start_matches('/'));
+                        anyhow::ensure!(host.is_dir(), "`{f}` is not a directory in {bot_id}'s workspace");
+                        std::fs::write(&file, &f)?;
+                        f
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&file);
+                        "/workspace".to_string()
+                    }
+                };
+                let msg = format!(
+                    "[botness] The human set your working directory to {focus}. bash runs there by default and relative paths resolve from there."
+                );
+                self.store.with(|db| db.push_pending(&bot_id, &format!("focus:{}", chrono::Local::now().timestamp_millis()), "system", &msg))?;
+                self.kick(&bot_id);
             }
             TuiToDaemon::AttachFile { bot_id, request_id, name, data_base64 } => {
                 use base64::Engine as _;

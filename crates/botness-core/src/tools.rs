@@ -49,7 +49,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
     Some(match name {
         "fs_read" => def(
             "fs_read",
-            "Read a text file. Returns `LINE:HASH| content` lines. offset is the 1-indexed first line (default 1), limit the line count (default 2000). Relative paths are under /workspace.",
+            "Read a text file. Returns `LINE:HASH| content` lines. offset is the 1-indexed first line (default 1), limit the line count (default 2000). Relative paths resolve from your working directory (/workspace unless focused elsewhere).",
             obj(json!({"path": s, "offset": i, "limit": i}), &["path"]),
         ),
         "fs_edit" => def(
@@ -68,7 +68,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "fs_write" => def("fs_write", "Create a file or overwrite a whole file.", obj(json!({"path": s, "content": s}), &["path", "content"])),
         "bash" => def(
             "bash",
-            "Run a shell command in your container (cwd defaults to /workspace). Background processes are killed when the command ends.",
+            "Run a shell command in your container (cwd defaults to your working directory, /workspace unless the human focused you elsewhere). Background processes are killed when the command ends.",
             obj(json!({"cmd": s, "cwd": s, "timeout_ms": i}), &["cmd"]),
         ),
         "load_skill" => def("load_skill", "Load the full text of a skill from the catalog in your system prompt.", obj(json!({"name": s}), &["name"])),
@@ -294,8 +294,9 @@ impl ToolOutput {
 }
 
 /// `..` と `.` を字面で畳む。相対パスは /workspace 起点
-pub fn norm_path(p: &str) -> String {
-    let full = if p.starts_with('/') { p.to_string() } else { format!("/workspace/{p}") };
+/// 相対パスは base（focus）から解く
+pub fn norm_path(base: &str, p: &str) -> String {
+    let full = if p.starts_with('/') { p.to_string() } else { format!("{base}/{p}") };
     let mut parts: Vec<&str> = Vec::new();
     for c in full.split('/') {
         match c {
@@ -391,7 +392,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
     let bot_id = ctx.bot.cfg.bot_id.as_str();
     match name {
         "fs_read" => {
-            let path = norm_path(str_arg(a, "path")?);
+            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
             let offset = a["offset"].as_u64().unwrap_or(1).max(1) as usize;
             let limit = a["limit"].as_u64().map_or(READ_LIMIT, |l| l as usize);
             let (body, sha, total) = ctx.bot.runner.fs_read(&path, Some(offset), Some(limit)).await?;
@@ -405,7 +406,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             })
         }
         "fs_edit" | "fs_write" => {
-            let path = norm_path(str_arg(a, "path")?);
+            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
             let sha = if name == "fs_edit" && ctx.bot.opts.edit_mode == EditMode::OldString {
                 old_string_edit(ctx, &path, a).await?
             } else if name == "fs_edit" {
@@ -434,13 +435,15 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let ro = ctx.mode.read_only_bash();
             let host = ctx.host;
             let nested = ctx.nested;
+            let focus = ctx.home.focus(bot_id);
+            let cwd = a["cwd"].as_str().map_or(focus.clone(), |c| norm_path(&focus, c));
             let r = ctx
                 .bot
                 .runner
                 .exec(
                     ctx.exec_id,
                     cmd,
-                    a["cwd"].as_str(),
+                    Some(&cwd),
                     timeout,
                     ro,
                     |_, chunk| {
@@ -718,8 +721,9 @@ mod tests {
         assert!(glob("mcp__github__get_*", "mcp__github__get_issue"));
         assert!(!glob("mcp__github__get_*", "mcp__github__create_issue"));
         assert!(glob("*", "x") && glob("a*c*e", "abcde") && !glob("a*c", "abd"));
-        assert_eq!(norm_path("src/../a/./b.rs"), "/workspace/a/b.rs");
-        assert_eq!(norm_path("/shared/x"), "/shared/x");
+        assert_eq!(norm_path("/workspace", "src/../a/./b.rs"), "/workspace/a/b.rs");
+        assert_eq!(norm_path("/workspace/proj", "src/x"), "/workspace/proj/src/x");
+        assert_eq!(norm_path("/workspace/proj", "/shared/x"), "/shared/x");
         assert_eq!(sh_quote("a'b"), r"'a'\''b'");
         assert!(safe_rel("../x").is_err() && safe_rel("/x").is_err() && safe_rel("a/b").is_ok());
     }

@@ -443,7 +443,7 @@ impl Engine {
                 let exec_id = next_id();
                 let entries = self.store.with(|db| db.entries(id))?;
                 let expected_sha = match name {
-                    "fs_edit" | "fs_write" => args["path"].as_str().and_then(|p| context::latest_sha(&entries, &tools::norm_path(p))),
+                    "fs_edit" | "fs_write" => args["path"].as_str().and_then(|p| context::latest_sha(&entries, &tools::norm_path(&self.home.focus(id), p))),
                     _ => None,
                 };
                 self.store

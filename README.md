@@ -206,7 +206,7 @@ botness-desktop
 | タイムライン | 指示、返答、ツール呼び出しと結果の組。思考は 1 行目だけ表示し、クリックで全文。ツールの出力は 4 行まで表示し、残りはクリックで展開。Supersede された出力と要約済みの部分は短い注記になる。実行中の出力は末尾に流れる |
 | 判断の帯 | 選択中の Bot が人間を待っていると、入力欄の直上に琥珀色の帯で出る。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss |
 | 設定 | Bot の一覧と削除、config.toml の編集、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存） |
-| 入力欄 | Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る |
+| 入力欄 | Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る。`/focuson <場所>` で Bot の作業場所（bash の既定の cwd、相対パスの基点、ワークスペース欄で git リポジトリを探す場所）を `/workspace` の中の別の場所に移し、`/focusoff` で `/workspace` に戻す |
 | diff レビュー | 行をクリックしてその行にコメントし、全体の要約を添えて Request changes で差し戻す |
 
 Linux では Vulkan（GPU 描画の API）を使います。GPU のドライバが無い環境では、Mesa のソフトウェア実装 lavapipe を指定すると CPU で描画できます。WSL2 で動作を確認したときは次の指定を使いました。

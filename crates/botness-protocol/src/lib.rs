@@ -342,6 +342,8 @@ pub enum TuiToDaemon {
     GetSharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
     GetWorkspace { bot_id: String },
+    /// /focuson と /focusoff。path は /workspace からの場所。None で /workspace に戻す
+    SetFocus { bot_id: String, path: Option<String> },
     /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
     GetRepoDiff { bot_id: String, repo: String },
     /// リレー経由のペアリングのリンクを PairLink で返す（1 回限り、PAIR_LINK_TTL_SECS で期限切れ）
@@ -397,13 +399,16 @@ pub enum DaemonToTui {
     /// ワークスペースからの相対パス
     WorkspaceFiles { bot_id: String, paths: Vec<String> },
     Attached { bot_id: String, request_id: String, path: String },
-    /// host_root はホスト側の場所。Bot からは /workspace に見える
+    /// host_root は focus のホスト側の場所
     Workspace {
         bot_id: String,
         host_root: String,
         repos: Vec<RepoStatus>,
         artifacts_root: String,
         artifacts: Vec<ArtifactDir>,
+        /// Bot の作業場所（コンテナ内の絶対パス）。repos はここから探す
+        #[serde(default)]
+        focus: String,
         /// 最近のサブエージェント（新しい順）
         #[serde(default)]
         subagents: Vec<SubagentRun>,

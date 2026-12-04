@@ -57,6 +57,17 @@ impl Home {
     pub fn bot_dir(&self, bot: &str) -> PathBuf {
         self.bots_dir().join(bot)
     }
+    /// 人が /focuson で決めた作業場所（コンテナ内の絶対パス）。無ければ /workspace。
+    /// bash の既定の cwd、相対パスの基点、ワークスペース欄で走査する場所に使う
+    pub fn focus(&self, bot: &str) -> String {
+        std::fs::read_to_string(self.bot_dir(bot).join("focus")).ok().map(|s| s.trim().to_string()).filter(|s| s.starts_with("/workspace")).unwrap_or("/workspace".into())
+    }
+    /// focus をホスト側の場所に直す
+    pub fn focus_host(&self, bot: &str) -> PathBuf {
+        let f = self.focus(bot);
+        let rel = f.trim_start_matches("/workspace").trim_start_matches('/');
+        if rel.is_empty() { self.workspace(bot) } else { self.workspace(bot).join(rel) }
+    }
 
     /// 永続コンテナ名。既定の ~/.botness なら botness-<bot_id>、別の場所なら場所のハッシュを挟んで衝突を避ける
     pub fn container_name(&self, bot: &str) -> String {

@@ -129,6 +129,8 @@ pub struct WsView {
     pub artifacts_root: String,
     pub artifacts: Vec<botness_protocol::ArtifactDir>,
     pub subagents: Vec<botness_protocol::SubagentRun>,
+    /// Bot の作業場所（/focuson で変わる）
+    pub focus: String,
 }
 
 pub struct Mention {
@@ -659,9 +661,10 @@ impl BotnessApp {
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
             Incoming::Notice(s) => self.model.set_status(s),
             Incoming::ChooseDistro(list) => self.model.distros = Some(list),
-            Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts, subagents }) => {
+            Incoming::Event(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts, focus, subagents }) => {
                 if self.model.selected.as_ref() == Some(&bot_id) {
-                    self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts, subagents });
+                    let focus = if focus.is_empty() { "/workspace".into() } else { focus };
+                    self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts, subagents, focus });
                 }
             }
             Incoming::Event(DaemonToTui::SharedTaskDetail { detail }) => {
@@ -760,7 +763,18 @@ impl BotnessApp {
             return;
         }
         self.last_sent = Some((text.clone(), std::time::Instant::now()));
-        if let Some(rest) = text.strip_prefix("/group ") {
+        // /focuson <場所> と /focusoff で Bot の作業場所を変える（大文字小文字は問わない）
+        let (cmd, arg) = text.split_once(' ').map_or((text.as_str(), ""), |(c, a)| (c, a.trim()));
+        let focus = match cmd.to_ascii_lowercase().as_str() {
+            "/focuson" if !arg.is_empty() => Some(Some(arg.to_string())),
+            "/focusoff" => Some(None),
+            _ => None,
+        };
+        if let Some(path) = focus {
+            let Some(bot) = self.model.selected.clone() else { return };
+            self.send(TuiToDaemon::SetFocus { bot_id: bot.clone(), path });
+            self.send(TuiToDaemon::GetWorkspace { bot_id: bot });
+        } else if let Some(rest) = text.strip_prefix("/group ") {
             self.send(TuiToDaemon::PostGroupMessage { request_id: request_id(), content: rest.into() });
         } else if let Some(bot) = self.model.selected.clone() {
             self.send(TuiToDaemon::SendPrompt { bot_id: bot, request_id: request_id(), content: text });
@@ -1657,7 +1671,7 @@ impl BotnessApp {
         let top = v_flex()
             .py_2()
             .child(
-                row("ws-loc".into(), ico(IconName::Bot, c(pal::MUTED)), muted(format!("{} · /workspace", self.model.name_of(bot))), Some(ico(IconName::Folder, c(pal::MUTED)).into_any_element()))
+                row("ws-loc".into(), ico(IconName::Bot, c(pal::MUTED)), muted(format!("{} · {}", self.model.name_of(bot), ws.map_or("/workspace", |w| w.focus.as_str()))), Some(ico(IconName::Folder, c(pal::MUTED)).into_any_element()))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(pal::HOVER)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1930,7 +1944,7 @@ impl BotnessApp {
             .border_color(c(pal::LINE))
             .child(Icon::new(Ico::FileDiff).size_4().text_color(c(pal::MUTED)))
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t("Changes")))
-            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(if repo == "." { "/workspace".to_string() } else { repo.clone() }))
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(if repo == "." { self.ws.as_ref().map_or("/workspace".to_string(), |w| w.focus.clone()) } else { repo.clone() }))
             .child(counts(a, d))
             .child(icon_button("diff-refresh", Icon::new(Ico::Refresh)).on_click(cx.listener(move |this, _, _, cx| {
                 this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
