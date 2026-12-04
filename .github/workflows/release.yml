@@ -1,8 +1,9 @@
 # v* のタグを push すると、Linux 版（botnessd、botness、botness-runner）と Windows 版のデスクトップアプリを
 # ビルドして GitHub Release に置く。
 #
-# Linux 版の botnessd と botness は nix の外（Ubuntu の glibc）でビルドする。nix の中でビルドすると
-# /nix/store の動的リンカを指すので、nix の無い環境で動かないため。runner は musl の静的リンクなのでどちらでもよい。
+# Linux 版は 3 つとも musl の静的リンクでビルドし、glibc の版や NixOS に関係なく動くようにする。
+# nix の外（Ubuntu の musl-tools）でビルドするのは、同梱の SQLite と ring の C のコードを musl でコンパイルするため。
+# Windows 版はこの botnessd と botness-runner を埋め込み、初回の起動時に WSL に置く。
 name: Release
 
 on:
@@ -18,12 +19,13 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-22.04 # 古めの glibc でビルドして、動く環境を広げる
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Install Rust
+      - name: Install Rust and musl-tools
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
           rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
           rustup default stable
       - uses: actions/cache@v4
@@ -35,14 +37,13 @@ jobs:
           key: cargo-release-linux-${{ hashFiles('Cargo.lock') }}
       - name: Build
         run: |
-          cargo build --release --locked -p botness-daemon -p botness-tui
-          cargo build --release --locked -p botness-runner --target x86_64-unknown-linux-musl
+          cargo build --release --locked -p botness-daemon -p botness-tui -p botness-runner --target x86_64-unknown-linux-musl
       - name: Package
         run: |
           dir=botness-x86_64-linux
           mkdir "$dir"
           # runner は botnessd と同じディレクトリに置くと見つかる
-          cp target/release/botnessd target/release/botness target/x86_64-unknown-linux-musl/release/botness-runner README.md "$dir/"
+          cp target/x86_64-unknown-linux-musl/release/{botnessd,botness,botness-runner} README.md "$dir/"
           tar czf "$dir.tar.gz" "$dir"
       - uses: actions/upload-artifact@v4
         with:
@@ -50,6 +51,7 @@ jobs:
           path: botness-x86_64-linux.tar.gz
 
   windows:
+    needs: linux
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -63,8 +65,15 @@ jobs:
             ~/.cache/cargo-xwin
             target
           key: cargo-release-windows-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+      - name: Unpack the Linux binaries to embed
+        run: tar xzf botness-x86_64-linux.tar.gz
       - name: Build botness-desktop.exe
         env:
+          # WSL に置く botnessd と botness-runner を exe に埋め込む（crates/botness-desktop/build.rs）
+          BOTNESS_EMBED_DIR: botness-x86_64-linux
           # cargo-xwin が取得する MSVC の CRT と Windows SDK のライセンスへの同意
           XWIN_ACCEPT_LICENSE: "1"
         run: nix develop .#windows -c cargo xwin build --release --locked -p botness-desktop --target x86_64-pc-windows-msvc
