@@ -172,6 +172,8 @@ pub struct BotnessApp {
     app_config: bool,
     /// 会話の右にワークスペース欄を出している
     ws_open: bool,
+    /// Workspace 欄を閉じた時刻。閉じる動きの間だけ描き続ける
+    ws_closed_at: Option<std::time::Instant>,
     /// 選択中の Bot のワークスペースの状態（最後に受け取ったもの）
     ws: Option<WsView>,
     /// ワークスペース欄の Changes から開いた差分（開いている間はワークスペース欄の代わりに右に出す）
@@ -205,6 +207,8 @@ pub struct BotnessApp {
     toggled: HashMap<String, std::time::Instant>,
     /// 開いている端末（選んでいる Bot のもの）
     term: Option<TermView>,
+    /// 閉じたばかりの端末と閉じた時刻（閉じる動きの間だけ描く）
+    term_closing: Option<(TermView, std::time::Instant)>,
     /// サイドバーで選んでいる Bot の行と、前に選んでいた行・切り替えた時刻（背景を滑らせる）
     sel_ix: Option<usize>,
     sel_from: Option<(Option<usize>, std::time::Instant)>,
@@ -612,6 +616,7 @@ impl BotnessApp {
             global_input,
             app_config: false,
             ws_open: true,
+            ws_closed_at: None,
             ws: None,
             diff_pane: None,
             task_preview: None,
@@ -631,6 +636,7 @@ impl BotnessApp {
             expanded: HashSet::new(),
             toggled: HashMap::new(),
             term: None,
+            term_closing: None,
             sel_ix: None,
             sel_from: None,
             heights: Default::default(),
@@ -1068,6 +1074,7 @@ impl BotnessApp {
         self.send(TuiToDaemon::TermOpen { bot_id: bot_id.clone(), term_id: id.clone(), cols, rows });
         let focus = cx.focus_handle();
         window.focus(&focus);
+        self.term_closing = None;
         self.term = Some(TermView {
             id,
             bot_id,
@@ -1085,8 +1092,10 @@ impl BotnessApp {
         match self.term.take() {
             Some(t) => {
                 if !t.exited {
-                    self.send(TuiToDaemon::TermClose { term_id: t.id });
+                    self.send(TuiToDaemon::TermClose { term_id: t.id.clone() });
                 }
+                // 閉じる動きの間だけ描き続ける
+                self.term_closing = Some((t, std::time::Instant::now()));
                 true
             }
             None => false,
@@ -1776,7 +1785,13 @@ impl BotnessApp {
     fn render_term(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let sel = self.model.selected.clone();
         let mono = cx.theme().mono_font_family.clone();
-        let tv = self.term.as_mut().filter(|tv| Some(&tv.bot_id) == sel.as_ref())?;
+        // 閉じたばかりなら、閉じる動きの間だけ前の端末を描く
+        let closing = if self.term.is_some() { None } else { self.term_closing.as_ref().map(|(_, at)| *at).filter(|at| at.elapsed() < MORPH) };
+        let tv = match closing {
+            None => self.term.as_mut(),
+            Some(_) => self.term_closing.as_mut().map(|(t, _)| t),
+        }
+        .filter(|tv| Some(&tv.bot_id) == sel.as_ref())?;
         // 前のフレームで描いた枠から桁数と行数を出し、変わったら botnessd に伝える
         let b = tv.bounds.get();
         let mut resize = None;
@@ -1858,7 +1873,15 @@ impl BotnessApp {
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             )
             // 開いたときは高さを 0 から伸ばし、会話もそれに合わせて押し上がる（中の端末の大きさは変えない）
-            .with_animation("term-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.h(px((TERM_HEIGHT + WS_MARGIN) * t)).opacity(t))
+            .with_animation(
+                SharedString::from(closing.map_or("term-in".to_string(), |at| format!("term-out-{at:?}"))),
+                Animation::new(MORPH).with_easing(ease_out_quint()),
+                move |d, t| {
+                    // 閉じるときは開くときの逆に縮める
+                    let k = if closing.is_some() { 1. - t } else { t };
+                    d.h(px((TERM_HEIGHT + WS_MARGIN) * k)).opacity(k)
+                },
+            )
                 .into_any_element(),
         )
     }
@@ -1971,6 +1994,8 @@ impl BotnessApp {
         let id = b.bot_id.clone();
         let ws = tool("tb-workspace", Icon::new(IconName::PanelRight), "Workspace", self.ws_open).on_click(cx.listener(move |this, _, _, cx| {
             this.ws_open = !this.ws_open;
+            // 閉じたら少しの間だけ描き続け、幅を 0 まで縮める
+            this.ws_closed_at = (!this.ws_open).then(std::time::Instant::now);
             if this.ws_open {
                 this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
             }
@@ -3534,8 +3559,10 @@ impl Render for BotnessApp {
                     })
                     .children(term);
                 // 会話の右に、選んでいる Bot のワークスペース欄を並べる（窓が狭いときは出さない）
+                let ws_closing = self.ws_closed_at.filter(|at| !self.ws_open && at.elapsed() < MORPH);
+                let ws_w = WS_WIDTH + 2. * WS_MARGIN;
                 let side = sel
-                    .filter(|_| self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
+                    .filter(|_| (self.ws_open || ws_closing.is_some()) && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
                     .map(|bot| match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
                         Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_diff_pane(p, cx)).into_any_element(),
                         // 開いたときは幅を 0 から広げ、会話の列もそれに合わせて縮む。中身は右に寄せて、右から現れるように見せる
@@ -3545,7 +3572,15 @@ impl Render for BotnessApp {
                             .justify_end()
                             .overflow_hidden()
                             .child(div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_ws_panel(&bot, cx)))
-                            .with_animation("ws-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.w(px((WS_WIDTH + 2. * WS_MARGIN) * t)).opacity(t))
+                            .with_animation(
+                                SharedString::from(ws_closing.map_or("ws-in".to_string(), |at| format!("ws-out-{at:?}"))),
+                                Animation::new(MORPH).with_easing(ease_out_quint()),
+                                move |d, t| {
+                                    // 閉じるときは開くときの逆に縮める
+                                    let k = if ws_closing.is_some() { 1. - t } else { t };
+                                    d.w(px(ws_w * k)).opacity(k)
+                                },
+                            )
                             .into_any_element(),
                     });
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
