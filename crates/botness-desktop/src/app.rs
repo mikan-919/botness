@@ -1749,7 +1749,8 @@ impl BotnessApp {
         let (rows, cols) = screen.size();
         let (cr, cc) = screen.cursor_position();
         let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited;
-        let (fg, bg) = (c(pal::TEXT), c(pal::SIDEBAR));
+        let (fg, bg) = (c(pal::TEXT), c(pal::SURFACE));
+        let side = self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW;
         let lines: Vec<AnyElement> = (0..rows)
             .map(|r| {
                 let (text, runs) = crate::term::row(screen, r, cols, (show_cursor && r == cr).then_some(cc), fg, bg);
@@ -1767,13 +1768,17 @@ impl BotnessApp {
                 .id("terminal")
                 .track_focus(&focus)
                 .relative()
-                .w_full()
+                // 右の Workspace 欄と同じカードにし、余白も揃える（欄を出していれば右の余白は欄の側が持つ）
+                .ml(px(WS_MARGIN))
+                .mb(px(WS_MARGIN))
+                .when(!side, |d| d.mr(px(WS_MARGIN)))
+                .rounded(px(14.))
                 .h(px(TERM_HEIGHT))
                 .flex_none()
                 .p(px(TERM_PAD))
                 .overflow_hidden()
                 .bg(bg)
-                .border_t_1()
+                .border_1()
                 .border_color(c(pal::LINE))
                 .font_family(mono)
                 .text_size(px(TERM_FONT))
