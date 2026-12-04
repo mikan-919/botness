@@ -82,6 +82,8 @@ const LIVE_KEEP_LINES: usize = 200;
 const MORPH: Duration = Duration::from_millis(220);
 /// サイドバーの Bot の行の高さ（選んだ行の背景を行の番号から置くので揃える）
 const BOT_ROW: f32 = 32.;
+/// 伸ばしながら出す中身の高さが分からないときの仮の値
+const GROW_GUESS: f32 = 240.;
 /// 端末の文字の大きさ・行の高さ・枠の高さ・内側の余白・遡れる行数
 const TERM_FONT: f32 = 13.;
 const TERM_LINE: f32 = 18.;
@@ -206,6 +208,8 @@ pub struct BotnessApp {
     /// サイドバーで選んでいる Bot の行と、前に選んでいた行・切り替えた時刻（背景を滑らせる）
     sel_ix: Option<usize>,
     sel_from: Option<(Option<usize>, std::time::Instant)>,
+    /// 伸ばしながら出す中身の、前に描いたときの高さ（key ごと）
+    heights: std::rc::Rc<std::cell::RefCell<HashMap<String, f32>>>,
     /// 作業の枠ごとのスクロール状態（キーはまとまりの先頭の seq）
     /// 入力欄の placeholder を合わせた Bot
     placeholder_for: Option<String>,
@@ -629,6 +633,7 @@ impl BotnessApp {
             term: None,
             sel_ix: None,
             sel_from: None,
+            heights: Default::default(),
             placeholder_for: None,
             mention: None,
             last_sent: None,
@@ -1153,17 +1158,30 @@ impl BotnessApp {
         }
     }
 
-    /// 開いた中身。開いた直後は薄い状態から少し下がりながら現れる
+    /// 開いた中身。開いた直後は高さを伸ばしながら現れ、下の行もそれに合わせて動く
     fn appear(&self, key: &str, el: impl IntoElement + 'static) -> AnyElement {
         match self.just_toggled(key) {
-            Some(at) => div()
-                .child(el)
-                .with_animation(SharedString::from(format!("appear-{key}-{at:?}")), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| {
-                    d.opacity(t).mt(px(-6. * (1. - t)))
-                })
-                .into_any_element(),
+            Some(at) => self.grow(SharedString::from(format!("appear-{key}-{at:?}")), key, el),
             None => el.into_any_element(),
         }
+    }
+
+    /// 高さを 0 から中身の高さまで伸ばしながら出す（周りの要素も一緒に動く）。
+    /// 中身の高さは描くたびに key で覚え、伸ばしている間は覚えた高さを目標にする（初めてのときは仮の高さから 1 フレームで直る）
+    fn grow(&self, id: SharedString, key: &str, el: impl IntoElement + 'static) -> AnyElement {
+        let h = self.heights.borrow().get(key).copied().unwrap_or(GROW_GUESS);
+        let (cache, k) = (self.heights.clone(), key.to_string());
+        let inner = div()
+            .flex_none()
+            .relative()
+            .child(el)
+            .child(canvas(move |b, _, _| _ = cache.borrow_mut().insert(k, f32::from(b.size.height)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+        div()
+            .flex_none()
+            .overflow_hidden()
+            .child(inner)
+            .with_animation(id, Animation::new(MORPH).with_easing(ease_out_quint()), move |d, t| d.max_h(px(h * t)).opacity(t))
+            .into_any_element()
     }
 
     // ------------------------------------------------------------------
@@ -1792,6 +1810,7 @@ impl BotnessApp {
         }
         let click_focus = focus.clone();
         Some(
+            div().flex_none().overflow_hidden().child(
             div()
                 .id("terminal")
                 .track_focus(&focus)
@@ -1837,8 +1856,9 @@ impl BotnessApp {
                 .children(lines)
                 .when(exited, |d| d.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                // 開いたときは下からせり上がる
-                .with_animation("term-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t).top(px(24. * (1. - t))))
+            )
+            // 開いたときは高さを 0 から伸ばし、会話もそれに合わせて押し上がる（中の端末の大きさは変えない）
+            .with_animation("term-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.h(px((TERM_HEIGHT + WS_MARGIN) * t)).opacity(t))
                 .into_any_element(),
         )
     }
@@ -1856,7 +1876,8 @@ impl BotnessApp {
                 .text_sm()
                 .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(source_label(&m.source)))
                 .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(line))
-                .with_animation(("queue", m.msg_id as usize), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t))
+                .overflow_hidden()
+                .with_animation(("queue", m.msg_id as usize), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t).h(px(28. * t)))
         });
         Some(
             div()
@@ -2986,7 +3007,7 @@ impl BotnessApp {
         }
         actions = actions.child(button(k("dismiss"), t("Dismiss"), Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
 
-        v_flex()
+        let card = v_flex()
             .when(in_panel, |d| d.mx_3().mb_2())
             .when(!in_panel, |d| d.ml(px(32. + GUTTER)).mr_8().mb_3())
             .p_4()
@@ -3048,11 +3069,9 @@ impl BotnessApp {
                 )
             })
             .when(!editing, |d| d.child(actions))
-            // 現れるときは薄い状態から少し上がりながら
-            .with_animation(SharedString::from(format!("card-{id}-{in_panel}")), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| {
-                d.opacity(t).mt(px(6. * (1. - t)))
-            })
-            .into_any_element()
+            .into_any_element();
+        // 現れるときは高さを伸ばしながら（上の会話もそれに合わせて押し上がる）
+        self.grow(SharedString::from(format!("card-{id}-{in_panel}")), &format!("card-{id}-{in_panel}"), card)
     }
 
     /// 最初の設定画面で、選んだプロバイダのモデル一覧を daemon に頼む。API キー（custom は URL も）が無ければ頼まない
@@ -3400,6 +3419,11 @@ impl BotnessApp {
 impl Render for BotnessApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 自動で選ばれた場合も含め、入力欄の placeholder を選択中の Bot に合わせる
+        // 開閉の途中は会話の行の高さが毎フレーム変わる。一覧は行の高さを覚えて描くので、その間は測り直させる
+        if self.toggled.values().any(|t| t.elapsed() < MORPH + Duration::from_millis(60)) {
+            let n = self.rows.len();
+            self.list.splice(0..n, n);
+        }
         if self.placeholder_for != self.model.selected {
             self.placeholder_for = self.model.selected.clone();
             let text = match &self.placeholder_for {
@@ -3514,15 +3538,14 @@ impl Render for BotnessApp {
                     .filter(|_| self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
                     .map(|bot| match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
                         Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_diff_pane(p, cx)).into_any_element(),
-                        // 開いたときは右から滑り込む
-                        None => div()
-                            .w(px(WS_WIDTH + 2. * WS_MARGIN))
+                        // 開いたときは幅を 0 から広げ、会話の列もそれに合わせて縮む。中身は右に寄せて、右から現れるように見せる
+                        None => h_flex()
                             .h_full()
                             .flex_none()
-                            .p(px(WS_MARGIN))
-                            .pt(px(SIDE_TOP))
-                            .child(self.render_ws_panel(&bot, cx))
-                            .with_animation("ws-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t).relative().left(px(32. * (1. - t))))
+                            .justify_end()
+                            .overflow_hidden()
+                            .child(div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_ws_panel(&bot, cx)))
+                            .with_animation("ws-in", Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.w(px((WS_WIDTH + 2. * WS_MARGIN) * t)).opacity(t))
                             .into_any_element(),
                     });
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
