@@ -11,6 +11,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{Icon, IconName};
 use crate::assets::Ico;
@@ -185,6 +186,8 @@ pub struct BotnessApp {
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
+    /// Bot が 1 つも無いときに出す最初の設定画面
+    setup: Setup,
     /// 出力を全部見せているツール呼び出し（tool_call_id）、開いている思考や要約
     expanded: HashSet<String>,
     /// 作業の枠ごとのスクロール状態（キーはまとまりの先頭の seq）
@@ -199,6 +202,32 @@ enum Kind {
     Primary,
     Quiet,
     Danger,
+}
+
+/// 最初の設定画面で選べるプロバイダ（TuiToDaemon::Setup の provider、表示名、最初に入れておくモデル）
+const SETUP_PROVIDERS: &[(&str, &str, &str)] =
+    &[("anthropic", "Anthropic", "claude-sonnet-5-5"), ("openai", "OpenAI", "gpt-5"), ("gemini", "Gemini", ""), ("custom", "OpenAI compatible", "")];
+
+struct Setup {
+    provider: &'static str,
+    model: Entity<InputState>,
+    key: Entity<InputState>,
+    /// custom のときだけ使う
+    url: Entity<InputState>,
+    /// 画面に出す名前と、bot_id
+    name: Entity<InputState>,
+    bot: Entity<InputState>,
+    /// 打ち終わりを待ってからモデル一覧を頼むための連番
+    typed: u64,
+    /// 最後に頼んだモデル一覧（request_id と、そのときのプロバイダ・URL・キー）。違う返事は捨てる
+    models_req: Option<(String, String)>,
+    /// プロバイダのモデル一覧。取れたら Model の欄を選択式にする（選んだ値は model に入れる）
+    models: Option<Entity<SelectState<SearchableVec<String>>>>,
+    /// 一覧を取得中か、取れなかった理由（そのときは model に手で入れてもらう）
+    models_note: Option<String>,
+    models_sub: Option<Subscription>,
+    /// 返事待ち
+    busy: bool,
 }
 
 /// 文字だけの控えめなボタン。主操作だけ琥珀で塗る
@@ -434,7 +463,24 @@ impl BotnessApp {
         let form_inputs = settings::fields().map(|f| cx.new(|cx| InputState::new(window, cx).placeholder(f.hint))).collect();
         let form_vals = settings::fields().map(|_| String::new()).collect();
         let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder("bot id (a-z 0-9 _ -)"));
+        let setup = Setup {
+            provider: SETUP_PROVIDERS[0].0,
+            model: cx.new(|cx| InputState::new(window, cx).default_value(SETUP_PROVIDERS[0].2)),
+            key: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            url: cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com/v1")),
+            name: cx.new(|cx| InputState::new(window, cx).default_value("Assistant")),
+            bot: cx.new(|cx| InputState::new(window, cx).default_value("assistant")),
+            typed: 0,
+            models_req: None,
+            models: None,
+            models_note: None,
+            models_sub: None,
+            busy: false,
+        };
         let subs = vec![
+            // API キーや URL を打ち終えたら、モデルの一覧を取りに行く
+            cx.subscribe_in(&setup.key, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
+            cx.subscribe_in(&setup.url, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.send_prompt(window, cx),
                 InputEvent::Change => this.update_mention(cx),
@@ -533,6 +579,7 @@ impl BotnessApp {
             confirm_delete: None,
             creating: None,
             new_bot_input,
+            setup,
             expanded: HashSet::new(),
             steps_scroll: HashMap::new(),
             placeholder_for: None,
@@ -571,10 +618,19 @@ impl BotnessApp {
                 }
                 self.global_input.update(cx, |s, cx| s.set_value(toml, window, cx));
             }
-            Incoming::Event(ev @ DaemonToTui::Error { .. }) if self.saving || self.creating.is_some() => {
+            Incoming::Event(DaemonToTui::Models { request_id, models, error }) => {
+                if self.setup.models_req.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                    match error {
+                        Some(e) => self.setup.models_note = Some(format!("Couldn't list models ({e}). Check the API key, or type the model id.")),
+                        None => self.show_models(models, window, cx),
+                    }
+                }
+            }
+            Incoming::Event(ev @ DaemonToTui::Error { .. }) if self.saving || self.creating.is_some() || self.setup.busy => {
                 // 保存や作成に失敗した。編集中の内容はそのまま残す
                 self.saving = false;
                 self.creating = None;
+                self.setup.busy = false;
                 for m in self.model.apply(ev) {
                     self.send(m);
                 }
@@ -1344,10 +1400,75 @@ impl BotnessApp {
         )
     }
 
+    /// Bot が 1 つも無いとき、プロバイダと API キーを入れて最初の Bot を作る
+    fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !(self.model.conn == Conn::Connected && self.model.bots.is_empty() && self.model.distros.is_none()) {
+            return None;
+        }
+        let s = &self.setup;
+        let row = |label: &'static str, control: AnyElement| {
+            h_flex().gap_6().items_center().child(div().w(px(140.)).flex_none().text_sm().child(label)).child(div().flex_1().min_w_0().child(control))
+        };
+        let providers = h_flex().gap_1().flex_wrap().children(SETUP_PROVIDERS.iter().map(|&(id, label, model)| {
+            button(SharedString::from(format!("setup-{id}")), label, Kind::Quiet).when(s.provider == id, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.setup.provider = id;
+                    this.setup.model.update(cx, |m, cx| m.set_value(model, window, cx));
+                    this.fetch_models(window, cx);
+                },
+            ))
+        }));
+        let submit = button("setup-submit", if s.busy { "Setting up…" } else { "Create bot" }, Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
+            if this.setup.busy {
+                return;
+            }
+            let v = |e: &Entity<InputState>, cx: &mut Context<Self>| e.read(cx).value().trim().to_string();
+            let msg = TuiToDaemon::Setup {
+                provider: this.setup.provider.into(),
+                base_url: Some(v(&this.setup.url, cx)).filter(|_| this.setup.provider == "custom"),
+                model_id: v(&this.setup.model, cx),
+                api_key: v(&this.setup.key, cx),
+                bot_id: v(&this.setup.bot, cx),
+                name: v(&this.setup.name, cx),
+            };
+            this.send(msg);
+            this.setup.busy = true;
+            cx.notify();
+        }));
+        Some(
+            v_flex()
+                .px_8()
+                .pl(px(32. + GUTTER))
+                .gap_4()
+                .max_w(px(640. + 32. + GUTTER))
+                .child(div().text_color(c(pal::TEXT)).child("Set up your first bot"))
+                .child(div().text_sm().text_color(c(pal::MUTED)).child(
+                    "Pick the model provider and paste its API key. The key is saved to ~/.botness/.env on the machine running botnessd, \
+                     and the provider becomes the default for every bot in config.toml.",
+                ))
+                .child(row("Provider", providers.into_any_element()))
+                .when(s.provider == "custom", |d| d.child(row("Base URL", Input::new(&s.url).into_any_element())))
+                .child(row("API key", Input::new(&s.key).into_any_element()))
+                .child(row(
+                    "Model",
+                    match &s.models {
+                        Some(sel) => Select::new(sel).placeholder("Pick a model").search_placeholder("Search models").into_any_element(),
+                        None => Input::new(&s.model).into_any_element(),
+                    },
+                ))
+                .children(s.models_note.clone().map(|n| div().pl(px(140. + 24.)).text_xs().text_color(c(pal::FAINT)).child(n)))
+                .child(row("Name", Input::new(&s.name).into_any_element()))
+                .child(row("Bot id", Input::new(&s.bot).into_any_element()))
+                .child(div().pl(px(140. + 24.)).text_xs().text_color(c(pal::FAINT)).child("The id names its folders and is used to @mention it: a-z, 0-9, _ and -. The name is what you see."))
+                .child(h_flex().child(div().flex_1()).child(submit))
+                .into_any_element(),
+        )
+    }
+
     fn render_header(&self) -> impl IntoElement {
         let Some(b) = self.model.selected_bot().cloned() else {
             let msg = match self.model.conn {
-                Conn::Connected if self.model.bots.is_empty() => "No bots yet. Press + New bot on the left to add one.",
+                Conn::Connected if self.model.bots.is_empty() => "Welcome to botness.",
                 Conn::Connected => "Pick a bot on the left to see what it is doing.",
                 _ => "Waiting for botnessd. Start it with `botnessd` and this window connects on its own.",
             };
@@ -2469,6 +2590,67 @@ impl BotnessApp {
             .into_any_element()
     }
 
+    /// 最初の設定画面で、選んだプロバイダのモデル一覧を daemon に頼む。API キー（custom は URL も）が無ければ頼まない
+    fn fetch_models(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let s = &mut self.setup;
+        let key = s.key.read(cx).value().trim().to_string();
+        let url = s.url.read(cx).value().trim().to_string();
+        let custom = s.provider == "custom";
+        let what = format!("{}\n{}\n{key}", s.provider, if custom { url.as_str() } else { "" });
+        if s.models_req.as_ref().is_some_and(|(_, w)| *w == what) {
+            return; // 同じ条件で頼んだばかり
+        }
+        s.models = None;
+        s.models_sub = None;
+        s.models_note = None;
+        s.models_req = None;
+        if key.is_empty() || (custom && url.is_empty()) {
+            cx.notify();
+            return;
+        }
+        let id = request_id();
+        let msg = TuiToDaemon::ListModels { request_id: id.clone(), provider: s.provider.into(), base_url: Some(url).filter(|_| custom), api_key: key };
+        s.models_req = Some((id, what));
+        s.models_note = Some("Loading models…".into());
+        self.send(msg);
+        cx.notify();
+    }
+
+    /// API キーや URL の欄が変わったら、打つのが 0.6 秒止まってからモデル一覧を頼む
+    fn typed_setup(&mut self, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(ev, InputEvent::Change) {
+            return;
+        }
+        self.setup.typed += 1;
+        let n = self.setup.typed;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(600)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.setup.typed == n {
+                    this.fetch_models(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 取れたモデル一覧を選択式の欄にする。今の Model の値が一覧にあれば、それを選んでおく
+    fn show_models(&mut self, models: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup.models_note = None;
+        if models.is_empty() {
+            self.setup.models_note = Some("The provider returned no models. Type the model id.".into());
+            return;
+        }
+        let cur = self.setup.model.read(cx).value().to_string();
+        let ix = models.iter().position(|m| *m == cur);
+        let sel = cx.new(|cx| SelectState::new(SearchableVec::new(models), ix.map(|i| gpui_component::IndexPath::default().row(i)), window, cx).searchable(true));
+        self.setup.models_sub = Some(cx.subscribe_in(&sel, window, |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+            let SelectEvent::Confirm(Some(v)) = ev else { return };
+            this.setup.model.update(cx, |m, cx| m.set_value(v.clone(), window, cx));
+        }));
+        self.setup.models = Some(sel);
+    }
+
     /// 空のまま Enter で入力をやめる。id の検査は daemon に任せる
     fn create_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.new_bot_input.read(cx).value().trim().to_string();
@@ -2782,6 +2964,7 @@ impl Render for BotnessApp {
                     .size_full()
                     .child(self.render_header())
                     .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx)))
+                    .when(sel.is_none(), |d| d.children(self.render_setup(cx)))
                     .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
                     .children(self.render_activity().map(centered))
                     .child(centered(v_flex().children(decisions)))

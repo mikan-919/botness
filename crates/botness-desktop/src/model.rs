@@ -277,7 +277,7 @@ impl Model {
             DaemonToTui::Error { message, .. } => self.set_status(format!("botnessd reported an error: {message}")),
             DaemonToTui::DevicePaired { device } => self.set_status(format!("paired a new device: {}", device.name)),
             DaemonToTui::DaemonInfo { host_name } => self.daemon_host = Some(host_name),
-            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } => {}
+            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::Models { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::GlobalConfig { .. }

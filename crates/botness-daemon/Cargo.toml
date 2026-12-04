@@ -17,3 +17,7 @@ anyhow = "1"
 chrono = "0.4"
 base64 = "0.22"
 botness-relay = { path = "../botness-relay" }
+toml_edit = "0.22"
+
+[dev-dependencies]
+toml = "1"

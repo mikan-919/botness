@@ -231,6 +231,8 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
 
 起動した daemon はアプリと一緒に止まります（Windows の Job Object に入れています）。アプリを閉じている間も Bot を動かしたい場合は、WSL で `botnessd` を自分で起動しておいてください。アプリはそれにつなぎます。選び直すときは `%APPDATA%\botness\wsl_distro` を消してください。環境変数 `BOTNESS_WSL_DISTRO` を指定すると、そちらが優先されます。
 
+Bot が 1 つも無いと、アプリは最初の設定画面を出します。プロバイダ（Anthropic、OpenAI、Gemini、OpenAI 互換）と API キーを入れると、daemon がプロバイダのモデル一覧 API を呼び、モデルを一覧から選べるようになります（取れなければ手で入力）。Bot の名前と id を入れて Create bot を押すと、daemon が API キーを `~/.botness/.env`（0600）に、プロバイダを `config.toml` の `[providers.*]` と `[defaults]` に書き、Bot を作って起動します。
+
 自分で daemon を起動する場合の手順は次のとおりです。
 
 1. WSL 側の `~/.botness/config.toml` に待ち受けアドレスを追加して、`botnessd` を起動し直します。

@@ -2,6 +2,7 @@
 
 mod attach;
 mod relay;
+mod setup;
 mod workspace;
 
 use anyhow::{bail, Context, Result};
@@ -979,23 +980,75 @@ impl Daemon {
                 self.emit(self.snapshot());
             }
             TuiToDaemon::CreateBot { bot_id } => {
-                anyhow::ensure!(config::valid_bot_id(&bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");
-                let dir = self.home.bot_dir(&bot_id);
-                anyhow::ensure!(!dir.exists(), "bot `{bot_id}` already exists");
-                std::fs::create_dir_all(&dir)?;
-                let toml = format!("name = \"{bot_id}\"\n");
-                std::fs::write(dir.join("bot.toml"), &toml)?;
-                if let Err(e) = self.register(&bot_id, false).await {
-                    let _ = std::fs::remove_dir_all(&dir);
-                    return Err(e);
-                }
-                self.emit(self.snapshot());
+                let toml = self.create_bot(&bot_id, &bot_id, false).await?;
                 // 要求元には Bot 一覧を BotConfig より先に届ける（broadcast 経由だと順序が保証されない）
                 let _ = tx.send(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
             }
+            TuiToDaemon::ListModels { request_id, provider, base_url, api_key } => {
+                let (_, kind, key_env) = setup::provider(&provider)?;
+                let p = config::Provider {
+                    kind: kind.into(),
+                    base_url: base_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
+                    api_key_env: Some(key_env.into()),
+                    tool_history_as_text: false,
+                    max_tokens: None,
+                    requests_per_minute: None,
+                };
+                let llm = Llm::from_provider(&p, &HashMap::from([(key_env.to_string(), api_key.trim().to_string())]));
+                // 返事に数秒かかるので、ほかの要求を待たせない
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(match llm.list_models().await {
+                        Ok(models) => DaemonToTui::Models { request_id, models, error: None },
+                        Err(e) => DaemonToTui::Models { request_id, models: vec![], error: Some(format!("{e:#}")) },
+                    });
+                });
+            }
+            TuiToDaemon::Setup { provider, base_url, model_id, api_key, bot_id, name } => {
+                let (pname, kind, key_env) = setup::provider(&provider)?;
+                let (model_id, api_key) = (model_id.trim(), api_key.trim());
+                let base_url = base_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+                anyhow::ensure!(!model_id.is_empty(), "enter a model");
+                anyhow::ensure!(provider != "custom" || base_url.is_some(), "enter the base URL of the API");
+                anyhow::ensure!(config::valid_bot_id(&bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");
+                anyhow::ensure!(!self.home.bot_dir(&bot_id).exists(), "bot `{bot_id}` already exists");
+                let path = self.home.config_toml();
+                let toml = setup::config_toml(&std::fs::read_to_string(&path).unwrap_or_default(), pname, kind, base_url, key_env, model_id)?;
+                let env = setup::env_file(&std::fs::read_to_string(self.home.env_file()).unwrap_or_default(), key_env, api_key)?;
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(self.home.env_file())?;
+                    std::io::Write::write_all(&mut f, env.as_bytes())?;
+                }
+                std::fs::write(&path, toml)?;
+                for id in self.home.list_bots() {
+                    self.reload(&id).await?;
+                }
+                let name = name.trim();
+                self.create_bot(&bot_id, if name.is_empty() { &bot_id } else { name }, true).await?;
+                let _ = tx.send(self.snapshot());
+            }
         }
         Ok(())
+    }
+
+    /// bots/<bot_id>/bot.toml（name だけ）を作って登録し、その中身を返す
+    async fn create_bot(self: &Arc<Self>, bot_id: &str, name: &str, autostart: bool) -> Result<String> {
+        anyhow::ensure!(config::valid_bot_id(bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");
+        let dir = self.home.bot_dir(bot_id);
+        anyhow::ensure!(!dir.exists(), "bot `{bot_id}` already exists");
+        std::fs::create_dir_all(&dir)?;
+        let mut doc = toml_edit::DocumentMut::new();
+        doc["name"] = toml_edit::value(name);
+        let toml = doc.to_string();
+        std::fs::write(dir.join("bot.toml"), &toml)?;
+        if let Err(e) = self.register(bot_id, autostart).await {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        self.emit(self.snapshot());
+        Ok(toml)
     }
 }
 
