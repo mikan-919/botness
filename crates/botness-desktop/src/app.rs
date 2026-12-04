@@ -389,6 +389,12 @@ fn note_summary(text: &str) -> &str {
     }
 }
 
+/// 会話の左に出す時刻（ローカル時刻の分:秒）。created_at はミリ秒
+fn clock(ms: i64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%M:%S").to_string()).unwrap_or_default()
+}
+
 fn source_label(source: &str) -> &'static str {
     match source {
         "mention" => t("Mention"),
@@ -2279,14 +2285,14 @@ impl BotnessApp {
     }
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
-    fn turn(seq: Option<u64>, who: impl IntoElement, body: impl IntoElement) -> Div {
+    fn turn(at: Option<i64>, who: impl IntoElement, body: impl IntoElement) -> Div {
         h_flex()
             .items_start()
             .px_8()
             .py_2p5()
-            .gap_4()
+            .gap_3()
             .child(
-                div().w(px(28.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().child(seq.map(|s| s.to_string()).unwrap_or_default()),
+                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
             )
             .child(v_flex().flex_1().min_w_0().gap_1().child(who).child(body))
     }
@@ -2433,7 +2439,7 @@ impl BotnessApp {
                         div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(md(format!("md-ans-{}", e.seq), a, window, cx));
                     let who = div().text_xs().text_color(c(pal::MUTED)).child(source_label(source));
                     let q = (!q.is_empty()).then(|| div().text_sm().text_color(c(pal::MUTED)).child(q.to_string()));
-                    return Self::turn(Some(e.seq), who, v_flex().gap_2().children(ctx_row).children(q).child(bubble)).into_any_element();
+                    return Self::turn(Some(e.created_at), who, v_flex().gap_2().children(ctx_row).children(q).child(bubble)).into_any_element();
                 }
                 if matches!(source, "user" | "deliverable_changes") {
                     // 人の発言は枠付きの吹き出しにして、Bot や botness の文と見分けられるようにする
@@ -2441,7 +2447,7 @@ impl BotnessApp {
                         div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx))
                     });
                     let who = div().text_xs().text_color(c(pal::MUTED)).child(source_label(source));
-                    return Self::turn(Some(e.seq), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
+                    return Self::turn(Some(e.created_at), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
                 }
                 // Bot への依頼や botness の注記は、小さく畳んだ 1 行にする（開くと全文）
                 let preview = if source == "system" {
@@ -2450,21 +2456,21 @@ impl BotnessApp {
                     body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
                 };
                 let main = self.system_row(format!("sys-{}", e.seq), source_label(source), &preview, &body, cx);
-                Self::compact(Some(e.seq), v_flex().children(ctx_row).child(main)).into_any_element()
+                Self::compact(Some(e.created_at), v_flex().children(ctx_row).child(main)).into_any_element()
             }
             _ => div().into_any_element(),
         }
     }
 
     /// 番号の列だけ揃えた、見出しの無い詰めた行
-    fn compact(seq: Option<u64>, body: impl IntoElement) -> Div {
+    fn compact(at: Option<i64>, body: impl IntoElement) -> Div {
         h_flex()
             .items_start()
             .px_8()
             .py_1()
-            .gap_4()
+            .gap_3()
             .child(
-                div().w(px(28.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().child(seq.map(|s| s.to_string()).unwrap_or_default()),
+                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
             )
             .child(div().flex_1().min_w_0().child(body))
     }
@@ -2545,7 +2551,7 @@ impl BotnessApp {
         let steps = (!items.is_empty()).then(|| self.steps_box(key, last, size, items, window, cx));
         let answer = answer.map(|t| div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &t, window, cx)));
         let body = v_flex().gap_1().children(steps).children(answer);
-        Self::turn(seqs.first().copied(), self.bot_label(&bot), body).into_any_element()
+        Self::turn(seqs.first().and_then(|s| self.model.entry(*s)).map(|e| e.created_at), self.bot_label(&bot), body).into_any_element()
     }
 
     /// 上下がぼやける、高さに上限のある枠。中身の量（size）が変わったら一番下へ毎フレーム少しずつ近づける（LERP）。

@@ -863,6 +863,7 @@ dependencies = [
  "base64 0.22.1",
  "botness-client",
  "botness-protocol",
+ "chrono",
  "env_logger",
  "futures",
  "gpui",
