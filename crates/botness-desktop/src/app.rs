@@ -488,6 +488,11 @@ fn clock(ms: i64) -> String {
     chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%M:%S").to_string()).unwrap_or_default()
 }
 
+/// 前に保存した画面の状態（設定の値）
+fn saved(name: &str) -> Option<String> {
+    botness_client::setting(name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 /// 出来事の時刻。今日なら時:分、それより前なら月/日
 fn clock_hm(ms: i64) -> String {
     use chrono::TimeZone;
@@ -727,7 +732,8 @@ impl BotnessApp {
         })
         .detach();
         BotnessApp {
-            model: Model::new(),
+            // 前に開いていた Bot（一覧に残っていれば、接続したときにそのまま選ぶ）
+            model: Model { selected: saved("selected_bot"), ..Model::new() },
             cmd,
             distro_tx,
             list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
@@ -743,10 +749,10 @@ impl BotnessApp {
             settings_input,
             global_input,
             app_config: false,
-            ws_open: true,
+            ws_open: saved("ws_open").map_or(true, |s| s != "false"),
             ws_closed_at: None,
-            ws_width: DIFF_WIDTH,
-            term_height: TERM_HEIGHT,
+            ws_width: saved("panel_width").and_then(|s| s.parse().ok()).unwrap_or(DIFF_WIDTH),
+            term_height: saved("term_height").and_then(|s| s.parse().ok()).unwrap_or(TERM_HEIGHT),
             drag: None,
             ws: None,
             diff_pane: None,
@@ -953,6 +959,7 @@ impl BotnessApp {
     }
 
     fn select_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = botness_client::save_setting("selected_bot", &id);
         // 別の Bot に移ったら、前の Bot の端末は閉じる
         if self.term.as_ref().is_some_and(|t| t.bot_id != id) {
             self.close_term();
@@ -1323,6 +1330,7 @@ impl BotnessApp {
     /// Workspace のカードを開け閉めする（閉じたら少しの間だけ描き続け、消えていく動きを見せる）
     fn toggle_ws(&mut self, cx: &mut Context<Self>) {
         self.ws_open = !self.ws_open;
+        let _ = botness_client::save_setting("ws_open", if self.ws_open { "true" } else { "false" });
         self.ws_closed_at = (!self.ws_open).then(std::time::Instant::now);
         if self.ws_open {
             if let Some(id) = self.model.selected.clone() {
@@ -4266,7 +4274,13 @@ impl Render for BotnessApp {
                 }
                 cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
+                // ドラッグで変えた大きさは、次に開いたときも使う
+                if this.drag.take().is_some() {
+                    let _ = botness_client::save_setting("panel_width", &this.ws_width.to_string());
+                    let _ = botness_client::save_setting("term_height", &this.term_height.to_string());
+                }
+            }))
             .children(preview)
             .children(self.palette_open.then(|| self.render_palette(cx)))
             // キーボードの操作（割り当ては keys.rs）

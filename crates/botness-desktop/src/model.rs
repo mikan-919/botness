@@ -230,6 +230,9 @@ impl Model {
                     if let Some(first) = self.bots.first().map(|b| b.bot_id.clone()) {
                         out.extend(self.select(&first));
                     }
+                } else if let Some(sel) = self.selected.clone().filter(|s| !self.timelines.contains_key(s)) {
+                    // 前回開いていた Bot を、起動して初めてつながったときに開き直す
+                    out.extend(self.select(&sel));
                 }
             }
             DaemonToTui::BotTimeline { bot_id, entries } => {
@@ -485,6 +488,14 @@ mod tests {
     }
     fn entry(seq: u64, role: &str, payload: serde_json::Value) -> TimelineEntry {
         TimelineEntry { seq, turn: 1, role: role.into(), payload, lifecycle: json!("Active"), created_at: 0 }
+    }
+
+    #[test]
+    fn snapshot_reopens_the_bot_selected_last_time() {
+        let mut m = Model { selected: Some("b".into()), ..Model::new() };
+        let out = m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] });
+        assert!(out.iter().any(|o| matches!(o, TuiToDaemon::GetBotTimeline { bot_id, .. } if bot_id == "b")), "{out:?}");
+        assert_eq!(m.selected.as_deref(), Some("b"));
     }
 
     #[test]
