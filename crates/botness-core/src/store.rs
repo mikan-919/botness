@@ -741,6 +741,16 @@ impl Db<'_> {
         Ok(v)
     }
 
+    /// サブエージェントの実行の記録（親の Bot、transcript_json）
+    pub fn subagent_transcript(&self, run_id: &str) -> Result<Option<(String, Value)>> {
+        Ok(self
+            .0
+            .query_row("SELECT parent_bot_id, transcript_json FROM subagent_runs WHERE run_id = ?1", [run_id], |r| {
+                Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or(Value::Null)))
+            })
+            .optional()?)
+    }
+
     pub fn save_subagent_run(&self, run_id: &str, parent: &str, owner: &str, status: &str, transcript: &Value, summary: Option<&str>) -> Result<()> {
         self.0.execute(
             "INSERT INTO subagent_runs (run_id, parent_bot_id, owner_task_id, status, transcript_json, summary, created_at, updated_at)

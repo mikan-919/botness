@@ -144,8 +144,8 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "subagent" => def(
             "subagent",
-            "Run a disposable subagent in your container for a focused sub-task; only its final summary comes back. mode read_only (default) or full.",
-            obj(json!({"prompt": s, "mode": {"type": "string", "enum": ["read_only", "full"]}, "model_id": s, "max_steps": i}), &["prompt"]),
+            "Run a disposable subagent in your container for a focused sub-task; only its final summary comes back. mode read_only (default) or full. worktree (a git repository path) gives it its own git worktree on a new branch botness/<id> under /workspace/.worktrees/, so it can change code without touching your checkout; it works there with full access and its summary names the branch. continue_run (a run id such as sub-<bot>-<id> from an earlier result or the human) continues that run with its whole history and prompt as the next request; pass the same worktree again to keep working in it.",
+            obj(json!({"prompt": s, "mode": {"type": "string", "enum": ["read_only", "full"]}, "model_id": s, "max_steps": i, "worktree": s, "continue_run": s}), &["prompt"]),
         ),
         "mention" => def(
             "mention",
@@ -338,6 +338,15 @@ pub struct ToolCtx<'a> {
     pub entry_seq: u64,
     /// サブエージェントの中では DB やイベントを使わない
     pub nested: bool,
+    /// 相対パスと bash の既定の場所を作業場所（focus）の代わりにここにする（worktree で動くサブエージェント）
+    pub cwd: Option<String>,
+}
+
+impl ToolCtx<'_> {
+    /// 相対パスの基点と bash の既定の場所
+    pub fn base(&self) -> String {
+        self.cwd.clone().unwrap_or_else(|| self.home.focus(&self.bot.cfg.bot_id))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -487,12 +496,12 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
     let bot_id = ctx.bot.cfg.bot_id.as_str();
     match name {
         "view_image" => {
-            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
+            let path = norm_path(&ctx.base(), str_arg(a, "path")?);
             let (mime, data) = read_image(ctx.home, bot_id, &path)?;
             Ok(ToolOutput { content: format!("{path} ({mime}, {} KB) is shown below.", data.len() * 3 / 4 / 1024), image: Some((mime, data)), resource_key: Some(ResourceKey::EphemeralCmd { tag: "view_image".into() }), ttl_turns: Some(3), ..Default::default() })
         }
         "fs_read" => {
-            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
+            let path = norm_path(&ctx.base(), str_arg(a, "path")?);
             let offset = a["offset"].as_u64().unwrap_or(1).max(1) as usize;
             let limit = a["limit"].as_u64().map_or(READ_LIMIT, |l| l as usize);
             let (body, sha, total) = ctx.bot.runner.fs_read(&path, Some(offset), Some(limit)).await?;
@@ -506,7 +515,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             })
         }
         "fs_edit" | "fs_write" => {
-            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
+            let path = norm_path(&ctx.base(), str_arg(a, "path")?);
             let sha = if name == "fs_edit" && ctx.bot.opts.edit_mode == EditMode::OldString {
                 old_string_edit(ctx, &path, a).await?
             } else if name == "fs_edit" {
@@ -535,7 +544,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let ro = ctx.mode.read_only_bash();
             let host = ctx.host;
             let nested = ctx.nested;
-            let focus = ctx.home.focus(bot_id);
+            let focus = ctx.base();
             let cwd = a["cwd"].as_str().map_or(focus.clone(), |c| norm_path(&focus, c));
             // バックグラウンド: すぐ返し、終わったら結果を pending_messages に積んで Bot を起こす。
             // ponytail: 実行中の記録は持たないので、botnessd を再起動すると結果は届かない。要るなら tasks に記録して recover で拾う

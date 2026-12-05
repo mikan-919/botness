@@ -471,6 +471,7 @@ impl Engine {
                     call_id: &call.id,
                     entry_seq: a.seq,
                     nested: false,
+                    cwd: None,
                 };
                 tools::execute(&ctx, name, &args).await
             }

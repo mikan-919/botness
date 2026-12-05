@@ -513,7 +513,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `propose_soul_edit` | ホスト | 常に必要 | SOUL.md の変更提案 |
 | `ask_user` | ホスト | 返答待ち | 人間への質問 |
 | `submit_deliverable` | ホスト | 待たない | ブランチ名、diff、成果物のパスを受信箱に載せる（マージはしない） |
-| `subagent` | ホスト＋同じコンテナ | 不要 | 使い捨てのサブエージェント。既定は読取専用、入れ子は不可 |
+| `subagent` | ホスト＋同じコンテナ | 不要 | 使い捨てのサブエージェント。既定は読取専用、入れ子は不可。`worktree`（git リポジトリの場所）を渡すと、`/workspace/.worktrees/<id>` に新しいブランチ `botness/<id>` の worktree を作り、その中で書き込める状態で作業させる（元の作業コピーには触らない。報告にブランチを書く）。`continue_run`（前の実行の ID、`sub-<bot>-<id>`）を渡すと、その実行の記録を引き継いで続きを頼む。同じ worktree を渡せば同じ場所で続ける |
 | `publish_fact` / `publish_correction` | ホスト | 不要 | shared context への投稿 |
 | `create_shared_task` | ホスト | 不要 | 他の Bot へのタスク登録 |
 | `expand` / `apply` | ホスト＋コンテナ | 不要 | `/artifacts/<task_id>/` の読込、`/workspace` への複製 |

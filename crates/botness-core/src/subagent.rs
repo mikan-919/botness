@@ -23,12 +23,27 @@ fn transcript(msgs: &[Msg]) -> Value {
         .collect()
 }
 
+/// transcript の逆。思考と画像は戻さない（続きの要求には要らない）
+fn restore(t: &Value) -> Vec<Msg> {
+    t.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| match m["role"].as_str()? {
+            "user" => Some(Msg::User(m["text"].as_str()?.to_string())),
+            "assistant" => Some(Msg::Assistant { text: m["text"].as_str().unwrap_or("").to_string(), calls: serde_json::from_value(m["tool_calls"].clone()).unwrap_or_default() }),
+            "tool" => Some(Msg::Tool { call_id: m["tool_call_id"].as_str()?.to_string(), name: m["name"].as_str().unwrap_or("").to_string(), content: m["content"].as_str().unwrap_or("").to_string() }),
+            _ => None,
+        })
+        .collect()
+}
+
 pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
     if ctx.nested {
         bail!("subagents cannot start subagents (max_depth = 1)");
     }
     let prompt = a["prompt"].as_str().ok_or_else(|| anyhow::anyhow!("missing `prompt`"))?;
-    let mode = if a["mode"].as_str() == Some("full") { ToolMode::SubFull } else { ToolMode::SubReadOnly };
+    // worktree で動くなら書き込める。そうでなければ mode のとおり（既定は読み取りだけ）
+    let mode = if a["mode"].as_str() == Some("full") || a["worktree"].as_str().is_some() { ToolMode::SubFull } else { ToolMode::SubReadOnly };
     let model = a["model_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&ctx.bot.cfg.model_id).to_string();
     let max_steps = a["max_steps"].as_u64().unwrap_or(30).clamp(1, 200) as usize;
     let parent = ctx.bot.cfg.bot_id.as_str();
@@ -44,7 +59,33 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
     let agents = std::fs::read_to_string(ctx.home.bot_dir(parent).join("AGENTS.md")).unwrap_or_default();
     let system = if agents.trim().is_empty() { SYSTEM.to_string() } else { format!("{SYSTEM}\n\n# AGENTS.md\n{agents}") };
     let defs = tools::defs(mode, ctx.bot);
-    let mut msgs = vec![Msg::User(prompt.to_string())];
+    // continue_run: 前の実行の記録に、新しい頼みごとを足して続ける
+    let mut msgs = match a["continue_run"].as_str().filter(|s| !s.is_empty()) {
+        Some(prev) => {
+            let (owner, t) = ctx.store.with(|db| db.subagent_transcript(prev))?.ok_or_else(|| anyhow::anyhow!("no subagent run `{prev}`"))?;
+            anyhow::ensure!(owner == parent, "subagent run `{prev}` belongs to another bot");
+            let mut m = restore(&t);
+            m.push(Msg::User(prompt.to_string()));
+            m
+        }
+        None => vec![Msg::User(prompt.to_string())],
+    };
+    // worktree: リポジトリから新しいブランチの worktree を作り、その中で作業させる
+    let cwd = match a["worktree"].as_str().filter(|s| !s.is_empty()) {
+        Some(repo) => {
+            let repo = tools::norm_path(&ctx.home.focus(parent), repo);
+            let short: String = ctx.call_id.chars().filter(char::is_ascii_alphanumeric).rev().take(8).collect();
+            let (dir, branch) = (format!("/workspace/.worktrees/{short}"), format!("botness/{short}"));
+            let cmd = format!("git -C {} worktree add -b {} {} 2>&1", tools::sh_quote(&repo), tools::sh_quote(&branch), tools::sh_quote(&dir));
+            let r = ctx.bot.runner.exec(next_id(), &cmd, None, 60_000, false, vec![], |_, _| {}, ctx.cancel).await?;
+            if r.exit_code != Some(0) && !r.stdout.contains("already exists") {
+                bail!("could not create the worktree: {}", r.stdout.trim());
+            }
+            msgs.push(Msg::User(format!("You work in the git worktree {dir} on branch {branch} (from {repo}). Relative paths and bash start there. Commit your changes on that branch; do not touch the original checkout.")));
+            Some(dir)
+        }
+        None => None,
+    };
     let host = ctx.host;
     let emit = |s: &str| host.event(DaemonToTui::StreamDelta { bot_id: parent.into(), kind: DeltaKind::ToolOutput, chunk: s.into() });
     emit(&format!("[subagent {run_id} started, mode={}]\n", if mode == ToolMode::SubFull { "full" } else { "read_only" }));
@@ -71,7 +112,7 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
         if r.calls.is_empty() {
             ctx.store.with(|db| db.save_subagent_run(&run_id, parent, ctx.call_id, "completed", &transcript(&msgs), Some(&r.text)))?;
             emit("\n[subagent done]\n");
-            return Ok(ToolOutput::text(format!("[subagent {run_id}]\n{}", r.text)));
+            return Ok(ToolOutput::text(format!("[subagent {run_id}]\n{}", r.text) + &cwd.as_ref().map(|d| format!("\n(worked in {d}; its branch has the changes)")).unwrap_or_default()));
         }
         for c in &r.calls {
             emit(&format!("\n[subagent → {}]\n", c.name));
@@ -87,6 +128,7 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
                 call_id: &c.id,
                 entry_seq: ctx.entry_seq,
                 nested: true,
+                cwd: cwd.clone(),
             };
             let out = tools::execute(&sub, &c.name, &c.arguments).await;
             msgs.push(Msg::Tool { call_id: c.id.clone(), name: c.name.clone(), content: tools::clip(&out.content, 16 * 1024, 16 * 1024) });
@@ -100,4 +142,22 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
     let summary = format!("subagent stopped after max_steps={max_steps}. Last note: {}", last.unwrap_or_default());
     ctx.store.with(|db| db.save_subagent_run(&run_id, parent, ctx.call_id, "failed", &transcript(&msgs), Some(&summary)))?;
     Ok(ToolOutput { content: summary, is_error: true, ..Default::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::ToolCall;
+
+    #[test]
+    fn restore_reverses_transcript() {
+        let call = ToolCall { id: "c".into(), name: "bash".into(), arguments: json!({"cmd": "ls"}), extra: None };
+        let msgs = vec![
+            Msg::User("do it".into()),
+            Msg::Assistant { text: "ok".into(), calls: vec![call] },
+            Msg::Tool { call_id: "c".into(), name: "bash".into(), content: "a.txt".into() },
+            Msg::Assistant { text: "done".into(), calls: vec![] },
+        ];
+        assert_eq!(restore(&transcript(&msgs)), msgs);
+    }
 }
