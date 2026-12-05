@@ -673,15 +673,7 @@ impl BotnessApp {
             cx.subscribe_in(&setup.key, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&setup.url, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { secondary } => {
-                    // Ctrl+Enter（mac は Cmd+Enter）は割り込み: 作業中なら止めてから送り、すぐ読ませる
-                    if *secondary {
-                        if let Some(b) = this.model.selected_bot().filter(|b| b.status == BotStatus::Running) {
-                            this.send(TuiToDaemon::CancelBot { bot_id: b.bot_id.clone() });
-                        }
-                    }
-                    this.send_prompt(window, cx)
-                }
+                InputEvent::PressEnter { secondary } => this.submit_prompt(*secondary, window, cx),
                 InputEvent::Change => this.update_mention(cx),
                 _ => {}
             }),
@@ -879,6 +871,17 @@ impl BotnessApp {
             }
             Incoming::Connected(route) => {
                 self.model.conn = Conn::Connected;
+                // 画面の確認用の操作（最初につながったときに 1 回だけ）
+                static DEMO: std::sync::Once = std::sync::Once::new();
+                if let Ok(demo) = std::env::var("BOTNESS_DEMO") {
+                    DEMO.call_once(|| {
+                        cx.spawn_in(window, async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(5)).await;
+                            let _ = this.update_in(cx, |this, window, cx| this.run_demo(&demo, window, cx));
+                        })
+                        .detach();
+                    });
+                }
                 self.model.route = route;
                 self.model.daemon_host = None;
                 self.model.status.clear();
@@ -1027,6 +1030,42 @@ impl BotnessApp {
             self.sync_rows();
         }
         let _ = window;
+        cx.notify();
+    }
+
+    /// 入力欄の送信。interrupt（Ctrl+Enter、mac は Cmd+Enter）なら、作業中の Bot を止めてから送り、すぐ読ませる
+    fn submit_prompt(&mut self, interrupt: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if interrupt {
+            if let Some(b) = self.model.selected_bot().filter(|b| b.status == BotStatus::Running) {
+                self.send(TuiToDaemon::CancelBot { bot_id: b.bot_id.clone() });
+            }
+        }
+        self.send_prompt(window, cx)
+    }
+
+    /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
+    /// 例 `palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）
+    fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
+        for step in demo.split(',') {
+            let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
+            match cmd {
+                "palette" => {
+                    self.open_palette(window, cx);
+                    self.palette_input.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
+                }
+                "find" => {
+                    self.open_find(window, cx);
+                    self.find_input.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
+                    self.find_update(cx);
+                }
+                "events" => self.open_activity(cx),
+                "steer" => {
+                    self.prompt.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
+                    self.submit_prompt(true, window, cx);
+                }
+                _ => {}
+            }
+        }
         cx.notify();
     }
 
@@ -3494,9 +3533,9 @@ impl BotnessApp {
             Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
             None => div().into_any_element(),
         };
-        // 検索で今見ている当たりの行は、左に印を付ける
+        // 検索で今見ている当たりの行は、背景を少し上げる
         let hit = self.find_open && self.find_hits.get(self.find_cur) == Some(&ix);
-        centered(div().when(hit, |d| d.border_l_2().border_color(c(pal::AMBER))).child(row)).into_any_element()
+        centered(div().when(hit, |d| d.rounded(px(12.)).bg(c(pal::HOVER))).child(row)).into_any_element()
     }
 
     /// 判断待ちの帯（選択中の Bot の項目だけ、入力欄の直上に出す）
@@ -4225,7 +4264,6 @@ impl Render for BotnessApp {
                     .size_full()
                     .relative()
                     .child(self.render_header())
-                    .children(self.render_find(cx))
                     .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx)))
                     .when(sel.is_none(), |d| d.children(self.render_setup(cx)))
                     .child(
@@ -4233,6 +4271,7 @@ impl Render for BotnessApp {
                             .flex_1()
                             .min_h_0()
                             .pr(px(avoid))
+                            .children(self.render_find(cx))
                             .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
                             .children(self.render_activity().map(centered))
                             .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))

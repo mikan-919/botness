@@ -918,9 +918,9 @@ impl Db<'_> {
             let text = p["text"].as_str().unwrap_or("").trim().to_string();
             let kind = match role.as_str() {
                 "assistant" if !text.is_empty() && p["tool_calls"].as_array().is_none_or(|c| c.is_empty()) => "replied".to_string(),
-                // 人が書いた指示と要約は出さない。ルーチン・Webhook・答え・バックグラウンドの終わりなど、Bot を起こしたもの
+                // 人が書いた指示、要約、botness の内部の注記（コンテキストの量など）は出さない。ルーチン・Webhook・答え・バックグラウンドの終わりなど、Bot を起こしたもの
                 "user" if p.get("after_seq").is_none() => match p["source"].as_str().unwrap_or("user") {
-                    "user" | "deliverable_changes" => continue,
+                    "user" | "deliverable_changes" | "system" => continue,
                     s => format!("woke:{s}"),
                 },
                 _ => continue,

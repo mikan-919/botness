@@ -285,3 +285,28 @@ const hash = location.hash.slice(1);
 history.replaceState(null, "", location.pathname);
 if (hash) pair(hash).catch((e) => (status(`ペアリングできません: ${e.message}`), start()));
 else start();
+
+// 音声入力。ブラウザの音声認識（Web Speech API）が使えるときだけボタンを出し、話した内容をメッセージの欄に足す
+{
+  const SR = (window as any).SpeechRecognition ?? (window as any).webkitSpeechRecognition;
+  const mic = $("mic") as HTMLButtonElement;
+  if (SR) {
+    mic.hidden = false;
+    let rec: any = null;
+    mic.onclick = () => {
+      if (rec) return rec.stop();
+      rec = new SR();
+      rec.lang = navigator.language || "ja-JP";
+      rec.interimResults = false;
+      rec.onresult = (e: any) => {
+        const t = $("msg") as HTMLTextAreaElement;
+        const said = Array.from(e.results as ArrayLike<any>).map((r) => r[0].transcript).join("");
+        t.value = (t.value ? t.value + " " : "") + said;
+      };
+      rec.onend = () => ((rec = null), (mic.textContent = "話して入力"));
+      rec.onerror = (e: any) => status(`音声入力: ${e.error}`);
+      mic.textContent = "聞いています（押すと止める）";
+      rec.start();
+    };
+  }
+}
