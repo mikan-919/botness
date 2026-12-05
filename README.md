@@ -398,7 +398,17 @@ input = 1.25
 output = 10.0
 cache_read = 0.125                     # 省略時は input と同じ
 cache_write = 1.25                     # 省略時は input と同じ
+
+[policy]                               # 省略可。管理者の制限。全 Bot に効き、bot.toml などでは緩められない
+deny_tools = ["github_comment"]        # どの Bot も使えないツール（glob）
+ask_tools = ["slack_*", "mcp__*"]      # 必ず人の承認を求めるツール（approval.allow より強い）
+allowed_providers = ["openai_main"]    # 使ってよいプロバイダ
+allowed_images = ["ubuntu:*"]          # 使ってよい Docker イメージ（末尾の * で前方一致）
+forbid_root = true                     # run_as_root を禁じる
+forbid_unattended = true               # unattended を禁じる
 ```
+
+`[policy]` は、1 台の daemon を何人かで使うときなどに、管理者が全 Bot に効く制限を置くためのものです。制限を破る設定の Bot は、理由を出して起動しません。
 
 `[prices]` は使用量の画面で費用を出すのに使います。値段を書いていないモデルは、トークン数だけを出します。値段は書き換えるとすぐに反映され、過去の分も新しい値段で計算し直します。botness は値段の表を持たないので、プロバイダの料金表から書き写してください。
 

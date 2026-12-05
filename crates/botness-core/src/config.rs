@@ -268,6 +268,32 @@ pub struct GlobalConfig {
     /// モデル ID ごとの値段（USD / 100 万トークン）。使用量の画面で費用を出すのに使う。無いモデルはトークン数だけ出す
     #[serde(default)]
     pub prices: HashMap<String, Price>,
+    /// 管理者の制限。全 Bot に効き、bot.toml・[defaults]・[profiles] では緩められない
+    #[serde(default)]
+    pub policy: Policy,
+}
+
+/// config.toml の [policy]
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Policy {
+    /// どの Bot も使えないツール（glob）。approval.deny に足す
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    /// どの Bot でも必ず人の承認を求めるツール（glob）。approval.allow に挙げても効かない
+    #[serde(default)]
+    pub ask_tools: Vec<String>,
+    /// 使ってよいプロバイダ（[providers] の名前）。空なら制限しない
+    #[serde(default)]
+    pub allowed_providers: Vec<String>,
+    /// 使ってよい Docker イメージ（末尾の * で前方一致）。空なら制限しない
+    #[serde(default)]
+    pub allowed_images: Vec<String>,
+    /// true なら run_as_root を使えない
+    #[serde(default)]
+    pub forbid_root: bool,
+    /// true なら unattended（人が答えない前提で動かす）を使えない
+    #[serde(default)]
+    pub forbid_unattended: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -299,6 +325,9 @@ pub struct Approval {
     pub allow: Vec<String>,
     #[serde(default)]
     pub deny: Vec<String>,
+    /// config.toml の [policy] ask_tools（allow より強い）
+    #[serde(skip)]
+    pub force_ask: Vec<String>,
 }
 
 fn ask() -> String {
@@ -307,7 +336,7 @@ fn ask() -> String {
 
 impl Default for Approval {
     fn default() -> Self {
-        Approval { mcp_default: ask(), allow: vec![], deny: vec![] }
+        Approval { mcp_default: ask(), allow: vec![], deny: vec![], force_ask: vec![] }
     }
 }
 
@@ -394,6 +423,29 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         return Err(format!("unknown provider kind `{}`", provider.kind));
     }
     let id = bot_id.unwrap_or("headless").to_string();
+    // 管理者の制限（[policy]）。破る設定の Bot は動かさない
+    let p = &g.policy;
+    let pname = provider_name.clone().unwrap_or_else(|| "default".into());
+    if !p.allowed_providers.is_empty() && !p.allowed_providers.contains(&pname) {
+        return Err(format!("provider `{pname}` is not allowed by [policy] allowed_providers in config.toml"));
+    }
+    let image = bot.docker_image.clone().unwrap_or_else(|| "ubuntu:24.04".into());
+    let image_ok = |pat: &String| match pat.strip_suffix('*') {
+        Some(prefix) => image.starts_with(prefix),
+        None => *pat == image,
+    };
+    if !p.allowed_images.is_empty() && !p.allowed_images.iter().any(image_ok) {
+        return Err(format!("docker_image `{image}` is not allowed by [policy] allowed_images in config.toml"));
+    }
+    if p.forbid_root && bot.run_as_root == Some(true) {
+        return Err("run_as_root is forbidden by [policy] in config.toml".into());
+    }
+    if p.forbid_unattended && bot.unattended == Some(true) {
+        return Err("unattended is forbidden by [policy] in config.toml".into());
+    }
+    let mut approval = bot.approval;
+    approval.deny.extend(p.deny_tools.iter().cloned());
+    approval.force_ask = p.ask_tools.clone();
     Ok(BotConfig {
         name: bot.name.unwrap_or_else(|| id.clone()),
         bot_id: id,
@@ -409,7 +461,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         run_as_root: bot.run_as_root.unwrap_or(false),
         unattended: bot.unattended.unwrap_or(false),
         condense: bot.condense.unwrap_or(true),
-        approval: bot.approval,
+        approval,
     })
 }
 
@@ -606,5 +658,34 @@ mod hook_tests {
         // 古い形（{id, secret}）も読める
         let old: Hook = serde_json::from_value(json!({"id": "x", "secret": "s"})).unwrap();
         assert_eq!((old.id(), old.secret()), ("x", Some("s")));
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn policy_restricts_bots_and_cannot_be_loosened() {
+        let dir = std::env::temp_dir().join(format!("bn-pol-{}", std::process::id()));
+        let home = Home::new(&dir);
+        std::fs::create_dir_all(home.bot_dir("b")).unwrap();
+        std::fs::write(
+            home.config_toml(),
+            "[providers.main]\nkind = \"anthropic\"\n[providers.other]\nkind = \"gemini\"\n[policy]\ndeny_tools = [\"bash\"]\nask_tools = [\"slack_*\"]\nallowed_providers = [\"main\"]\nallowed_images = [\"ubuntu:*\"]\nforbid_root = true\n",
+        )
+        .unwrap();
+        let bot = |s: &str| {
+            std::fs::write(home.bot_dir("b").join("bot.toml"), s).unwrap();
+            load_bot(&home, Some("b"))
+        };
+        let cfg = bot("model_provider = \"main\"\n[approval]\nallow = [\"*\"]\n").unwrap();
+        assert!(cfg.approval.deny.contains(&"bash".to_string()));
+        assert_eq!(crate::tools::policy(&cfg, "bash", &serde_json::json!({})), crate::tools::Policy::Deny);
+        assert_eq!(crate::tools::policy(&cfg, "slack_post", &serde_json::json!({})), crate::tools::Policy::Ask, "allow = * does not loosen ask_tools");
+        assert!(bot("model_provider = \"other\"\n").is_err(), "provider not allowed");
+        assert!(bot("model_provider = \"main\"\ndocker_image = \"node:22\"\n").is_err(), "image not allowed");
+        assert!(bot("model_provider = \"main\"\nrun_as_root = true\n").is_err(), "root forbidden");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

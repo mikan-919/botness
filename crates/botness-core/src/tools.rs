@@ -308,6 +308,10 @@ pub fn policy(cfg: &BotConfig, name: &str, args: &Value) -> Policy {
     if a.deny.iter().any(|p| glob(p, name)) {
         return Policy::Deny;
     }
+    // 管理者が [policy] ask_tools に挙げたツールは、allow や mcp_default より先に承認を求める
+    if a.force_ask.iter().any(|p| glob(p, name)) {
+        return Policy::Ask;
+    }
     // async の質問は待たないので、execute で項目だけ作る
     if name == "ask_user" && args["mode"] == "async" {
         return Policy::Allow;
