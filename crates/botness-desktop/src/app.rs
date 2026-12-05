@@ -91,6 +91,13 @@ const TERM_HEIGHT: f32 = 300.;
 const TERM_PAD: f32 = 10.;
 const TERM_SCROLLBACK: usize = 2000;
 
+/// ドラッグで大きさを変えている境目
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Drag {
+    Panel,
+    Term,
+}
+
 /// 判断の帯やレビューで、入力欄に何を書いているか
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -174,6 +181,10 @@ pub struct BotnessApp {
     ws_open: bool,
     /// Workspace 欄を閉じた時刻。閉じる動きの間だけ描き続ける
     ws_closed_at: Option<std::time::Instant>,
+    /// 右の欄の幅と端末の高さ。境目をドラッグして変える（drag はドラッグ中か）
+    ws_width: f32,
+    term_height: f32,
+    drag: Option<Drag>,
     /// 選択中の Bot のワークスペースの状態（最後に受け取ったもの）
     ws: Option<WsView>,
     /// ワークスペース欄の Changes から開いた差分（開いている間はワークスペース欄の代わりに右に出す）
@@ -477,11 +488,6 @@ fn source_label(source: &str) -> &'static str {
     }
 }
 
-/// ask_user で Bot が人に聞いた質問（sync / async）
-fn is_question(i: &BotItemSummary) -> bool {
-    i.kind == "ask" && i.payload_json["tool_name"] == "ask_user"
-}
-
 /// engine が書く `The human answered your question "{title}" ({item_id}): {answer}` を問いと答えに分ける
 fn split_answer(text: &str) -> (&str, &str) {
     text.strip_prefix("The human answered your question \"")
@@ -670,6 +676,9 @@ impl BotnessApp {
             app_config: false,
             ws_open: true,
             ws_closed_at: None,
+            ws_width: WS_WIDTH,
+            term_height: TERM_HEIGHT,
+            drag: None,
             ws: None,
             diff_pane: None,
             task_preview: None,
@@ -1896,9 +1905,24 @@ impl BotnessApp {
                         SharedString::from(format!("status-{}-{:?}", b.bot_id, b.status)),
                         Animation::new(MORPH).with_easing(ease_out_quint()),
                         |d, t| d.opacity(t).relative().top(px(4. * (1. - t))),
-                    ))
-                    .child(div().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(b.model_id.clone())),
+                    )),
             )
+    }
+
+    /// 入力欄の下の細い行。モデル、作業場所、git のブランチ（Workspace を読んでいれば）
+    fn render_info_row(&self) -> Option<AnyElement> {
+        let b = self.model.selected_bot()?;
+        let ws = self.ws.as_ref().filter(|w| w.bot_id == b.bot_id);
+        let item = |icon: Icon, s: String| h_flex().gap_1().min_w_0().items_center().child(icon.size_3p5().text_color(c(pal::FAINT))).child(div().min_w_0().truncate().child(s));
+        let mut row = h_flex().px_2().gap_4().items_center().text_xs().text_color(c(pal::FAINT)).child(item(Icon::new(Ico::Brain), b.model_id.clone()));
+        if let Some(w) = ws {
+            row = row.child(item(Icon::new(IconName::Folder), w.focus.clone()));
+            if let Some(r) = w.repos.first() {
+                let name = if r.path == "." { r.branch.clone() } else { format!("{} · {}", r.path, r.branch) };
+                row = row.child(item(Icon::new(Ico::GitBranch), name));
+            }
+        }
+        Some(row.into_any_element())
     }
 
     /// 人が使う端末。会話の列の一番下に出す。押すとキー入力を受け取り、ホイールで過去の行を遡る
@@ -1930,8 +1954,8 @@ impl BotnessApp {
         let (rows, cols) = screen.size();
         let (cr, cc) = screen.cursor_position();
         let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited;
-        let (fg, bg) = (c(pal::TEXT), c(pal::SURFACE));
-        let side = self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW;
+        let (fg, bg) = (c(pal::TEXT), c(pal::SIDEBAR));
+        let height = self.term_height;
         let lines: Vec<AnyElement> = (0..rows)
             .map(|r| {
                 let (text, runs) = crate::term::row(screen, r, cols, (show_cursor && r == cr).then_some(cc), fg, bg);
@@ -1950,17 +1974,13 @@ impl BotnessApp {
                 .id("terminal")
                 .track_focus(&focus)
                 .relative()
-                // 右の Workspace 欄と同じカードにし、余白も揃える（欄を出していれば右の余白は欄の側が持つ）
-                .ml(px(WS_MARGIN))
-                .mb(px(WS_MARGIN))
-                .when(!side, |d| d.mr(px(WS_MARGIN)))
-                .rounded(px(14.))
-                .h(px(TERM_HEIGHT))
+                // 会話の列の下に付けた引き出し。上の線をドラッグして高さを変える
+                .h(px(height))
                 .flex_none()
                 .p(px(TERM_PAD))
                 .overflow_hidden()
                 .bg(bg)
-                .border_1()
+                .border_t_1()
                 .border_color(c(pal::LINE))
                 .font_family(mono)
                 .text_size(px(TERM_FONT))
@@ -1991,6 +2011,20 @@ impl BotnessApp {
                 .children(lines)
                 .when(exited, |d| d.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .child(
+                    div()
+                        .id("term-resize")
+                        .absolute()
+                        .top(px(-3.))
+                        .left_0()
+                        .w_full()
+                        .h(px(6.))
+                        .cursor_row_resize()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.drag = Some(Drag::Term);
+                            cx.stop_propagation();
+                        })),
+                )
             )
             // 開いたときは高さを 0 から伸ばし、会話もそれに合わせて押し上がる（中の端末の大きさは変えない）
             .with_animation(
@@ -1999,7 +2033,7 @@ impl BotnessApp {
                 move |d, t| {
                     // 閉じるときは開くときの逆に縮める
                     let k = if closing.is_some() { 1. - t } else { t };
-                    d.h(px((TERM_HEIGHT + WS_MARGIN) * k)).opacity(k)
+                    d.h(px(height * k)).opacity(k)
                 },
             )
                 .into_any_element(),
@@ -2171,7 +2205,7 @@ impl BotnessApp {
         let muted = |s: String| div().min_w_0().truncate().text_color(c(pal::MUTED)).child(s).into_any_element();
         let strong = |s: String| div().min_w_0().truncate().text_color(c(pal::TEXT)).font_weight(FontWeight::MEDIUM).child(s).into_any_element();
         let section = || v_flex().py_2().border_t_1().border_color(c(pal::LINE));
-        let card = v_flex().w_full().max_h_full().py_1().bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).rounded(px(14.));
+        let card = v_flex().w_full().max_h_full().py_1();
         let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
 
         // 場所と取り直し
@@ -2199,16 +2233,6 @@ impl BotnessApp {
                     })),
             );
         let mut card = card.child(top);
-        // Bot からの質問（ask_user）はここにまとめる
-        let questions: Vec<AnyElement> =
-            self.model.items.iter().enumerate().filter(|(_, i)| i.bot_id == bot && is_question(i)).map(|(ix, i)| self.render_decision(ix, i, true, cx)).collect();
-        if !questions.is_empty() {
-            card = card.child(
-                section()
-                    .child(row("ws-questions".into(), ico(IconName::Info, c(pal::AMBER)), strong(tf("Questions ({n})", &[("n", &questions.len())])), None))
-                    .children(questions),
-            );
-        }
         let Some(ws) = ws else {
             let spin = Icon::new(IconName::LoaderCircle)
                 .size_4()
@@ -2564,12 +2588,7 @@ impl BotnessApp {
             }
         }
         v_flex()
-            .w_full()
-            .max_h_full()
-            .bg(c(pal::SIDEBAR))
-            .border_1()
-            .border_color(c(pal::LINE))
-            .rounded(px(14.))
+            .size_full()
             .child(head)
             .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()))
             .into_any_element()
@@ -3189,13 +3208,11 @@ impl BotnessApp {
         actions = actions.child(button(k("dismiss"), t("Dismiss"), Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
 
         let card = v_flex()
-            .when(in_panel, |d| d.mx_3().mb_2())
-            .when(!in_panel, |d| d.ml(px(32. + GUTTER)).mr_8().mb_3())
+            // 入力欄の中では、入力の上の区切られた段として出す
+            .when(in_panel, |d| d.mx_3().mb_2().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
+            .when(!in_panel, |d| d.border_b_1().border_color(c(pal::LINE)))
             .p_4()
             .gap_2()
-            .rounded(px(12.))
-            .when(!in_panel, |d| d.bg(c(pal::AMBER_BG)))
-            .when(in_panel, |d| d.bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
             .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
             .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
             .when_some(detail, |d, text| {
@@ -3613,6 +3630,8 @@ impl Render for BotnessApp {
             };
             self.prompt.update(cx, |s, cx| s.set_placeholder(text, window, cx));
         }
+        // 右の欄の幅（操作ボタンを会話の列の右端に置くのに使う）
+        let mut side_w = 0.;
         let column: AnyElement = match &self.review {
             _ if self.app_settings => h_flex()
                 .size_full()
@@ -3644,19 +3663,77 @@ impl Render for BotnessApp {
             }
             None => {
                 let sel = self.model.selected.clone();
-                // ワークスペース欄が出ているときは、Bot の質問をそちらにまとめる
-                let ws_shown = sel.as_ref().is_some_and(|b| {
-                    self.ws_open && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW && !self.diff_pane.as_ref().is_some_and(|p| &p.bot_id == b)
-                });
-                let decisions: Vec<AnyElement> = self
-                    .model
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, i)| Some(&i.bot_id) == sel.as_ref() && !(ws_shown && is_question(i)))
-                    .map(|(ix, i)| self.render_decision(ix, i, false, cx))
-                    .collect();
+                // 判断待ち（質問・承認など）は入力欄の中、入力の上に出す。2 件目からは数だけ出して判断待ちのページへ
+                let pending: Vec<(usize, &BotItemSummary)> = self.model.items.iter().enumerate().filter(|(_, i)| Some(&i.bot_id) == sel.as_ref()).collect();
+                let decision = pending.first().map(|(ix, i)| self.render_decision(*ix, i, false, cx));
+                let more = pending.len().saturating_sub(1);
                 let term = self.render_term(window, cx);
+                let input_row = h_flex()
+                    .relative()
+                    .when_some(self.render_mention(cx), |d, pop| d.child(pop))
+                    // 候補を出している間は Tab / Enter / ↑↓ / Esc を入力欄より先に受け取る
+                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                        if this.mention.is_some() {
+                            this.accept_mention(None, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                        if this.mention.is_some() {
+                            this.accept_mention(None, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                        if this.mention.is_some() {
+                            this.move_mention(-1, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                        if this.mention.is_some() {
+                            this.move_mention(1, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                        if this.mention.take().is_some() {
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .px_4()
+                    .py_2()
+                    .gap_3()
+                    .child(div().flex_1().child(Input::new(&self.prompt).appearance(false)))
+                    // ファイルを入力欄に落としても添付できる
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
+                    .child(button("attach", t("Attach"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
+                    .child(button("send", t("Send"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))));
+                let composer = v_flex()
+                    .rounded(px(16.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(if decision.is_some() { pal::AMBER } else { pal::LINE }))
+                    .overflow_hidden()
+                    .children(decision)
+                    .when(more > 0, |d| {
+                        d.child(
+                            div()
+                                .id("composer-more")
+                                .px_4()
+                                .py_1p5()
+                                .border_b_1()
+                                .border_color(c(pal::LINE))
+                                .text_xs()
+                                .text_color(c(pal::AMBER))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(pal::HOVER)))
+                                .child(tf("{n} more waiting", &[("n", &more)]))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))),
+                        )
+                    })
+                    .child(input_row);
                 let convo = v_flex()
                     .size_full()
                     .child(self.render_header())
@@ -3664,86 +3741,57 @@ impl Render for BotnessApp {
                     .when(sel.is_none(), |d| d.children(self.render_setup(cx)))
                     .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
                     .children(self.render_activity().map(centered))
-                    .child(centered(v_flex().children(decisions)))
                     .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
                     .when(sel.is_some(), |d| {
-                        d.child(centered(
-                            div().pr_8().pl(px(32. + GUTTER)).pb_6().pt_1().child(
-                                h_flex()
-                                    .relative()
-                                    .when_some(self.render_mention(cx), |d, pop| d.child(pop))
-                                    // 候補を出している間は Tab / Enter / ↑↓ / Esc を入力欄より先に受け取る
-                                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                                        if this.mention.is_some() {
-                                            this.accept_mention(None, window, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                                        if this.mention.is_some() {
-                                            this.accept_mention(None, window, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                                        if this.mention.is_some() {
-                                            this.move_mention(-1, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                                        if this.mention.is_some() {
-                                            this.move_mention(1, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                                        if this.mention.take().is_some() {
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        }
-                                    }))
-                                    .px_4()
-                                    .py_2()
-                                    .gap_3()
-                                    .rounded(px(16.))
-                                    .bg(c(pal::SIDEBAR))
-                                    .border_1()
-                                    .border_color(c(pal::LINE))
-                                    .child(div().flex_1().child(Input::new(&self.prompt).appearance(false)))
-                                    // ファイルを入力欄に落としても添付できる
-                                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
-                                    .child(button("attach", t("Attach"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
-                                    .child(button("send", t("Send"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx)))),
-                            ),
-                        ))
+                        d.child(centered(v_flex().pr_8().pl(px(32. + GUTTER)).pb_3().pt_1().gap_1p5().child(composer).children(self.render_info_row())))
                     })
                     .children(term);
-                // 会話の右に、選んでいる Bot のワークスペース欄を並べる（窓が狭いときは出さない）
+                // 会話の右に、選んでいる Bot のワークスペース欄を画面の端に付けて並べる（窓が狭いときは出さない）。左の境目をドラッグして幅を変える
                 let ws_closing = self.ws_closed_at.filter(|at| !self.ws_open && at.elapsed() < MORPH);
-                let ws_w = WS_WIDTH + 2. * WS_MARGIN;
-                let side = sel
+                let ws_w = self.ws_width;
+                let handle = div()
+                    .id("ws-resize")
+                    .absolute()
+                    .left(px(-3.))
+                    .top_0()
+                    .h_full()
+                    .w(px(6.))
+                    .cursor_col_resize()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.drag = Some(Drag::Panel);
+                        cx.stop_propagation();
+                    }));
+                let side = sel.clone()
                     .filter(|_| (self.ws_open || ws_closing.is_some()) && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
-                    .map(|bot| match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
-                        Some(p) => div().w(px(DIFF_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_diff_pane(p, cx)).into_any_element(),
-                        // 開いたときは幅を 0 から広げ、会話の列もそれに合わせて縮む。中身は右に寄せて、右から現れるように見せる
-                        None => h_flex()
-                            .h_full()
-                            .flex_none()
-                            .justify_end()
-                            .overflow_hidden()
-                            .child(div().w(px(WS_WIDTH + 2. * WS_MARGIN)).h_full().flex_none().p(px(WS_MARGIN)).pt(px(SIDE_TOP)).child(self.render_ws_panel(&bot, cx)))
-                            .with_animation(
-                                SharedString::from(ws_closing.map_or("ws-in".to_string(), |at| format!("ws-out-{at:?}"))),
-                                Animation::new(MORPH).with_easing(ease_out_quint()),
-                                move |d, t| {
-                                    // 閉じるときは開くときの逆に縮める
-                                    let k = if ws_closing.is_some() { 1. - t } else { t };
-                                    d.w(px(ws_w * k)).opacity(k)
-                                },
-                            )
-                            .into_any_element(),
+                    .map(|bot| {
+                        let edge = |w: f32| v_flex().w(px(w)).h_full().flex_none().relative().bg(c(pal::SIDEBAR)).border_l_1().border_color(c(pal::LINE));
+                        // 会話の見出しと同じ高さの見出し
+                        let title = h_flex().h(px(SIDE_TOP)).flex_none().px_5().items_center().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child("Workspace");
+                        match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
+                            Some(p) => edge(DIFF_WIDTH).pt(px(SIDE_TOP - 8.)).child(self.render_diff_pane(p, cx)).into_any_element(),
+                            // 開いたときは幅を 0 から広げ、会話の列もそれに合わせて縮む。中身は右に寄せて、右から現れるように見せる
+                            None => h_flex()
+                                .h_full()
+                                .flex_none()
+                                .justify_end()
+                                .child(edge(ws_w).child(title).child(div().flex_1().min_h_0().border_t_1().border_color(c(pal::LINE)).child(self.render_ws_panel(&bot, cx))).child(handle))
+                                .with_animation(
+                                    SharedString::from(ws_closing.map_or("ws-in".to_string(), |at| format!("ws-out-{at:?}"))),
+                                    Animation::new(MORPH).with_easing(ease_out_quint()),
+                                    move |d, t| {
+                                        // 閉じるときは開くときの逆に縮める
+                                        let k = if ws_closing.is_some() { 1. - t } else { t };
+                                        d.w(px(ws_w * k)).opacity(k)
+                                    },
+                                )
+                                .into_any_element(),
+                        }
                     });
+                side_w = match (&side, self.diff_pane.as_ref().filter(|p| sel.as_ref() == Some(&p.bot_id))) {
+                    (None, _) => 0.,
+                    (Some(_), Some(_)) => DIFF_WIDTH,
+                    (Some(_), None) => ws_w,
+                };
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
             }
         };
@@ -3782,7 +3830,22 @@ impl Render for BotnessApp {
             .child(self.render_sidebar(cx))
             .child(div().flex_1().h_full().min_w_0().child(column))
             .relative()
-            .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(WS_MARGIN)).child(t)))
+            .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(side_w + WS_MARGIN)).child(t)))
+            // 右の欄の幅と端末の高さを、境目のドラッグに合わせて変える
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                let Some(drag) = this.drag else { return };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.drag = None;
+                    return;
+                }
+                let view = window.viewport_size();
+                match drag {
+                    Drag::Panel => this.ws_width = (f32::from(view.width) - f32::from(ev.position.x)).clamp(260., 720.),
+                    Drag::Term => this.term_height = (f32::from(view.height) - f32::from(ev.position.y)).clamp(120., f32::from(view.height) * 0.7),
+                }
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
             .children(preview)
     }
 }

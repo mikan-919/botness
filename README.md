@@ -202,13 +202,14 @@ botness-desktop
 | 場所 | できること |
 | --- | --- |
 | サイドバー | 接続できないときの表示、あなた待ちの一覧（クリックでその Bot を開く）、Bot 一覧（状態の点。実行中は明滅、判断待ちは琥珀、エラーは赤）、共有タスク |
-| 列の上 | Bot の名前と状態、モデル。状態に応じて Interrupt / Start / Stop container と Reload settings |
+| 列の上 | Bot の名前と状態。右に、状態に応じて Interrupt / Start / Stop container、Reload settings、ターミナル、設定、Workspace 欄の開閉のボタン |
 | タイムライン | 指示、返答、ツール呼び出しと結果の組。思考は 1 行目だけ表示し、クリックで全文。ツールの出力は 4 行まで表示し、残りはクリックで展開。Supersede された出力と要約済みの部分は短い注記になる。実行中の出力は末尾に流れる |
-| 判断の帯 | 選択中の Bot が人間を待っていると、入力欄の直上に琥珀色の帯で出る。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss |
+| 判断待ち | 選択中の Bot が人間を待っていると、入力欄の枠が琥珀色になり、入力の上に古い 1 件を出す。2 件目からは件数だけ出し、押すと判断待ちのページを開く。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss |
 | 使用量 | サイドバーの下に今日の費用（値段が無ければ入力と出力のトークン数）を出し、押すと直近 30 日の使用量のページを開く。今日の合計、Bot ごとの合計、日ごとの合計を、呼び出し数・入力・出力・キャッシュ読み・費用で出す。LLM の呼び出し 1 回ごとの記録（サブエージェントの分を含む）は `botness.db` の `llm_usage` に残り、Bot を消しても消えない。日の区切りはデスクトップアプリの動いている端末の時刻に合わせる |
 | 設定 | Bot の一覧と削除、config.toml の編集、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存） |
-| 入力欄 | Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る。`/focuson <場所>` で Bot の作業場所（bash の既定の cwd、相対パスの基点、ワークスペース欄で git リポジトリを探す場所）を `/workspace` か `/shared` の下の別の場所に移し、`/focusoff` で `/workspace` に戻す。Bot も `focus_on` / `focus_off` ツールで自分の作業場所を変えられる |
-| ターミナル | 右上のボタンで、選択中の Bot のコンテナの中の bash を会話の下に開く。Bot と同じ利用者で、作業場所（focus）から始まる。押すとキー入力を受け取り、ホイールで過去の行を遡る。貼り付けは Ctrl+Shift+V。botnessd が `docker exec -it` を PTY 付きで動かして中継するので、リレー越しの端末でも使える。日本語の入力（IME）にはまだ対応していない |
+| 入力欄 | Enter で選択中の Bot に送信。入力欄の下にモデル、作業場所、git のブランチを出す。`/group ` で始めると本文中の `@bot_id` 全員に送る。`/focuson <場所>` で Bot の作業場所（bash の既定の cwd、相対パスの基点、ワークスペース欄で git リポジトリを探す場所）を `/workspace` か `/shared` の下の別の場所に移し、`/focusoff` で `/workspace` に戻す。Bot も `focus_on` / `focus_off` ツールで自分の作業場所を変えられる |
+| ターミナル | 列の上のボタンで、選択中の Bot のコンテナの中の bash を会話の列の下の引き出しに開く。上の境目をドラッグして高さを変える。Bot と同じ利用者で、作業場所（focus）から始まる。押すとキー入力を受け取り、ホイールで過去の行を遡る。貼り付けは Ctrl+Shift+V。botnessd が `docker exec -it` を PTY 付きで動かして中継するので、リレー越しの端末でも使える。日本語の入力（IME）にはまだ対応していない |
+| Workspace 欄 | 会話の右に画面の端まで付けた欄。作業場所、git リポジトリの変更、サブエージェント、共有タスクの受け渡し場所を出す。左の境目をドラッグして幅を変える |
 | diff レビュー | 行をクリックしてその行にコメントし、全体の要約を添えて Request changes で差し戻す |
 
 Linux では Vulkan（GPU 描画の API）を使います。GPU のドライバが無い環境では、Mesa のソフトウェア実装 lavapipe を指定すると CPU で描画できます。WSL2 で動作を確認したときは次の指定を使いました。
