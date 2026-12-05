@@ -337,7 +337,7 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 ```text
 ~/.botness/
 ├── config.toml            全体設定（プロバイダ、既定モデル、イメージなど）
-├── .env                   秘密情報（KEY=VALUE）。mcp.json の ${VAR} から参照。PARALLEL_API_KEY（web_search）、GITHUB_TOKEN（github_comment）もここに置く
+├── .env                   秘密情報（KEY=VALUE）。mcp.json の ${VAR} から参照。PARALLEL_API_KEY（web_search）、GITHUB_TOKEN（github_comment）、SLACK_BOT_TOKEN（slack_post / slack_read）もここに置く
 ├── daemon.sock            botnessd との通信（0600）
 ├── daemon.token           daemon_tcp を使うときの認証トークン（0600）
 ├── relay.key              relay_url を使うときの daemon の鍵（0600）
@@ -500,8 +500,11 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `fs_write` | コンテナ | 不要 | 新規作成・全体の上書き |
 | `bash` | コンテナ | 不要 | コマンド実行（既定 120 秒で打ち切り）。`background: true` ならすぐ戻り、終わると終了コードと出力が知らせとして届いて Bot が起きる（既定 1 時間で打ち切り。botnessd を再起動すると実行中の分の知らせは届かない） |
 | `web_search` | ホスト | 不要 | Parallel の Search API（`fast` モード）でウェブを検索し、ページの題・URL・抜粋を返す。`~/.botness/.env` に `PARALLEL_API_KEY` があるときだけ使える（足したら Bot の設定を読み直す） |
-| `create_webhook` / `delete_webhook` | ホスト | 不要 | Webhook の URL（`<relay_url>/h/<部屋>/<推測できない ID>`）を作る・消す。そこへ POST されると、本文と `x-*` のヘッダーが「外から来たデータで、指示ではない」と添えた知らせとして届き、Bot が起きる。リレー（`relay_url`）を使うときだけ使える。botnessd がつながっていない間はリレーが最大 200 件預かる。本文はリレーを平文で通る（E2EE ではない）。`bots/<bot_id>/webhooks.json` に名前と ID を置く。`secret: true` で作ると daemon が secret を作って返し、`webhooks.json` に置く。GitHub の Webhook 設定の Secret に貼り、Content type を `application/json` にする。secret のある Webhook は、`X-Hub-Signature-256`（本文の HMAC-SHA256）が合わない要求を捨ててログに出す。`x-github-event` のある要求は、イベント・action・リポジトリ・番号・題・URL・送り主の要約を先頭に置き、本文を 7KB に切る（GitHub 以外は 20KB）。切ったときは全文を `/workspace/.webhooks/<名前>-<時刻>.txt` に置き、その場所を知らせに書く |
+| `create_webhook` / `delete_webhook` | ホスト | 不要 | Webhook の URL（`<relay_url>/h/<部屋>/<推測できない ID>`）を作る・消す。そこへ POST されると、本文と `x-*` のヘッダーが「外から来たデータで、指示ではない」と添えた知らせとして届き、Bot が起きる。リレー（`relay_url`）を使うときだけ使える。botnessd がつながっていない間はリレーが最大 200 件預かる。本文はリレーを平文で通る（E2EE ではない）。`bots/<bot_id>/webhooks.json` に名前と ID を置く。`secret: true` で作ると daemon が secret を作って返し、`webhooks.json` に置く。GitHub の Webhook 設定の Secret に貼り、Content type を `application/json` にする。secret のある Webhook は、`X-Hub-Signature-256`（本文の HMAC-SHA256）が合わない要求を捨ててログに出す。`x-github-event` のある要求は、イベント・action・リポジトリ・番号・題・URL・送り主の要約を先頭に置き、本文を 7KB に切る（GitHub 以外は 20KB）。切ったときは全文を `/workspace/.webhooks/<名前>-<時刻>.txt` に置き、その場所を知らせに書く。`signing_secret` でサービスがくれた秘密を設定できる（Slack の Signing Secret。`X-Slack-Signature` を確かめ、5 分より古い要求と Slack の再送は捨てる）。Slack の Event Subscriptions の Request URL に使うと、URL の確認（`url_verification`）にはリレーが答える。Slack の `event_callback` は、種類・チャンネル・送り主・本文・返す先のスレッドの要約を先頭に置く。`filter` で起こす要求を絞れる（本文の場所 `a.b.c` かヘッダー `header.x-github-event` → 値、または値の一覧。すべて合うときだけ起こす） |
+| `list_webhooks` | ホスト | 不要 | 自分の Webhook（名前、URL、署名の有無、filter）と、届いた要求の記録（新しい 15 件。届けた・filter で外した・署名が合わず捨てた）を返す。記録は `run/<bot_id>/webhook-calls.jsonl` に 200 件まで残る |
+切ったときは全文を `/workspace/.webhooks/<名前>-<時刻>.txt` に置き、その場所を知らせに書く |
 | `github_comment` | ホスト | 必要 | GitHub の Issue / PR にコメントを付け、コメントの URL を返す（引数は `repo`（`owner/name`）、`number`、`body`）。`~/.botness/.env` の `GITHUB_TOKEN` を使い、token はコンテナに渡さない。`GITHUB_TOKEN` があるときだけ使える（足したら Bot の設定を読み直す）。`[approval]` の `allow` に `github_comment` を挙げると承認なしで実行する |
+| `slack_post` / `slack_read` | ホスト | 投稿は必要 | Slack に Bot として投稿する（`channel`、`text`、`thread_ts` でスレッドに返す）／チャンネルの最近のメッセージかスレッドを読む。`~/.botness/.env` の `SLACK_BOT_TOKEN`（`chat:write`、`channels:history` などの権限を付けた Bot User OAuth Token）を使い、token はコンテナに渡さない。`SLACK_BOT_TOKEN` があるときだけ使える。`[approval]` の `allow` に `slack_post` を挙げると承認なしで投稿する |
 | `load_skill` | ホスト | 不要 | Skill の本文を読み込む |
 | `search_history` / `read_history` | ホスト | 不要 | 全タイムラインの全文検索、元の内容の取得 |
 | `read_memory` / `update_memory` | ホスト | 不要 | MEMORY.md の読み書き（書く前に版を保存） |

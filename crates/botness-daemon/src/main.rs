@@ -349,6 +349,7 @@ impl Daemon {
             llm: Llm::from_provider(&cfg.provider, &env),
             web_search: env.get("PARALLEL_API_KEY").filter(|k| !k.is_empty()).cloned(),
             github: env.get("GITHUB_TOKEN").filter(|k| !k.is_empty()).cloned(),
+            slack: env.get("SLACK_BOT_TOKEN").filter(|k| !k.is_empty()).cloned(),
             cfg,
             runner: client,
             mcp: Arc::new(hub),
@@ -730,22 +731,52 @@ impl Daemon {
     fn webhook(self: &Arc<Self>, json: &[u8]) -> Result<()> {
         let v: serde_json::Value = serde_json::from_slice(json).context("webhook is not JSON")?;
         let id = v["hook"].as_str().unwrap_or_default();
-        let Some((bot, name, secret)) = self.home.find_webhook(id) else {
+        let Some((bot, name, hook)) = self.home.find_webhook(id) else {
             eprintln!("botnessd: webhook for an unknown id");
             return Ok(());
         };
         let raw = v["body"].as_str().unwrap_or("");
-        // secret のある Webhook は X-Hub-Signature-256 が合わなければ捨てる
-        if let Some(s) = secret {
-            if !botness_core::github::verify(&s, raw.as_bytes(), v["headers"]["x-hub-signature-256"].as_str()) {
+        let h = &v["headers"];
+        let parsed: serde_json::Value = serde_json::from_str(raw).unwrap_or_default();
+        // 届いた記録（list_webhooks で見せる）。新しい 200 件だけ残す
+        let log = |result: &str, note: &str| {
+            let path = self.home.run_dir(&bot).join("webhook-calls.jsonl");
+            let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            let mut lines: Vec<String> = std::fs::read_to_string(&path).unwrap_or_default().lines().map(String::from).collect();
+            lines.push(serde_json::json!({"at": at, "hook": name, "result": result, "note": botness_core::tools::clip(note, 160, 0)}).to_string());
+            let keep = lines.len().saturating_sub(200);
+            let _ = std::fs::create_dir_all(self.home.run_dir(&bot));
+            let _ = std::fs::write(&path, lines[keep..].join("\n") + "\n");
+        };
+        // secret のある Webhook は署名が合わなければ捨てる（GitHub は X-Hub-Signature-256、Slack は X-Slack-Signature）
+        if let Some(s) = hook.secret() {
+            let ok = if h.get("x-slack-signature").is_some() {
+                botness_core::slack::verify(s, raw.as_bytes(), h["x-slack-request-timestamp"].as_str(), h["x-slack-signature"].as_str(), now_ms() / 1000)
+            } else {
+                botness_core::github::verify(s, raw.as_bytes(), h["x-hub-signature-256"].as_str())
+            };
+            if !ok {
                 eprintln!("botnessd: webhook {bot}:{name} dropped: bad signature");
+                log("bad_signature", "");
                 return Ok(());
             }
         }
+        // Slack の再送（3 秒で 2xx が返らなかったとき）は 1 回目と同じなので捨てる。URL の確認はリレーが答える
+        if h.get("x-slack-retry-num").is_some() || parsed["type"] == "url_verification" {
+            return Ok(());
+        }
+        let gh = h["x-github-event"].as_str().map(|e| botness_core::github::summary(e, &parsed) + "\n");
+        let sl = botness_core::slack::summary(&parsed).map(|s| s + "\n");
+        let first = gh.as_deref().or(sl.as_deref()).and_then(|s| s.lines().next()).unwrap_or("").to_string();
+        if !hook.accepts(h, &parsed) {
+            log("filtered", &first);
+            return Ok(());
+        }
+        log("delivered", &first);
         let ts = now_ms();
-        let headers: Vec<String> = v["headers"].as_object().into_iter().flatten().map(|(k, x)| format!("{k}: {}", x.as_str().unwrap_or(""))).collect();
-        // GitHub は要点を先に置き、本文は短く切る（PR の知らせは 60KB ほどある）
-        let gh = v["headers"]["x-github-event"].as_str().map(|e| botness_core::github::summary(e, &serde_json::from_str(raw).unwrap_or_default()) + "\n");
+        let headers: Vec<String> = h.as_object().into_iter().flatten().map(|(k, x)| format!("{k}: {}", x.as_str().unwrap_or(""))).collect();
+        // GitHub と Slack は要点を先に置き、本文は短く切る（PR の知らせは 60KB ほどある）
+        let gh = gh.or(sl);
         let (head, tail) = if gh.is_some() { (6 * 1024, 1024) } else { (16 * 1024, 4 * 1024) };
         let mut body = botness_core::tools::clip(raw, head, tail);
         // 切ったときは全文を /workspace/.webhooks/ に置く。ponytail: 消さずに溜まる。増えて困れば古いものを消す

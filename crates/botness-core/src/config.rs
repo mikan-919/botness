@@ -4,25 +4,66 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// webhooks.json の 1 件。secret の無いものは ID の文字列だけで書く（前からの形）
+/// webhooks.json の 1 件。secret も filter も無いものは ID の文字列だけで書く（前からの形）。
+/// secret は署名の検査に使う（GitHub は X-Hub-Signature-256、Slack は X-Slack-Signature）。filter は届いた本文の値の条件
 #[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub enum Hook {
     Id(String),
-    Signed { id: String, secret: String },
+    Full {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret: Option<String>,
+        /// 本文の場所（a.b.c、ヘッダーは header.x-github-event）→ 値（配列ならどれか）。すべて合えば起こす
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        filter: std::collections::BTreeMap<String, serde_json::Value>,
+    },
 }
 
 impl Hook {
     pub fn id(&self) -> &str {
         match self {
-            Hook::Id(id) | Hook::Signed { id, .. } => id,
+            Hook::Id(id) | Hook::Full { id, .. } => id,
         }
     }
     pub fn secret(&self) -> Option<&str> {
         match self {
-            Hook::Signed { secret, .. } => Some(secret),
+            Hook::Full { secret, .. } => secret.as_deref(),
             Hook::Id(_) => None,
         }
+    }
+    /// 中身から作り直す。secret も filter も無ければ ID の文字列だけの形にする
+    pub fn new(id: String, secret: Option<String>, filter: std::collections::BTreeMap<String, serde_json::Value>) -> Hook {
+        if secret.is_none() && filter.is_empty() {
+            Hook::Id(id)
+        } else {
+            Hook::Full { id, secret, filter }
+        }
+    }
+    pub fn filter(&self) -> std::collections::BTreeMap<String, serde_json::Value> {
+        match self {
+            Hook::Full { filter, .. } => filter.clone(),
+            Hook::Id(_) => Default::default(),
+        }
+    }
+    /// filter の条件をすべて満たすか。場所が header. で始まればヘッダー、それ以外は本文の JSON を a.b.c でたどる。
+    /// 条件の値が配列ならどれか 1 つと合えばよい。文字列と数・真偽は文字にして比べる
+    pub fn accepts(&self, headers: &serde_json::Value, body: &serde_json::Value) -> bool {
+        let text = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => s.clone(),
+            v => v.to_string(),
+        };
+        self.filter().iter().all(|(path, want)| {
+            let got = match path.strip_prefix("header.") {
+                Some(h) => headers.get(h.to_ascii_lowercase()),
+                None => path.split('.').try_fold(body, |v, k| v.get(k)),
+            };
+            let Some(got) = got else { return false };
+            match want {
+                serde_json::Value::Array(any) => any.iter().any(|w| text(w) == text(got)),
+                w => text(w) == text(got),
+            }
+        })
     }
 }
 
@@ -154,11 +195,9 @@ impl Home {
         std::fs::write(self.bot_dir(bot).join("webhooks.json"), serde_json::to_string_pretty(hooks)?)?;
         Ok(())
     }
-    /// Webhook の ID から (bot_id, 名前, secret) を引く
-    pub fn find_webhook(&self, id: &str) -> Option<(String, String, Option<String>)> {
-        self.list_bots()
-            .into_iter()
-            .find_map(|b| self.webhooks(&b).into_iter().find(|(_, h)| h.id() == id).map(|(n, h)| (b, n, h.secret().map(String::from))))
+    /// Webhook の ID から (bot_id, 名前, Webhook) を引く
+    pub fn find_webhook(&self, id: &str) -> Option<(String, String, Hook)> {
+        self.list_bots().into_iter().find_map(|b| self.webhooks(&b).into_iter().find(|(_, h)| h.id() == id).map(|(n, h)| (b, n, h)))
     }
 
     /// 永続コンテナ名。既定の ~/.botness なら botness-<bot_id>、別の場所なら場所のハッシュを挟んで衝突を避ける
@@ -545,5 +584,27 @@ mod secret_tests {
         assert!(home.save_secret("b", "bad name", "x").is_err());
         assert!(home.save_secret("b", "OK", "two\nlines").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::Hook;
+    use serde_json::json;
+
+    #[test]
+    fn filter_matches_body_paths_headers_and_lists() {
+        let f = json!({"action": ["opened", "reopened"], "pull_request.base.ref": "main", "header.x-github-event": "pull_request", "number": 7});
+        let h = Hook::new("id".into(), None, serde_json::from_value(f).unwrap());
+        let headers = json!({"x-github-event": "pull_request"});
+        let body = json!({"action": "reopened", "number": 7, "pull_request": {"base": {"ref": "main"}}});
+        assert!(h.accepts(&headers, &body));
+        assert!(!h.accepts(&headers, &json!({"action": "closed", "number": 7, "pull_request": {"base": {"ref": "main"}}})));
+        assert!(!h.accepts(&json!({"x-github-event": "push"}), &body));
+        assert!(!h.accepts(&headers, &json!({"action": "opened"})), "a missing path does not match");
+        assert!(Hook::new("id".into(), None, Default::default()).accepts(&headers, &json!({})));
+        // 古い形（{id, secret}）も読める
+        let old: Hook = serde_json::from_value(json!({"id": "x", "secret": "s"})).unwrap();
+        assert_eq!((old.id(), old.secret()), ("x", Some("s")));
     }
 }

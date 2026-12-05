@@ -29,6 +29,8 @@ pub struct BotRt {
     pub web_search: Option<String>,
     /// GitHub の token（.env の GITHUB_TOKEN）。無ければ github_comment を見せない。コンテナには渡さない
     pub github: Option<String>,
+    /// Slack の bot token（.env の SLACK_BOT_TOKEN）。無ければ slack_post / slack_read を見せない。コンテナには渡さない
+    pub slack: Option<String>,
     /// 実行中の shared task (task_id, attempt_id)
     pub shared_task: Mutex<Option<(String, i64)>>,
     /// 実行中の shared task で finish_task が呼ばれたときの要約。あれば wake の終わりに done、無ければ failed にする

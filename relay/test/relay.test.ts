@@ -49,6 +49,8 @@ const room2 = [...h2.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).j
 const hook = "0123456789abcdef0123456789abcdef";
 // 一度もつながったことのない部屋では預からない
 assert((await fetch(`${http}/h/${room2}/${hook}`, { method: "POST", body: "x" })).status === 404, "webhook rejected for an unused room");
+const ch = await fetch(`${http}/h/${room2}/${hook}`, { method: "POST", body: JSON.stringify({ type: "url_verification", challenge: "abc123" }) });
+assert(ch.status === 200 && (await ch.text()) === "abc123", "slack url_verification answered with the challenge");
 const d1 = new WebSocket(`${base}/d/${room2}`, { headers: { authorization: `Bearer ${secret2}` } } as any);
 await open(d1);
 d1.close();

@@ -41,6 +41,9 @@ export default {
       if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
       const body = await req.text();
       if (body.length > MAX_HOOK_BODY) return new Response("payload too large", { status: 413 });
+      // Slack の Events API は Request URL を登録するとき、challenge をそのまま返すよう求める（daemon を待たずにここで返す）
+      const challenge = slackChallenge(body);
+      if (challenge !== null) return new Response(challenge, { headers: { "content-type": "text/plain" } });
       const headers: Record<string, string> = {};
       req.headers.forEach((v, k) => {
         if (HOOK_HEADERS.test(k) && !k.startsWith("x-real")) headers[k] = v;
@@ -58,6 +61,16 @@ export default {
     return env.ROOM.get(env.ROOM.idFromName(m[2])).fetch(req);
   },
 };
+
+/// Slack の url_verification なら challenge を、ほかは null を返す
+export function slackChallenge(body: string): string | null {
+  try {
+    const v = JSON.parse(body);
+    return v?.type === "url_verification" && typeof v.challenge === "string" ? v.challenge : null;
+  } catch {
+    return null;
+  }
+}
 
 async function roomOf(secret: string): Promise<string> {
   const h = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret)));
