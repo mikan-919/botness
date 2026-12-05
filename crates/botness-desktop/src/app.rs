@@ -88,7 +88,7 @@ const GROW_GUESS: f32 = 240.;
 const TERM_FONT: f32 = 13.;
 const TERM_LINE: f32 = 18.;
 const TERM_HEIGHT: f32 = 300.;
-const TERM_PAD: f32 = 10.;
+const TERM_PAD: f32 = 16.;
 const TERM_SCROLLBACK: usize = 2000;
 
 /// ドラッグで大きさを変えている境目
@@ -1914,7 +1914,7 @@ impl BotnessApp {
         let b = self.model.selected_bot()?;
         let ws = self.ws.as_ref().filter(|w| w.bot_id == b.bot_id);
         let item = |icon: Icon, s: String| h_flex().gap_1().min_w_0().items_center().child(icon.size_3p5().text_color(c(pal::FAINT))).child(div().min_w_0().truncate().child(s));
-        let mut row = h_flex().px_2().gap_4().items_center().text_xs().text_color(c(pal::FAINT)).child(item(Icon::new(Ico::Brain), b.model_id.clone()));
+        let mut row = h_flex().px_4().gap_4().items_center().text_xs().text_color(c(pal::FAINT)).child(item(Icon::new(Ico::Brain), b.model_id.clone()));
         if let Some(w) = ws {
             row = row.child(item(Icon::new(IconName::Folder), w.focus.clone()));
             if let Some(r) = w.repos.first() {
@@ -3155,7 +3155,9 @@ impl BotnessApp {
                     .id(eid)
                     .gap_2p5()
                     .px_3()
-                    .h(px(34.))
+                    // 印を題の左端に揃え、押せる範囲（背景）だけ左右にはみ出させる
+                    .mx(px(-12.))
+                    .h(px(32.))
                     .items_center()
                     .rounded(px(8.))
                     .when(on, |d| d.bg(c(pal::SURFACE)))
@@ -3169,7 +3171,7 @@ impl BotnessApp {
                     .into_any_element()
             })
             .collect();
-        let mut actions = h_flex().gap_1().flex_wrap();
+        let mut actions = h_flex().gap_1().flex_wrap().justify_end();
         match i.kind.as_str() {
             "approval" => {
                 let args = p.get("args").map(|a| serde_json::to_string_pretty(a).unwrap_or_default()).unwrap_or_default();
@@ -3219,7 +3221,7 @@ impl BotnessApp {
                 let is_code = i.kind == "approval";
                 d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
             })
-            .when(!options.is_empty(), |d| d.child(v_flex().gap_2().children(options)))
+            .when(!options.is_empty(), |d| d.child(v_flex().gap_0p5().children(options)))
             // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
             .when(i.kind == "ask" && !failed && !is_fuse && !editing, |d| {
                 d.child(
@@ -3259,6 +3261,7 @@ impl BotnessApp {
                 .child(
                     h_flex()
                         .gap_1()
+                        .justify_end()
                         .child(button(k("submit"), label, Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))))
                         .child(button(k("cancel"), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
                             this.action = None;
