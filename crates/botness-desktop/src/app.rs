@@ -2855,11 +2855,15 @@ impl BotnessApp {
                 if source == "answer" {
                     // async の質問への答え: 問いを小さく、答えを吹き出しで
                     let (q, a) = split_answer(&body);
-                    let bubble =
-                        div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(md(format!("md-ans-{}", e.seq), a, window, cx));
-                    let who = div().text_xs().text_color(c(pal::MUTED)).child(source_label(source));
-                    let q = (!q.is_empty()).then(|| div().text_sm().text_color(c(pal::MUTED)).child(q.to_string()));
-                    return Self::turn(Some(e.created_at), Some(who), v_flex().gap_2().children(ctx_row).children(q).child(bubble)).into_any_element();
+                    // 人の答えなので、人の発言と同じ右寄せの吹き出し。上に何への答えかを小さく
+                    let head = if q.is_empty() { source_label(source).to_string() } else { format!("{} · {q}", source_label(source)) };
+                    let col = v_flex()
+                        .w_full()
+                        .items_end()
+                        .gap_1()
+                        .child(div().max_w(relative(0.8)).truncate().text_xs().text_color(c(pal::FAINT)).child(head))
+                        .child(div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-ans-{}", e.seq), a, window, cx)));
+                    return Self::turn(Some(e.created_at), None::<Div>, v_flex().gap_2().children(ctx_row).child(col)).into_any_element();
                 }
                 if matches!(source, "user" | "deliverable_changes") {
                     // 人の発言は右寄せの吹き出し（見出しは付けない）
