@@ -501,6 +501,8 @@ Review today's timeline and tidy MEMORY.md with update_memory.
 }
 ```
 
+Gmail、Google Calendar、Google Drive、Notion などのサービスは、それぞれの MCP サーバー（公式のもの、または Composio のように多くのサービスを 1 つにまとめた MCP）を `streamable_http` で書けば使えます。URL と鍵は各サービスの画面で発行し、鍵は `.env` に置いて `headers` から `${VAR}` で参照します。
+
 MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホストの環境変数と `~/.botness/.env` から展開します。ツール名は `mcp__<server>__<tool>` になり、既定では呼ぶたびに承認が必要です。起動に失敗したサーバーは飛ばし、TUI にエラーとして表示します。
 
 ## ツール
