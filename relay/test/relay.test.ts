@@ -71,5 +71,11 @@ r = await fetch(`${http}/h/${room2}/${hook}`, { method: "POST", body: "live" });
 assert(r.status === 202 && hookOf(await live).json.body === "live", "webhook delivered while online");
 assert((await fetch(`${http}/h/${room2}/nothex`, { method: "POST" })).status === 404, "bad hook id rejected");
 d2.close();
+
+// スマートフォン向けのクライアントは静的なファイルとして配る。ペアリングのページから開ける
+const m = await fetch(`${http}/m/`);
+assert(m.status === 200 && (await m.text()).includes("app.js"), "mobile client served");
+assert((await fetch(`${http}/m/app.js`)).status === 200, "mobile bundle built");
+assert((await (await fetch(`${http}/pair`)).text()).includes('"/m/" + location.hash'), "pair page links to the mobile client");
 console.log("ok");
 process.exit(0);

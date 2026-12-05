@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c1b19">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="botness">
+<title>botness</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+:root{--bg:#f7f6f3;--card:#fff;--text:#1c1b19;--muted:#6b6862;--line:#e2dfd8;--accent:#b7791f;--danger:#b4372f;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1b19;--card:#262522;--text:#ecebe7;--muted:#9a978f;--line:#3a3833;--accent:#e0a043;--danger:#e06c62}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,sans-serif;-webkit-tap-highlight-color:transparent;
+ padding:env(safe-area-inset-top) max(16px,env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
+main{max-width:40rem;margin:0 auto}
+header{display:flex;align-items:center;gap:.5rem;padding:.8rem 0}
+header h1{font-size:1.1rem;margin:0;flex:1}
+h2{font-size:.85rem;color:var(--muted);font-weight:600;margin:1.4rem 0 .5rem}
+#status{color:var(--danger);font-size:.85rem;min-height:1em}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.9rem;margin-bottom:.7rem;display:flex;flex-direction:column;gap:.55rem}
+.card.busy{opacity:.5;pointer-events:none}
+.lead{font-size:.8rem;color:var(--accent)}
+.main{font-weight:500;overflow-wrap:anywhere}
+.detail{font-size:.85rem;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;margin:0;max-height:12rem;overflow:auto}
+pre.detail{font-size:.75rem}
+.opts{display:flex;flex-direction:column;gap:.4rem}
+.opts label{display:flex;gap:.6rem;align-items:center;padding:.55rem .7rem;border:1px solid var(--line);border-radius:8px}
+.opts label:has(input:checked){border-color:var(--accent)}
+.opts input{accent-color:var(--accent);width:1.1rem;height:1.1rem;margin:0}
+textarea,input[type=url],input[type=text],select{width:100%;font:inherit;font-size:16px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.55rem .7rem}
+.bar{display:flex;flex-wrap:wrap;gap:.4rem}
+button{font:inherit;font-size:.9rem;min-height:44px;padding:0 1rem;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text);touch-action:manipulation}
+button.primary{background:var(--accent);border-color:var(--accent);color:#1c1b19}
+button.danger{color:var(--danger)}
+button.quiet{border-color:transparent;color:var(--muted);margin-left:auto}
+button:disabled{opacity:.6}
+#empty{color:var(--muted);font-size:.9rem}
+form{display:flex;flex-direction:column;gap:.5rem}
+</style>
+</head>
+<body>
+<main>
+<header><h1>botness</h1><button id="push" hidden></button></header>
+<div id="status"></div>
+<section id="pair" hidden>
+<form id="pairform"><label for="link">ペアリングのリンク</label><input id="link" type="url" required autocomplete="off"><button class="primary">ペアリング</button></form>
+</section>
+<section id="app" hidden>
+<h2>判断待ち</h2>
+<div id="items"></div>
+<p id="empty">ありません</p>
+<h2>メッセージ</h2>
+<form id="msgform"><select id="bot"></select><textarea id="msg" rows="3"></textarea><button class="primary">送信</button></form>
+</section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

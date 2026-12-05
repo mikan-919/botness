@@ -329,7 +329,7 @@ impl Model {
             DaemonToTui::Error { message, .. } => self.set_status(tf("botnessd reported an error: {message}", &[("message", &message)])),
             DaemonToTui::DevicePaired { device } => self.set_status(tf("paired a new device: {name}", &[("name", &device.name)])),
             DaemonToTui::DaemonInfo { host_name } => self.daemon_host = Some(host_name),
-            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::Models { .. } | DaemonToTui::TermOutput { .. } | DaemonToTui::TermExit { .. } => {}
+            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::Models { .. } | DaemonToTui::TermOutput { .. } | DaemonToTui::TermExit { .. } | DaemonToTui::PushKey { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::GlobalConfig { .. }

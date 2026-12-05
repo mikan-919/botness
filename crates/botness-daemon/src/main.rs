@@ -1,6 +1,7 @@
 //! botnessd: Bot 管理、Docker 制御、ホスト側 MCP、DeLM 基板、TUI IPC（仕様 2・7・8・9 章）。
 
 mod attach;
+mod push;
 mod relay;
 mod setup;
 mod term;
@@ -95,6 +96,8 @@ struct Daemon {
     relay: Option<Arc<relay::Relay>>,
     /// 人が開いた端末（term_id ごと）
     terms: Arc<term::Terms>,
+    /// Web Push（relay_url を指定したときだけ）
+    push: Option<Arc<push::Push>>,
 }
 
 #[tokio::main]
@@ -124,6 +127,10 @@ async fn run() -> Result<()> {
         Some(url) => Some(Arc::new(relay::Relay::open(&home, url, events.clone(), ctl_tx.clone())?)),
         None => None,
     };
+    let push = match &relay {
+        Some(r) => Some(Arc::new(push::Push::open(&home.root, &r.url)?)),
+        None => None,
+    };
     let webhook_base = relay.as_ref().map(|r| format!("{}/h/{}", r.url, botness_relay::room_of(&r.secret)));
     let host = Arc::new(DaemonHost { tui: TuiChannel { tx: events.clone() }, ctl: ctl_tx, webhook_base });
     let tracer = Tracer::append_file(&home.traces().join("botnessd.jsonl")).ok().map(Arc::new);
@@ -139,6 +146,7 @@ async fn run() -> Result<()> {
         routines_seen: Mutex::default(),
         relay: relay.clone(),
         terms: Arc::default(),
+        push: push.clone(),
     });
 
     let _ = std::fs::remove_file(home.daemon_sock());
@@ -161,6 +169,12 @@ async fn run() -> Result<()> {
         eprintln!("botnessd: relay {} (pair a device with `botness pair`)", r.url);
         let gate: Arc<dyn botness_relay::Gate> = r.clone();
         tokio::spawn(botness_relay::serve(r.url.clone(), r.secret.clone(), r.key.clone(), gate, relay_tx));
+        if let Some(p) = &push {
+            let (r, home, store) = (r.clone(), home.clone(), d.store.clone());
+            let devices = move || r.devices().into_iter().map(|x| x.public_key).collect();
+            let name = move |id: &str| summary(&home, &store, id).map(|b| b.name).unwrap_or_else(|| id.to_string());
+            tokio::spawn(p.clone().run(d.events.subscribe(), devices, name));
+        }
     }
 
     // 既存 Bot の取り込みと再開
@@ -206,18 +220,18 @@ async fn run() -> Result<()> {
             c = listener.accept() => {
                 if let Ok((s, _)) = c {
                     let (r, w) = s.into_split();
-                    tokio::spawn(d.clone().client(r, w, None));
+                    tokio::spawn(d.clone().client(r, w, None, None));
                 }
             }
             c = async { tcp.as_ref().unwrap().0.accept().await }, if tcp.is_some() => {
                 if let Ok((s, _)) = c {
                     let _ = s.set_nodelay(true);
                     let (r, w) = s.into_split();
-                    tokio::spawn(d.clone().client(r, w, tcp.as_ref().map(|t| t.1.clone())));
+                    tokio::spawn(d.clone().client(r, w, tcp.as_ref().map(|t| t.1.clone()), None));
                 }
             }
             Some(a) = relay_rx.recv() => {
-                tokio::spawn(d.clone().client(a.reader, a.writer, None));
+                tokio::spawn(d.clone().client(a.reader, a.writer, None, Some(a.client)));
             }
             _ = &mut shutdown => break,
         }
@@ -819,7 +833,14 @@ impl Daemon {
     }
 
     /// token が Some なら最初の行で `{"auth": token}` を要求する（TCP 接続）
-    async fn client(self: Arc<Self>, r: impl AsyncRead + Unpin + Send + 'static, mut w: impl AsyncWrite + Unpin + Send + 'static, token: Option<String>) {
+    async fn client(
+        self: Arc<Self>,
+        r: impl AsyncRead + Unpin + Send + 'static,
+        mut w: impl AsyncWrite + Unpin + Send + 'static,
+        token: Option<String>,
+        // リレー経由なら端末の公開鍵
+        device: Option<[u8; 32]>,
+    ) {
         let (tx, mut rx) = mpsc::unbounded_channel::<DaemonToTui>();
         let writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
@@ -855,6 +876,16 @@ impl Daemon {
                     continue;
                 }
             };
+            if let TuiToDaemon::SubscribePush { endpoint, p256dh, auth } = &msg {
+                let r = match (&self.push, device) {
+                    (Some(p), Some(dev)) => p.subscribe(&botness_relay::b64(&dev), endpoint, p256dh, auth),
+                    _ => Err(anyhow::anyhow!("push needs a device paired through the relay")),
+                };
+                if let Err(e) = r {
+                    let _ = tx.send(DaemonToTui::Error { code: "error".into(), message: format!("{e:#}") });
+                }
+                continue;
+            }
             if let TuiToDaemon::Subscribe { bot_id } = &msg {
                 let _ = tx.send(self.snapshot());
                 let _ = tx.send(DaemonToTui::DaemonInfo { host_name: host_name() });
@@ -1115,6 +1146,12 @@ impl Daemon {
                 let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
                 let _ = tx.send(DaemonToTui::PairLink { url: r.pair_link() });
             }
+            TuiToDaemon::GetPushKey => {
+                let p = self.push.as_ref().context("relay_url is not set in config.toml")?;
+                let _ = tx.send(DaemonToTui::PushKey { public_key: p.public_key() });
+            }
+            // client() で受ける（端末の鍵が要る）
+            TuiToDaemon::SubscribePush { .. } => {}
             TuiToDaemon::ListDevices => {
                 let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
                 let _ = tx.send(DaemonToTui::Devices { devices: r.devices() });

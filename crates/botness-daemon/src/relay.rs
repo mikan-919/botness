@@ -26,7 +26,7 @@ pub struct Relay {
     ctl: tokio::sync::mpsc::UnboundedSender<crate::Ctl>,
 }
 
-fn write_private(p: &Path, s: &str) -> Result<()> {
+pub(crate) fn write_private(p: &Path, s: &str) -> Result<()> {
     let tmp = p.with_extension("tmp");
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     std::io::Write::write_all(&mut f, s.as_bytes())?;
@@ -35,7 +35,7 @@ fn write_private(p: &Path, s: &str) -> Result<()> {
 }
 
 /// ファイルにあれば読み、無ければ作って保存する
-fn load_or(p: &Path, make: impl FnOnce() -> String) -> Result<String> {
+pub(crate) fn load_or(p: &Path, make: impl FnOnce() -> String) -> Result<String> {
     match std::fs::read_to_string(p) {
         Ok(s) if !s.trim().is_empty() => Ok(s.trim().to_string()),
         _ => {

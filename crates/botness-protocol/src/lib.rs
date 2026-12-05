@@ -375,6 +375,10 @@ pub enum TuiToDaemon {
     ListModels { request_id: String, provider: String, base_url: Option<String>, api_key: String },
     /// 直近 days 日（今日を含む）の LLM の使用量を Usage で返す。日の区切りは tz_offset_min（UTC からの分）で決める
     GetUsage { days: u32, tz_offset_min: i32 },
+    /// Web Push の applicationServerKey（VAPID の公開鍵）を PushKey で返す
+    GetPushKey,
+    /// この端末（リレー経由でペアリングしたもの）の Web Push の購読を登録する。新しい判断待ちが出ると知らせる
+    SubscribePush { endpoint: String, p256dh: String, auth: String },
 }
 
 pub const PAIR_LINK_TTL_SECS: u64 = 600;
@@ -449,6 +453,8 @@ pub enum DaemonToTui {
     Error { code: String, message: String },
     /// GetUsage の結果。日 × Bot × モデルごとの合計（新しい日から）
     Usage { rows: Vec<UsageRow> },
+    /// GetPushKey の結果（非圧縮の P-256 公開鍵、base64url）
+    PushKey { public_key: String },
 }
 
 /// LLM の使用量の 1 行

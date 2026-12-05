@@ -19,6 +19,9 @@ base64 = "0.22"
 libc = "0.2"
 botness-relay = { path = "../botness-relay" }
 toml_edit = "0.22"
+# Web Push（push.rs）。ring は TLS のためにすでに入っている。reqwest は botness-core と同じ設定
+ring = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
 toml = "1"

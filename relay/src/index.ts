@@ -4,6 +4,8 @@
 //   GET /d/<room>  daemon が接続する。Authorization: Bearer <secret>、room = sha256(secret) の先頭 32 桁
 //   GET /c/<room>  クライアントが接続する。daemon が接続していなければ 503
 //   GET /pair      ペアリングのリンクの入口。#以降（サーバーには届かない）を botness:// に渡してアプリを開く
+//                  または /m/#… に渡し、このブラウザ（スマートフォンの PWA）をペアリングする
+//   GET /m/        スマートフォン向けのクライアント（public/m/、静的なファイル。ブラウザで Noise を張る）
 //   POST /h/<room>/<hook>  Webhook。Bot が create_webhook で作った URL。本文と一部のヘッダーを daemon に渡す（暗号化しない）。
 //                  daemon がつながっていなければ部屋に預け、次につながったときに渡す
 //
@@ -164,17 +166,21 @@ a.btn{display:inline-block;padding:.6rem 1.2rem;border-radius:6px;background:#22
 <h1>botness のペアリング</h1>
 <p id="msg">下のボタンを押すと botness のデスクトップアプリが開き、この端末をペアリングします。</p>
 <p><a id="open" class="btn" href="#">botness で開く</a></p>
+<p><a id="web" class="btn" href="#">このブラウザで使う</a></p>
 <p>アプリが開かない場合は、botness のデスクトップアプリを一度起動してから、このページを開き直してください。</p>
 <script>
   // コードは # の後ろにあり、このサーバーには送られていない
   if (location.hash.length > 1) {
     const url = "botness://pair?relay=" + encodeURIComponent(location.origin) + location.hash;
     document.getElementById("open").href = url;
+    document.getElementById("web").href = "/m/" + location.hash;
     // ブラウザによっては、クリックを伴わない外部アプリの起動を止める。止められたらボタンで開く
-    location.href = url;
+    // スマートフォンにはアプリが無いので、自動では開かない
+    if (!/iPhone|iPad|Android/.test(navigator.userAgent)) location.href = url;
   } else {
     document.getElementById("msg").textContent = "リンクにペアリングのコードが含まれていません。";
     document.getElementById("open").remove();
+    document.getElementById("web").remove();
   }
 </script>
 </body></html>`;
