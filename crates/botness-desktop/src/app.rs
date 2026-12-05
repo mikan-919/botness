@@ -3193,9 +3193,9 @@ impl BotnessApp {
             .when(!in_panel, |d| d.ml(px(32. + GUTTER)).mr_8().mb_3())
             .p_4()
             .gap_2()
-            .rounded(px(8.))
+            .rounded(px(12.))
             .when(!in_panel, |d| d.bg(c(pal::AMBER_BG)))
-            .when(in_panel, |d| d.bg(c(pal::BG)).border_1().border_color(c(pal::LINE)))
+            .when(in_panel, |d| d.bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
             .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
             .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
             .when_some(detail, |d, text| {
