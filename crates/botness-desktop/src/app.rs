@@ -24,19 +24,19 @@ use tokio::sync::mpsc::UnboundedSender;
 
 /// 色。地はグラファイト、文字は陶器色、琥珀は判断待ちだけ
 pub mod pal {
-    pub const BG: u32 = 0x1A1C20;
-    pub const SIDEBAR: u32 = 0x16181B;
-    pub const SURFACE: u32 = 0x212429;
-    pub const HOVER: u32 = 0x24272C;
-    pub const LINE: u32 = 0x2C3036;
-    pub const TEXT: u32 = 0xE8E4DD;
-    pub const MUTED: u32 = 0x8B9098;
-    pub const FAINT: u32 = 0x5D626A;
+    pub const BG: u32 = 0x000000;
+    pub const SIDEBAR: u32 = 0x0F0F0F;
+    pub const SURFACE: u32 = 0x1C1C1C;
+    pub const HOVER: u32 = 0x171717;
+    pub const LINE: u32 = 0x232323;
+    pub const TEXT: u32 = 0xF5F5F5;
+    pub const MUTED: u32 = 0xA3A3A3;
+    pub const FAINT: u32 = 0x737373;
     pub const AMBER: u32 = 0xE2A54A;
-    pub const AMBER_BG: u32 = 0x262117;
+    pub const AMBER_BG: u32 = 0x1C170E;
     pub const ROSE: u32 = 0xD7727C;
-    pub const ADD_BG: u32 = 0x1D2620;
-    pub const DEL_BG: u32 = 0x2A1E21;
+    pub const ADD_BG: u32 = 0x0F1D13;
+    pub const DEL_BG: u32 = 0x221316;
     /// 差分の追加行数（削除は ROSE）
     pub const GREEN: u32 = 0x8FBF8A;
 }
@@ -1421,16 +1421,6 @@ impl BotnessApp {
     }
 
     /// タイムラインの発言者: 小さいアバターと名前（名前もその Bot の色）
-    fn bot_label(&self, id: &str) -> Div {
-        let b = self.model.bots.iter().find(|b| b.bot_id == id);
-        h_flex()
-            .gap_1p5()
-            .items_center()
-            .text_xs()
-            .child(self.bot_avatar(id, 14.))
-            .child(div().text_color(bot_color(id, b.and_then(|b| b.color.as_deref()))).child(self.model.name_of(id)))
-    }
-
     fn section(title: &'static str) -> Div {
 
 
@@ -2181,7 +2171,7 @@ impl BotnessApp {
         let muted = |s: String| div().min_w_0().truncate().text_color(c(pal::MUTED)).child(s).into_any_element();
         let strong = |s: String| div().min_w_0().truncate().text_color(c(pal::TEXT)).font_weight(FontWeight::MEDIUM).child(s).into_any_element();
         let section = || v_flex().py_2().border_t_1().border_color(c(pal::LINE));
-        let card = v_flex().w_full().max_h_full().py_1().bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).rounded(px(14.));
+        let card = v_flex().w_full().max_h_full().py_1().bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).rounded(px(14.));
         let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
 
         // 場所と取り直し
@@ -2576,7 +2566,7 @@ impl BotnessApp {
         v_flex()
             .w_full()
             .max_h_full()
-            .bg(c(pal::SURFACE))
+            .bg(c(pal::SIDEBAR))
             .border_1()
             .border_color(c(pal::LINE))
             .rounded(px(14.))
@@ -2715,7 +2705,7 @@ impl BotnessApp {
     }
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
-    fn turn(at: Option<i64>, who: impl IntoElement, body: impl IntoElement) -> Div {
+    fn turn(at: Option<i64>, who: Option<impl IntoElement>, body: impl IntoElement) -> Div {
         h_flex()
             .items_start()
             .px_8()
@@ -2724,7 +2714,7 @@ impl BotnessApp {
             .child(
                 div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
             )
-            .child(v_flex().flex_1().min_w_0().gap_1().child(who).child(body))
+            .child(v_flex().flex_1().min_w_0().gap_1().children(who).child(body))
     }
 
     /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す
@@ -2869,14 +2859,16 @@ impl BotnessApp {
                         div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(md(format!("md-ans-{}", e.seq), a, window, cx));
                     let who = div().text_xs().text_color(c(pal::MUTED)).child(source_label(source));
                     let q = (!q.is_empty()).then(|| div().text_sm().text_color(c(pal::MUTED)).child(q.to_string()));
-                    return Self::turn(Some(e.created_at), who, v_flex().gap_2().children(ctx_row).children(q).child(bubble)).into_any_element();
+                    return Self::turn(Some(e.created_at), Some(who), v_flex().gap_2().children(ctx_row).children(q).child(bubble)).into_any_element();
                 }
                 if matches!(source, "user" | "deliverable_changes") {
-                    // 人の発言は枠付きの吹き出しにして、Bot や botness の文と見分けられるようにする
+                    // 人の発言は右寄せの吹き出し（見出しは付けない）
                     let bubble = (!body.trim().is_empty()).then(|| {
-                        div().px_4().py_2p5().rounded(px(10.)).bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx))
+                        h_flex().w_full().justify_end().child(
+                            div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx)),
+                        )
                     });
-                    let who = div().text_xs().text_color(c(pal::MUTED)).child(source_label(source));
+                    let who = (source != "user").then(|| div().text_xs().text_color(c(pal::MUTED)).child(source_label(source)));
                     return Self::turn(Some(e.created_at), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
                 }
                 // Bot への依頼や botness の注記は、小さく畳んだ 1 行にする（開くと全文）
@@ -3040,7 +3032,7 @@ impl BotnessApp {
             }
             None => v_flex().gap_1().children(work),
         };
-        Self::turn(seqs.first().and_then(|s| self.model.entry(*s)).map(|e| e.created_at), self.bot_label(&bot), body).into_any_element()
+        Self::turn(seqs.first().and_then(|s| self.model.entry(*s)).map(|e| e.created_at), None::<Div>, body).into_any_element()
     }
 
     fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3712,8 +3704,8 @@ impl Render for BotnessApp {
                                     .px_4()
                                     .py_2()
                                     .gap_3()
-                                    .rounded(px(10.))
-                                    .bg(c(pal::SURFACE))
+                                    .rounded(px(16.))
+                                    .bg(c(pal::SIDEBAR))
                                     .border_1()
                                     .border_color(c(pal::LINE))
                                     .child(div().flex_1().child(Input::new(&self.prompt).appearance(false)))
