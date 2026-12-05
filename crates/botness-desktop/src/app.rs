@@ -646,7 +646,15 @@ impl BotnessApp {
             cx.subscribe_in(&setup.key, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&setup.url, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => this.send_prompt(window, cx),
+                InputEvent::PressEnter { secondary } => {
+                    // Ctrl+Enter（mac は Cmd+Enter）は割り込み: 作業中なら止めてから送り、すぐ読ませる
+                    if *secondary {
+                        if let Some(b) = this.model.selected_bot().filter(|b| b.status == BotStatus::Running) {
+                            this.send(TuiToDaemon::CancelBot { bot_id: b.bot_id.clone() });
+                        }
+                    }
+                    this.send_prompt(window, cx)
+                }
                 InputEvent::Change => this.update_mention(cx),
                 _ => {}
             }),
