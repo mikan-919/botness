@@ -5,6 +5,7 @@ pub mod config;
 pub mod context;
 pub mod delm;
 pub mod engine;
+pub mod github;
 pub mod llm;
 pub mod mcp;
 pub mod prefix;
