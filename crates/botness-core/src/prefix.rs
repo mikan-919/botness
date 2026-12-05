@@ -130,7 +130,8 @@ pub fn system_prompt(home: &Home, bot_id: &str, name: &str, condense: bool) -> S
         s.push_str("\n(none)");
     }
     for r in routines {
-        s.push_str(&format!("\n- {}: cron `{}`, mode {}{}", r.name, r.cron, r.mode.as_str(), if r.enabled { "" } else { " (disabled)" }));
+        let when = if r.at.is_some() { r.spec() } else { format!("cron `{}`", r.spec()) };
+        s.push_str(&format!("\n- {}: {when}, mode {}{}", r.name, r.mode.as_str(), if r.enabled { "" } else { " (disabled)" }));
     }
     s
 }

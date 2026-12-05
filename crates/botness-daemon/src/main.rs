@@ -420,11 +420,12 @@ impl Daemon {
         let mut rows = Vec::new();
         for r in routines.into_iter().filter(|r| r.enabled) {
             let sid = format!("{id}:{}", r.name);
+            let spec = r.spec();
             let next_run_at = match self.store.with(|db| db.schedule(&sid))? {
-                Some(o) if o.cron_expr == r.cron => o.next_run_at,
-                _ => routine::next_run(&r.cron)?,
+                Some(o) if o.cron_expr == spec => o.next_run_at,
+                _ => routine::next_run(&spec)?,
             };
-            rows.push(Schedule { schedule_id: sid, bot_id: id.into(), kind: r.mode.as_str().into(), cron_expr: r.cron, prompt: r.prompt, next_run_at });
+            rows.push(Schedule { schedule_id: sid, bot_id: id.into(), kind: r.mode.as_str().into(), cron_expr: spec, prompt: r.prompt, next_run_at });
         }
         self.store.with(|db| db.replace_schedules(id, &rows))?;
         self.routines_seen.lock().unwrap().insert(id.into(), seen);
@@ -493,8 +494,8 @@ impl Daemon {
                 return Ok(());
             }
             let entries = self.store.with(|db| db.entries(id))?;
-            let mode = if engine::has_work(&entries) {
-                Mode::Normal
+            let (mode, routine_run) = if engine::has_work(&entries) {
+                (Mode::Normal, None)
             } else {
                 let next = self.ingest_next(&rt)?;
                 if next.is_some() {
@@ -515,6 +516,10 @@ impl Daemon {
             *slot.cancel.lock().unwrap() = cancel.clone();
             let on_wait = if rt.cfg.unattended { OnWait::AutoApprove } else { OnWait::Block };
             let end = self.engine.wake(&rt, mode, on_wait, &cancel).await;
+            // ルーチンで起こした wake の成否を数える（人間待ちと取り消しは数えない）
+            if let (Some(name), Ok(WakeEnd::Done(_)) | Err(_)) = (&routine_run, &end) {
+                self.routine_result(id, name, end.as_ref().err().map(|e| format!("{e:#}")));
+            }
             let task = rt.shared_task.lock().unwrap().clone();
             if !matches!(end, Ok(WakeEnd::Done(_)) | Ok(WakeEnd::Cancelled) | Err(_)) {
                 return Ok(()); // 人間待ち。shared task のリースは heartbeat が延長し続ける
@@ -560,7 +565,7 @@ impl Daemon {
     }
 
     /// pending_messages から次のまとまりを取り込む。戻り値は wake のモード
-    fn ingest_next(&self, rt: &BotRt) -> Result<Option<Mode>> {
+    fn ingest_next(&self, rt: &BotRt) -> Result<Option<(Mode, Option<String>)>> {
         let id = rt.cfg.bot_id.as_str();
         loop {
             let pending = self.store.with(|db| db.pending(id))?;
@@ -585,7 +590,11 @@ impl Daemon {
                     }
                     self.engine.ingest(id, &first.request_id, "schedule", &format!("{}{}", prefix::routine_header(name, r.mode), first.content))?;
                     self.store.with(|db| db.delete_pending(first.msg_id))?;
-                    return Ok(Some(r.mode));
+                    // 一度きりのものは取り込んだら止める
+                    if r.at.is_some() {
+                        routine::disable(&self.home, id, name)?;
+                    }
+                    return Ok(Some((r.mode, Some(name.to_string()))));
                 }
                 "shared_task" => {
                     let parsed = first.request_id.strip_prefix("shared_task:").and_then(|r| r.rsplit_once(':'));
@@ -594,14 +603,14 @@ impl Daemon {
                     }
                     self.engine.ingest(id, &first.request_id, "shared_task", &first.content)?;
                     self.store.with(|db| db.delete_pending(first.msg_id))?;
-                    return Ok(Some(Mode::Normal));
+                    return Ok(Some((Mode::Normal, None)));
                 }
                 _ => {
                     for p in pending.iter().take_while(|p| p.source != "schedule" && p.source != "shared_task") {
                         self.engine.ingest(id, &p.request_id, &p.source, &p.content)?;
                         self.store.with(|db| db.delete_pending(p.msg_id))?;
                     }
-                    return Ok(Some(Mode::Normal));
+                    return Ok(Some((Mode::Normal, None)));
                 }
             }
         }
@@ -728,6 +737,13 @@ impl Daemon {
         let Some(rt) = slot.rt.lock().await.clone() else { return };
         let cwd = self.home.focus(&s.bot_id);
         let r = rt.runner.exec(runner::next_id(), &cmd, Some(&cwd), 120_000, false, |_, _| {}, &CancellationToken::new()).await;
+        // 0 以外の終了コードも失敗として数える
+        let failed = match &r {
+            Ok(r) if r.exit_code == Some(0) => None,
+            Ok(r) => Some(format!("`{cmd}` exited with {}: {}", r.exit_code.map_or("none".into(), |c| c.to_string()), botness_core::tools::clip(&r.stderr, 1024, 256))),
+            Err(e) => Some(format!("`{cmd}` could not run: {e:#}")),
+        };
+        self.routine_result(&s.bot_id, &name, failed);
         let out = match r {
             Ok(r) => format!("exit_code={}\n{}{}", r.exit_code.map_or("none".into(), |c| c.to_string()), r.stdout, r.stderr),
             Err(e) => return eprintln!("botnessd: watch {} failed: {e:#}", s.schedule_id),
@@ -747,6 +763,34 @@ impl Daemon {
                 self.kick(&s.bot_id);
             }
             Err(e) => self.error("watch", &e),
+        }
+    }
+
+    /// ルーチンの成否を数える。failed は失敗の理由。数は run/<bot>/fail-<name> に置き、成功で消す。
+    /// max_failures 回続けて失敗したら enabled: false にし、人間に提案の項目で知らせる（承認すると Bot に直させる）
+    fn routine_result(self: &Arc<Self>, bot: &str, name: &str, failed: Option<String>) {
+        let file = self.home.run_dir(bot).join(format!("fail-{name}"));
+        let Some(why) = failed else {
+            let _ = std::fs::remove_file(&file);
+            return;
+        };
+        let n = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0) + 1;
+        let max = routine::load(&self.home, bot, name).ok().flatten().map_or(0, |r| r.max_failures);
+        eprintln!("botnessd: routine {bot}:{name} failed ({n}/{max}): {why}");
+        if max == 0 || n < max {
+            let _ = std::fs::create_dir_all(self.home.run_dir(bot));
+            let _ = std::fs::write(&file, n.to_string());
+            return;
+        }
+        let _ = std::fs::remove_file(&file);
+        let r = routine::disable(&self.home, bot, name).and_then(|()| {
+            let title = format!("Routine `{name}` failed {n} times in a row and was disabled. Fix it and enable it again?");
+            let body = format!("Last failure: {why}\nIt stays off until routines/{name}.md is rewritten with `enabled: true`.");
+            self.store.with(|db| db.create_item(bot, "suggestion", false, &title, &serde_json::json!({"body": body}), None, None, None))
+        });
+        match r {
+            Ok(item) => self.emit(DaemonToTui::ItemCreated { item: item.summary() }),
+            Err(e) => self.error(&format!("routine {bot}:{name}"), &e),
         }
     }
 

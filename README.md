@@ -416,11 +416,13 @@ deny = []                        # 名前が一致したツールは常に拒否
 
 ```markdown
 ---
-cron: 0 23 * * *             # 必須。5 項目（分 時 日 月 曜日）、ローカル時刻
+cron: 0 23 * * *             # cron か at のどちらかが必須。5 項目（分 時 日 月 曜日）、ローカル時刻
 mode: memory_upkeep          # normal（既定）| look_around | memory_upkeep
 only_on_active_days: true    # その日に Bot が動いていなければ起こさない（既定 false）
 enabled: true                # 既定 true
 watch: gh run list -L1       # 書けば、その時刻にこのコマンドを Bot のコンテナで走らせ、出力か終了コードが前回と変わったときだけ起こす
+tz: Asia/Tokyo               # cron と at を読む時間帯（IANA 名）。既定は PC のローカル時刻
+max_failures: 3              # 続けてこの回数失敗したら止める（0 で止めない。既定 3）
 ---
 Review today's timeline and tidy MEMORY.md with update_memory.
 ```
@@ -432,6 +434,10 @@ Review today's timeline and tidy MEMORY.md with update_memory.
 | `memory_upkeep` | 読取専用のツールと `update_memory`（記憶整理。半分以上を消す書き換えは差し戻す） |
 
 `watch:` を書いたルーチンは見張りになります。時刻ごとにコマンドを作業場所で走らせ、出力か終了コードが前回と変わったときだけ、本文に新しい出力を添えて Bot を起こします。初回は出力を覚えるだけで起こしません。前回の出力は `run/<bot_id>/watch-<name>` に置きます。Bot は `write_routine` で見張りを自分で登録できるので、`gh` や `curl` を使えば CI の結果、新しい Issue、Web ページの変化に反応できます。
+
+`cron:` の代わりに `at: 2026-12-06T09:00` と書くと、その時刻に一度だけ起こします。`+09:00` や `Z` のような時差も書けます。時差が無ければ `tz:` の時間帯（無ければ PC のローカル時刻）として読みます。Bot が取り込んだ時点で daemon がファイルの `enabled:` を `false` に書き換えます。過ぎた時刻は `write_routine` が受け付けません。`at:` と `watch:` は併用できません。
+
+ルーチンの失敗は、起こした wake がエラーで終わったときと、`watch:` のコマンドが 0 以外の終了コードで終わったか走らなかったときに数えます。`max_failures:` 回続けて失敗すると、daemon がファイルの `enabled:` を `false` に書き換え、受信箱に提案の項目を積みます。承認すると Bot に直すよう伝わります。続けた回数は `run/<bot_id>/fail-<name>` に置き、成功すると消えます。止まったルーチンは `enabled: true` で書き直すと戻ります。
 
 `examples/software-factory/common/routines/memory-upkeep.md`（記憶整理）と `examples/software-factory/bots/qa/routines/look-around.md`（見回り）が例です。
 
