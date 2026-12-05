@@ -2788,7 +2788,7 @@ impl BotnessApp {
         }
         let pending = result.is_none();
         if pending && waiting {
-            parts.push(div().flex_none().text_color(c(pal::AMBER)).child("· waiting for you").into_any_element());
+            parts.push(div().flex_none().text_color(c(pal::AMBER)).child(format!("· {}", t("Waiting on you"))).into_any_element());
         }
         let color = if err { c(pal::ROSE) } else { c(pal::MUTED) };
         let body: Option<AnyElement> = result.map(|r| match superseded_reason(&r) {
@@ -3118,7 +3118,7 @@ impl BotnessApp {
                     cx.notify();
                 });
                 let (eid, on) = (k(&format!("opt{n}")), picked.contains(&n));
-                // 選択肢は枠付きの行にして、選んだ行は琥珀色で示す
+                // 選択肢は枠のない行。選んだ行は印を琥珀色にし、行の背景を少し上げる
                 let mark = div()
                     .size(px(16.))
                     .flex_none()
@@ -3138,10 +3138,8 @@ impl BotnessApp {
                     .px_3()
                     .h(px(34.))
                     .items_center()
-                    .bg(c(pal::BG))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(c(if on { pal::AMBER } else { pal::LINE }))
+                    .rounded(px(8.))
+                    .when(on, |d| d.bg(c(pal::SURFACE)))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(pal::HOVER)))
                     .text_sm()
