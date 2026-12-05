@@ -337,7 +337,7 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 ```text
 ~/.botness/
 ├── config.toml            全体設定（プロバイダ、既定モデル、イメージなど）
-├── .env                   秘密情報（KEY=VALUE）。mcp.json の ${VAR} から参照。PARALLEL_API_KEY（web_search）、GITHUB_TOKEN（github_comment）、SLACK_BOT_TOKEN（slack_post / slack_read）もここに置く
+├── .env                   秘密情報（KEY=VALUE）。mcp.json の ${VAR} から参照。PARALLEL_API_KEY（web_search）、GITHUB_TOKEN（github_comment）、SLACK_BOT_TOKEN（slack_post / slack_read）、LINEAR_API_KEY（linear_comment）もここに置く
 ├── daemon.sock            botnessd との通信（0600）
 ├── daemon.token           daemon_tcp を使うときの認証トークン（0600）
 ├── relay.key              relay_url を使うときの daemon の鍵（0600）
@@ -505,6 +505,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 切ったときは全文を `/workspace/.webhooks/<名前>-<時刻>.txt` に置き、その場所を知らせに書く |
 | `github_comment` | ホスト | 必要 | GitHub の Issue / PR にコメントを付け、コメントの URL を返す（引数は `repo`（`owner/name`）、`number`、`body`）。`~/.botness/.env` の `GITHUB_TOKEN` を使い、token はコンテナに渡さない。`GITHUB_TOKEN` があるときだけ使える（足したら Bot の設定を読み直す）。`[approval]` の `allow` に `github_comment` を挙げると承認なしで実行する |
 | `slack_post` / `slack_read` | ホスト | 投稿は必要 | Slack に Bot として投稿する（`channel`、`text`、`thread_ts` でスレッドに返す）／チャンネルの最近のメッセージかスレッドを読む。`~/.botness/.env` の `SLACK_BOT_TOKEN`（`chat:write`、`channels:history` などの権限を付けた Bot User OAuth Token）を使い、token はコンテナに渡さない。`SLACK_BOT_TOKEN` があるときだけ使える。`[approval]` の `allow` に `slack_post` を挙げると承認なしで投稿する |
+| `linear_comment` | ホスト | 必要 | Linear の Issue（ID か `ENG-42` のような識別子）にコメントを付け、URL を返す。`~/.botness/.env` の `LINEAR_API_KEY` を使い、キーはコンテナに渡さない。`LINEAR_API_KEY` があるときだけ使える。Linear の Webhook を `create_webhook` の URL に向け、Linear が示す署名の秘密を `signing_secret` に渡すと、`Linear-Signature` を確かめ、種類・Issue・題・コメント・URL・送り主と返す先の要約を先頭に置く |
 | `load_skill` | ホスト | 不要 | Skill の本文を読み込む |
 | `search_history` / `read_history` | ホスト | 不要 | 全タイムラインの全文検索、元の内容の取得 |
 | `read_memory` / `update_memory` | ホスト | 不要 | MEMORY.md の読み書き（書く前に版を保存） |

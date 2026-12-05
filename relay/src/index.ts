@@ -26,7 +26,7 @@ const MAX_HOOK_BODY = 60_000; // フレームの上限に収まる大きさ
 const MAX_HELD_HOOKS = 200; // daemon がつながっていない間に預かる数
 const HOOK_RE = /^[0-9a-f]{32}$/;
 // daemon に渡すヘッダー。認証情報や Cloudflare が足したものは渡さない
-const HOOK_HEADERS = /^(content-type|user-agent|x-(?!forwarded)[a-z0-9-]+)$/;
+const HOOK_HEADERS = /^(content-type|user-agent|linear-[a-z0-9-]+|x-(?!forwarded)[a-z0-9-]+)$/;
 const MAX_FRAME = 70_000; // Noise の 1 メッセージ（65535）+ ヘッダー
 const MAX_CLIENTS = 16;
 const ROOM_RE = /^[0-9a-f]{32}$/;

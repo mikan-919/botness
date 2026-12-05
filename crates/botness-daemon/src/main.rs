@@ -350,6 +350,7 @@ impl Daemon {
             web_search: env.get("PARALLEL_API_KEY").filter(|k| !k.is_empty()).cloned(),
             github: env.get("GITHUB_TOKEN").filter(|k| !k.is_empty()).cloned(),
             slack: env.get("SLACK_BOT_TOKEN").filter(|k| !k.is_empty()).cloned(),
+            linear: env.get("LINEAR_API_KEY").filter(|k| !k.is_empty()).cloned(),
             cfg,
             runner: client,
             mcp: Arc::new(hub),
@@ -750,7 +751,9 @@ impl Daemon {
         };
         // secret のある Webhook は署名が合わなければ捨てる（GitHub は X-Hub-Signature-256、Slack は X-Slack-Signature）
         if let Some(s) = hook.secret() {
-            let ok = if h.get("x-slack-signature").is_some() {
+            let ok = if h.get("linear-signature").is_some() {
+                botness_core::linear::verify(s, raw.as_bytes(), h["linear-signature"].as_str())
+            } else if h.get("x-slack-signature").is_some() {
                 botness_core::slack::verify(s, raw.as_bytes(), h["x-slack-request-timestamp"].as_str(), h["x-slack-signature"].as_str(), now_ms() / 1000)
             } else {
                 botness_core::github::verify(s, raw.as_bytes(), h["x-hub-signature-256"].as_str())
@@ -767,6 +770,7 @@ impl Daemon {
         }
         let gh = h["x-github-event"].as_str().map(|e| botness_core::github::summary(e, &parsed) + "\n");
         let sl = botness_core::slack::summary(&parsed).map(|s| s + "\n");
+        let sl = sl.or_else(|| h.get("linear-event").and_then(|_| botness_core::linear::summary(&parsed)).map(|s| s + "\n"));
         let first = gh.as_deref().or(sl.as_deref()).and_then(|s| s.lines().next()).unwrap_or("").to_string();
         if !hook.accepts(h, &parsed) {
             log("filtered", &first);
