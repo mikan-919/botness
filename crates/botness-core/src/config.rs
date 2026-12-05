@@ -4,6 +4,28 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// webhooks.json の 1 件。secret の無いものは ID の文字列だけで書く（前からの形）
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum Hook {
+    Id(String),
+    Signed { id: String, secret: String },
+}
+
+impl Hook {
+    pub fn id(&self) -> &str {
+        match self {
+            Hook::Id(id) | Hook::Signed { id, .. } => id,
+        }
+    }
+    pub fn secret(&self) -> Option<&str> {
+        match self {
+            Hook::Signed { secret, .. } => Some(secret),
+            Hook::Id(_) => None,
+        }
+    }
+}
+
 /// `~/.botness/` のレイアウト
 #[derive(Debug, Clone)]
 pub struct Home {
@@ -95,17 +117,19 @@ impl Home {
         self.container_to_host(bot, &self.focus(bot)).unwrap_or_else(|| self.workspace(bot))
     }
 
-    /// Bot が作った Webhook（名前 → 推測できない ID）。bots/<bot_id>/webhooks.json
-    pub fn webhooks(&self, bot: &str) -> std::collections::BTreeMap<String, String> {
+    /// Bot が作った Webhook（名前 → 推測できない ID と、あれば署名の secret）。bots/<bot_id>/webhooks.json
+    pub fn webhooks(&self, bot: &str) -> std::collections::BTreeMap<String, Hook> {
         std::fs::read_to_string(self.bot_dir(bot).join("webhooks.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
-    pub fn save_webhooks(&self, bot: &str, hooks: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    pub fn save_webhooks(&self, bot: &str, hooks: &std::collections::BTreeMap<String, Hook>) -> anyhow::Result<()> {
         std::fs::write(self.bot_dir(bot).join("webhooks.json"), serde_json::to_string_pretty(hooks)?)?;
         Ok(())
     }
-    /// Webhook の ID から (bot_id, 名前) を引く
-    pub fn find_webhook(&self, id: &str) -> Option<(String, String)> {
-        self.list_bots().into_iter().find_map(|b| self.webhooks(&b).into_iter().find(|(_, v)| v == id).map(|(n, _)| (b, n)))
+    /// Webhook の ID から (bot_id, 名前, secret) を引く
+    pub fn find_webhook(&self, id: &str) -> Option<(String, String, Option<String>)> {
+        self.list_bots()
+            .into_iter()
+            .find_map(|b| self.webhooks(&b).into_iter().find(|(_, h)| h.id() == id).map(|(n, h)| (b, n, h.secret().map(String::from))))
     }
 
     /// 永続コンテナ名。既定の ~/.botness なら botness-<bot_id>、別の場所なら場所のハッシュを挟んで衝突を避ける

@@ -257,6 +257,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, 
         let rt = BotRt {
             llm: Llm::from_provider(&cfg.provider, &env),
             web_search: env.get("PARALLEL_API_KEY").filter(|k| !k.is_empty()).cloned(),
+            github: env.get("GITHUB_TOKEN").filter(|k| !k.is_empty()).cloned(),
             cfg: cfg.clone(),
             runner: client,
             mcp: Arc::new(mcp),
