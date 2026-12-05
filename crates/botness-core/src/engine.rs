@@ -431,6 +431,11 @@ impl Engine {
                             args = resp["args_json"].clone();
                         }
                     }
+                    "commented" if name == "request_secret" => {
+                        let n = args["name"].as_str().unwrap_or("");
+                        decided = Some(ToolOutput::text(format!("Stored. ${n} is now set as an environment variable in your bash commands. Use it by name; never print or echo it.")))
+                    }
+                    _ if name == "request_secret" => decided = Some(ToolOutput::error("the human did not provide the secret")),
                     "commented" if name == "ask_user" => {
                         decided = Some(ToolOutput::text(format!("The human replied: {}", resp["message"].as_str().unwrap_or(""))))
                     }
@@ -477,6 +482,9 @@ impl Engine {
         let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
         let (kind, title, payload) = if call.name == "ask_user" {
             ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name, "options": call.arguments["options"], "multiple": call.arguments["multiple"]}))
+        } else if call.name == "request_secret" {
+            let n = call.arguments["name"].as_str().unwrap_or("");
+            ("secret", format!("Secret: {n}"), json!({"tool_name": call.name, "name": n, "reason": call.arguments["reason"]}))
         } else if call.name == "propose_soul_edit" {
             ("approval", "SOUL.md edit".to_string(), json!({"tool_name": call.name, "args": call.arguments}))
         } else {
@@ -531,6 +539,8 @@ impl Engine {
         stats: &mut Option<TurnStats>,
     ) -> Result<()> {
         let id = bot.cfg.bot_id.as_str();
+        // 秘密の値は、どのツールの出力に出ても伏せてから記録する（LLM にも人の画面にも渡さない）
+        let out = ToolOutput { content: tools::redact(&out.content, &self.home.secrets(id)), ..out };
         let mut payload = json!({"tool_call_id": call.id, "name": call.name, "content": out.content, "is_error": out.is_error});
         if let Some((mime, data)) = &out.image {
             payload["image"] = json!({"mime": mime, "data": data});
@@ -705,6 +715,12 @@ impl Engine {
                     bail!("edit_and_approve only applies to approval items");
                 }
                 ("approved", Some(json!({"args_json": args_json})))
+            }
+            // 秘密の値はここで Bot の secrets.env に移し、記録には残さない
+            ItemDecision::Reply { message } if item.kind == "secret" => {
+                let name = item.payload["name"].as_str().unwrap_or("");
+                self.home.save_secret(&item.bot_id, name, message.trim())?;
+                ("commented", Some(json!({"message": "(stored)"})))
             }
             ItemDecision::Reply { message } => ("commented", Some(json!({"message": message}))),
             ItemDecision::RequestChanges { line_comments, summary } => ("commented", Some(json!({"line_comments": line_comments, "summary": summary}))),

@@ -185,10 +185,11 @@ impl RunnerClient {
         cwd: Option<&str>,
         timeout_ms: u64,
         read_only: bool,
+        env: Vec<(String, String)>,
         mut on_output: impl FnMut(StreamKind, &str),
         cancel: &CancellationToken,
     ) -> Result<ExecResult> {
-        let mut rx = self.request(id, HostToRunner::ExecStart { id, cmd: cmd.into(), cwd: cwd.map(Into::into), timeout_ms, read_only }).await?;
+        let mut rx = self.request(id, HostToRunner::ExecStart { id, cmd: cmd.into(), cwd: cwd.map(Into::into), timeout_ms, read_only, env }).await?;
         let (mut stdout, mut stderr) = (String::new(), String::new());
         let mut cancel_sent = false;
         let r = loop {

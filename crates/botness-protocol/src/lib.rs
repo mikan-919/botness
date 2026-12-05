@@ -56,7 +56,16 @@ pub enum ErrorCode {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostToRunner {
     Ping { id: u64 },
-    ExecStart { id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: bool },
+    ExecStart {
+        id: u64,
+        cmd: String,
+        cwd: Option<String>,
+        timeout_ms: u64,
+        read_only: bool,
+        /// コマンドに足す環境変数（Bot の秘密の値など）。古い runner は無視する
+        #[serde(default)]
+        env: Vec<(String, String)>,
+    },
     ExecCancel { id: u64 },
     ExecFetch { id: u64 },
     FsRead { id: u64, path: String, offset: Option<usize>, limit: Option<usize> },

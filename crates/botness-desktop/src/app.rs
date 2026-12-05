@@ -512,6 +512,7 @@ fn item_label(kind: &str) -> &'static str {
         "ask" => t("Question"),
         "deliverable" => t("Deliverable"),
         "suggestion" => t("Suggestion"),
+        "secret" => t("Secret"),
         _ => t("Waiting on you"),
     }
 }
@@ -1163,6 +1164,8 @@ impl BotnessApp {
     }
 
     fn start_action(&mut self, action: Action, prefill: String, window: &mut Window, cx: &mut Context<Self>) {
+        // 秘密を求める項目への返事は伏せ字で打つ
+        let secret = matches!(&action, Action::Reply(id) if self.model.items.iter().any(|i| &i.item_id == id && i.kind == "secret"));
         let placeholder = match &action {
             Action::Reply(_) => t("Write a reply").to_string(),
             Action::Deny(_) => t("Why not? The bot sees this (optional)").into(),
@@ -1171,6 +1174,7 @@ impl BotnessApp {
         };
         self.action_input.update(cx, |s, cx| {
             s.set_placeholder(placeholder, window, cx);
+            s.set_masked(secret, window, cx);
             s.set_value(prefill, window, cx);
         });
         self.action = Some(action);
@@ -3450,6 +3454,7 @@ impl BotnessApp {
             "ask" if i.blocks_bot => (tf("{who} asks and waits", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "ask" => (tf("{who} asks", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "deliverable" => (tf("{who} submitted work for review", &[("who", &who)]), i.title.clone()),
+            "secret" => (tf("{who} asks for a secret", &[("who", &who)]), p["name"].as_str().unwrap_or("").to_string()),
             _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
         };
         let detail: Option<String> = match i.kind.as_str() {
@@ -3459,6 +3464,7 @@ impl BotnessApp {
             }),
             "deliverable" => p["summary"].as_str().map(String::from),
             "suggestion" => p["body"].as_str().map(String::from),
+            "secret" => p["reason"].as_str().map(String::from),
             "ask" if failed => p["question"].as_str().map(String::from),
             _ => None,
         };
@@ -3549,6 +3555,8 @@ impl BotnessApp {
             }
             // 質問は自由回答の欄をいつも出すので、返信のボタンは要らない
             "ask" => {}
+            // 秘密は伏せ字の欄にだけ入れる（返信の欄を下に出す）
+            "secret" => {}
             "deliverable" => {
                 actions = actions.child(button(k("accept"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)));
                 if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
@@ -3583,7 +3591,7 @@ impl BotnessApp {
             })
             .when(!options.is_empty(), |d| d.child(v_flex().gap_0p5().children(options)))
             // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
-            .when(i.kind == "ask" && !failed && !is_fuse && !editing, |d| {
+            .when((i.kind == "ask" && !failed && !is_fuse || i.kind == "secret") && !editing, |d| {
                 d.child(
                     div()
                         .id(k("reply"))

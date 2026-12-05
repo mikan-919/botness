@@ -49,6 +49,35 @@ impl Home {
     pub fn env_file(&self) -> PathBuf {
         self.root.join(".env")
     }
+    /// Bot ごとの秘密の値（request_secret で人が渡したもの）。NAME=値 の行で、0600
+    pub fn secrets_file(&self, bot: &str) -> PathBuf {
+        self.bot_dir(bot).join("secrets.env")
+    }
+    /// Bot の秘密の値（名前と値）。bash の環境変数にし、ツールの出力からは伏せる
+    pub fn secrets(&self, bot: &str) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.secrets_file(bot))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('='))
+            .map(|(k, v)| (k.trim().to_string(), v.to_string()))
+            .filter(|(k, _)| !k.is_empty())
+            .collect()
+    }
+    /// 秘密の値を足す（同じ名前は置き換える）。名前は環境変数として使える形（A-Z、0-9、_）だけ
+    pub fn save_secret(&self, bot: &str, name: &str, value: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(valid_secret_name(name), "`{name}` is not a valid name (use A-Z, 0-9 and _)");
+        anyhow::ensure!(!value.contains('\n'), "the value must be a single line");
+        let mut all: Vec<(String, String)> = self.secrets(bot).into_iter().filter(|(k, _)| k != name).collect();
+        all.push((name.to_string(), value.to_string()));
+        let body: String = all.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        let path = self.secrets_file(bot);
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+        std::io::Write::write_all(&mut o.open(&path)?, body.as_bytes())?;
+        Ok(())
+    }
     pub fn daemon_sock(&self) -> PathBuf {
         self.root.join("daemon.sock")
     }
@@ -494,5 +523,27 @@ mod tests {
         assert_eq!(expand_env("Bearer ${FOO_TEST_VAR}!", &env).unwrap(), "Bearer bar!");
         assert!(expand_env("${NOPE_NOT_SET_X}", &env).is_err());
         std::fs::remove_dir_all(&home.root).unwrap();
+    }
+}
+
+/// 環境変数として使える名前か（英大文字・数字・_、先頭は数字以外）
+pub fn valid_secret_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+#[cfg(test)]
+mod secret_tests {
+    #[test]
+    fn secrets_round_trip_and_replace() {
+        let dir = std::env::temp_dir().join(format!("bn-sec-{}", std::process::id()));
+        let home = super::Home::new(&dir);
+        std::fs::create_dir_all(home.bot_dir("b")).unwrap();
+        home.save_secret("b", "API_KEY", "abc=1").unwrap();
+        home.save_secret("b", "OTHER", "x").unwrap();
+        home.save_secret("b", "API_KEY", "def").unwrap();
+        assert_eq!(home.secrets("b"), vec![("OTHER".into(), "x".into()), ("API_KEY".into(), "def".into())]);
+        assert!(home.save_secret("b", "bad name", "x").is_err());
+        assert!(home.save_secret("b", "OK", "two\nlines").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

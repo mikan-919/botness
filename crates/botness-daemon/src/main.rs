@@ -774,7 +774,8 @@ impl Daemon {
         let Some(slot) = self.slot(&s.bot_id) else { return };
         let Some(rt) = slot.rt.lock().await.clone() else { return };
         let cwd = self.home.focus(&s.bot_id);
-        let r = rt.runner.exec(runner::next_id(), &cmd, Some(&cwd), 120_000, false, |_, _| {}, &CancellationToken::new()).await;
+        let secrets = self.home.secrets(&s.bot_id);
+        let r = rt.runner.exec(runner::next_id(), &cmd, Some(&cwd), 120_000, false, secrets.clone(), |_, _| {}, &CancellationToken::new()).await;
         // 0 以外の終了コードも失敗として数える
         let failed = match &r {
             Ok(r) if r.exit_code == Some(0) => None,
@@ -783,7 +784,7 @@ impl Daemon {
         };
         self.routine_result(&s.bot_id, &name, failed);
         let out = match r {
-            Ok(r) => format!("exit_code={}\n{}{}", r.exit_code.map_or("none".into(), |c| c.to_string()), r.stdout, r.stderr),
+            Ok(r) => botness_core::tools::redact(&format!("exit_code={}\n{}{}", r.exit_code.map_or("none".into(), |c| c.to_string()), r.stdout, r.stderr), &secrets),
             Err(e) => return eprintln!("botnessd: watch {} failed: {e:#}", s.schedule_id),
         };
         let file = self.home.run_dir(&s.bot_id).join(format!("watch-{name}"));

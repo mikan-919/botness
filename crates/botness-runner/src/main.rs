@@ -125,7 +125,7 @@ fn handle(msg: HostToRunner, w: &Writer, state: &Arc<Mutex<State>>, ids: Ids) {
             let s = state.lock().unwrap();
             send(w, &RunnerToHost::Pong { id, active_execs: s.active.keys().copied().collect(), completed_execs: s.completed.iter().map(|c| c.id).collect() });
         }
-        HostToRunner::ExecStart { id, cmd, cwd, timeout_ms, read_only } => {
+        HostToRunner::ExecStart { id, cmd, cwd, timeout_ms, read_only, env } => {
             let dup = {
                 let s = state.lock().unwrap();
                 s.active.contains_key(&id) || s.completed.iter().any(|c| c.id == id)
@@ -134,7 +134,7 @@ fn handle(msg: HostToRunner, w: &Writer, state: &Arc<Mutex<State>>, ids: Ids) {
                 return send(w, &RunnerToHost::Error { id, code: ErrorCode::Internal, message: "duplicate exec id".into() });
             }
             let (w, state) = (w.clone(), state.clone());
-            std::thread::spawn(move || exec(id, cmd, cwd, timeout_ms, read_only, w, state, ids));
+            std::thread::spawn(move || exec(id, cmd, cwd, timeout_ms, read_only, env, w, state, ids));
         }
         HostToRunner::ExecCancel { id } => {
             let pgid = state.lock().unwrap().active.get(&id).copied();
@@ -261,7 +261,7 @@ fn pump(mut r: impl Read, kind: StreamKind, w: Writer, id: u64, tail: Arc<Mutex<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: bool, w: Writer, state: Arc<Mutex<State>>, ids: Ids) {
+fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: bool, env: Vec<(String, String)>, w: Writer, state: Arc<Mutex<State>>, ids: Ids) {
     let (uid, gid, umask) = if read_only { (RO_ID, RO_ID, 0o022) } else { (ids.exec_uid, ids.host_gid, 0o002) };
     let shell = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
     let mut c = Command::new(shell);
@@ -279,7 +279,8 @@ fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: b
         // 所有者の異なるリポジトリで git が dubious ownership を出さないようにする
         .env("GIT_CONFIG_COUNT", "1")
         .env("GIT_CONFIG_KEY_0", "safe.directory")
-        .env("GIT_CONFIG_VALUE_0", "*");
+        .env("GIT_CONFIG_VALUE_0", "*")
+        .envs(env);
     unsafe {
         c.pre_exec(move || {
             // 新しいプロセスグループにしてタイムアウト時にまとめて kill する

@@ -53,6 +53,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             "Look at an image file (png, jpg, gif, webp; up to 3.75 MB), such as a screenshot the human attached or one you rendered. The image is shown to you for the next few turns.",
             obj(json!({"path": s}), &["path"]),
         ),
+        "request_secret" => def(
+            "request_secret",
+            "Ask the human for a secret (an API key, a token, a password) in a private field. The value never enters this conversation: it is stored for this bot and set as the environment variable `name` in your bash commands, and it is masked in every tool output. Use it when a task needs a credential you do not have.",
+            obj(json!({"name": {"type": "string", "description": "environment variable name, A-Z 0-9 _ (e.g. STRIPE_API_KEY)"}, "reason": {"type": "string", "description": "what it is for, shown to the human"}}), &["name", "reason"]),
+        ),
         "fs_read" => def(
             "fs_read",
             "Read a text file. Returns `LINE:HASH| content` lines. offset is the 1-indexed first line (default 1), limit the line count (default 2000). Relative paths resolve from your working directory (/workspace unless focused elsewhere).",
@@ -177,6 +182,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "condense",
             "propose_soul_edit",
             "ask_user",
+            "request_secret",
             "submit_deliverable",
             "web_search",
             "github_comment",
@@ -281,7 +287,7 @@ pub fn policy(cfg: &BotConfig, name: &str, args: &Value) -> Policy {
     if name == "ask_user" && args["mode"] == "async" {
         return Policy::Allow;
     }
-    if name == "propose_soul_edit" || name == "ask_user" {
+    if name == "propose_soul_edit" || name == "ask_user" || name == "request_secret" {
         return Policy::Ask;
     }
     // 外へ書き込むので、allow に挙げていなければ承認を求める
@@ -520,11 +526,12 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
                 anyhow::ensure!(!nested, "background commands are not available in subagents");
                 let timeout = a["timeout_ms"].as_u64().unwrap_or(BACKGROUND_TIMEOUT_MS).clamp(1000, BACKGROUND_TIMEOUT_MS);
                 let (runner, store, host, bot, cmd) = (ctx.bot.runner.clone(), ctx.store.clone(), ctx.host.clone(), bot_id.to_string(), cmd.to_string());
+                let secrets = ctx.home.secrets(bot_id);
                 let id = next_id();
                 tokio::spawn(async move {
-                    let r = runner.exec(id, &cmd, Some(&cwd), timeout, ro, |_, _| {}, &CancellationToken::new()).await;
+                    let r = runner.exec(id, &cmd, Some(&cwd), timeout, ro, secrets.clone(), |_, _| {}, &CancellationToken::new()).await;
                     let body = match r {
-                        Ok(r) => bash_output(&r, ro, false).content,
+                        Ok(r) => redact(&bash_output(&r, ro, false).content, &secrets),
                         Err(e) => format!("failed to run: {e:#}"),
                     };
                     let msg = format!("Background command bg-{id} finished: {cmd}\n{body}");
@@ -536,6 +543,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
                     "started in the background as bg-{id}. Keep working; a message with its exit code and output arrives when it finishes."
                 )));
             }
+            let secrets = ctx.home.secrets(bot_id);
             let r = ctx
                 .bot
                 .runner
@@ -545,9 +553,10 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
                     Some(&cwd),
                     timeout,
                     ro,
+                    secrets.clone(),
                     |_, chunk| {
                         if !nested {
-                            host.event(DaemonToTui::StreamDelta { bot_id: bot_id.into(), kind: DeltaKind::ToolOutput, chunk: chunk.into() })
+                            host.event(DaemonToTui::StreamDelta { bot_id: bot_id.into(), kind: DeltaKind::ToolOutput, chunk: redact(chunk, &secrets) })
                         }
                     },
                     ctx.cancel,
@@ -750,7 +759,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
                     let cmd = format!(
                         "cd /artifacts/{task} && find . -type f | sort | head -100 | while IFS= read -r f; do echo \"=== $f\"; if [ $(stat -c %s \"$f\") -le 65536 ] && grep -Iq . \"$f\"; then cat \"$f\"; else echo '(large or binary; use rel_path)'; fi; done"
                     );
-                    let r = ctx.bot.runner.exec(next_id(), &cmd, None, 30_000, true, |_, _| {}, ctx.cancel).await?;
+                    let r = ctx.bot.runner.exec(next_id(), &cmd, None, 30_000, true, vec![], |_, _| {}, ctx.cancel).await?;
                     if r.exit_code != Some(0) {
                         bail!("cannot read /artifacts/{task}: {}", r.stderr.trim());
                     }
@@ -767,7 +776,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let src = format!("/artifacts/{task}/{}", safe_rel(str_arg(a, "rel_path")?)?);
             let dest = format!("/workspace/{}", safe_rel(str_arg(a, "dest_path")?)?);
             let cmd = format!("mkdir -p \"$(dirname {d})\" && cp -r -- {s} {d}", s = sh_quote(&src), d = sh_quote(&dest));
-            let r = ctx.bot.runner.exec(next_id(), &cmd, None, 60_000, false, |_, _| {}, ctx.cancel).await?;
+            let r = ctx.bot.runner.exec(next_id(), &cmd, None, 60_000, false, vec![], |_, _| {}, ctx.cancel).await?;
             if r.exit_code != Some(0) {
                 bail!("copy failed: {}", r.stderr.trim());
             }
@@ -936,7 +945,7 @@ async fn old_string_edit(ctx: &ToolCtx<'_>, path: &str, a: &Value) -> Result<Str
     if old.is_empty() {
         bail!("old_string must not be empty (use fs_write to create a file)");
     }
-    let r = ctx.bot.runner.exec(next_id(), &format!("cat -- {}", sh_quote(path)), None, 30_000, false, |_, _| {}, ctx.cancel).await?;
+    let r = ctx.bot.runner.exec(next_id(), &format!("cat -- {}", sh_quote(path)), None, 30_000, false, vec![], |_, _| {}, ctx.cancel).await?;
     if r.exit_code != Some(0) {
         bail!("cannot read {path}: {}", r.stderr.trim());
     }
@@ -1008,5 +1017,25 @@ mod image_tests {
             assert!(read_image(&home, "b", "/workspace/link.png").is_err(), "symlink out of the workspace");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// 秘密の値を `[secret NAME]` に置き換える。短すぎる値（4 文字未満）はほかの文字列と紛れるので置き換えない
+pub fn redact(s: &str, secrets: &[(String, String)]) -> String {
+    let mut out = s.to_string();
+    for (name, v) in secrets.iter().filter(|(_, v)| v.len() >= 4) {
+        if out.contains(v.as_str()) {
+            out = out.replace(v.as_str(), &format!("[secret {name}]"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod redact_tests {
+    #[test]
+    fn redacts_values_but_not_short_ones() {
+        let s = vec![("TOKEN".to_string(), "ghp_abcdef".to_string()), ("PIN".to_string(), "12".to_string())];
+        assert_eq!(super::redact("auth ghp_abcdef ok 12", &s), "auth [secret TOKEN] ok 12");
     }
 }
