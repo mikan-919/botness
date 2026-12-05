@@ -118,6 +118,18 @@ CREATE TABLE IF NOT EXISTS shared_context (
     artifact_path   TEXT,
     created_at      INTEGER NOT NULL
 );
+-- LLM の呼び出し 1 回ごとの使用量。Bot を消しても残す（使った分は使った分）
+CREATE TABLE IF NOT EXISTS llm_usage (
+    bot_id             TEXT NOT NULL,
+    run_id             TEXT NOT NULL,
+    model              TEXT NOT NULL,
+    input_tokens       INTEGER NOT NULL,
+    output_tokens      INTEGER NOT NULL,
+    cache_read_tokens  INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    created_at         INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS llm_usage_at ON llm_usage(created_at);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -866,6 +878,45 @@ impl Db<'_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
     }
+
+    // ----- llm_usage -----
+
+    /// run_id は main の呼び出しなら tasks の task_id（{bot}:llm:{turn}）、サブエージェントならその run_id
+    pub fn record_usage(&self, bot_id: &str, run_id: &str, model: &str, u: &crate::llm::Usage) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO llm_usage (bot_id, run_id, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![bot_id, run_id, model, u.input_tokens as i64, u.output_tokens as i64, u.cache_read_tokens as i64, u.cache_write_tokens as i64, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// since_ms 以降の使用量を、日（UTC から tz_offset_min ずらした暦日）× Bot × モデルで合計する。cost_usd は None
+    pub fn usage_by_day(&self, since_ms: i64, tz_offset_min: i32) -> Result<Vec<botness_protocol::UsageRow>> {
+        let mut st = self.0.prepare(
+            "SELECT date(u.created_at / 1000 + ?2 * 60, 'unixepoch') AS day, u.bot_id, COALESCE(b.name, u.bot_id), u.model, COUNT(*),
+                    SUM(u.input_tokens), SUM(u.output_tokens), SUM(u.cache_read_tokens), SUM(u.cache_write_tokens)
+             FROM llm_usage u LEFT JOIN bots b ON b.bot_id = u.bot_id
+             WHERE u.created_at >= ?1 GROUP BY day, u.bot_id, u.model ORDER BY day DESC, u.bot_id, u.model",
+        )?;
+        let v = st
+            .query_map(params![since_ms, tz_offset_min], |r| {
+                Ok(botness_protocol::UsageRow {
+                    day: r.get(0)?,
+                    bot_id: r.get(1)?,
+                    bot_name: r.get(2)?,
+                    model: r.get(3)?,
+                    calls: r.get::<_, i64>(4)? as u64,
+                    input_tokens: r.get::<_, i64>(5)? as u64,
+                    output_tokens: r.get::<_, i64>(6)? as u64,
+                    cache_read_tokens: r.get::<_, i64>(7)? as u64,
+                    cache_write_tokens: r.get::<_, i64>(8)? as u64,
+                    cost_usd: None,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
 }
 
 #[cfg(test)]
@@ -895,6 +946,29 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn usage_sums_by_day_bot_and_model_and_survives_bot_delete() {
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            db.upsert_bot("a", "Alice", "p", "m", 1000)?;
+            let u = crate::llm::Usage { input_tokens: 100, output_tokens: 10, cache_read_tokens: 60, cache_write_tokens: 0 };
+            db.record_usage("a", "a:llm:1", "m1", &u)?;
+            db.record_usage("a", "a:llm:2", "m1", &u)?;
+            db.record_usage("a", "sub-a-c1", "m2", &u)?;
+            let rows = db.usage_by_day(0, 9 * 60)?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!((rows[0].bot_name.as_str(), rows[0].model.as_str(), rows[0].calls, rows[0].input_tokens, rows[0].cache_read_tokens), ("Alice", "m1", 2, 200, 120));
+            assert!(db.usage_by_day(now_ms() + 1000, 0)?.is_empty());
+            db.delete_bot("a")?;
+            assert_eq!(db.usage_by_day(0, 0)?[0].bot_name, "a");
+            Ok(())
+        })
+        .unwrap();
+        let p = crate::config::Price { input: 3.0, output: 15.0, cache_read: Some(0.3), cache_write: None };
+        // 素の入力 40 + キャッシュ読み 60 + 出力 10
+        assert!((p.cost(100, 10, 60, 0) - (40.0 * 3.0 + 60.0 * 0.3 + 10.0 * 15.0) / 1e6).abs() < 1e-12);
     }
 
     #[test]

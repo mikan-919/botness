@@ -64,6 +64,7 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
                 ctx.cancel,
             )
             .await?;
+        ctx.store.with(|db| db.record_usage(parent, &run_id, &model, &r.usage))?;
         msgs.push(Msg::Assistant { text: r.text.clone(), calls: r.calls.clone() });
         if r.calls.is_empty() {
             ctx.store.with(|db| db.save_subagent_run(&run_id, parent, ctx.call_id, "completed", &transcript(&msgs), Some(&r.text)))?;

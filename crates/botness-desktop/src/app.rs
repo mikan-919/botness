@@ -3,7 +3,7 @@
 
 use crate::bridge::Incoming;
 use crate::i18n::{t, tf};
-use crate::model::{Conn, Model, Row};
+use crate::model::{usage_by, Conn, Model, Row, UsageSum};
 use crate::settings;
 use botness_client::{parse_diff, request_id, short, superseded_reason, DiffLine};
 use botness_protocol::{BotItemSummary, BotStatus, DaemonToTui, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
@@ -196,6 +196,8 @@ pub struct BotnessApp {
     app_settings: bool,
     /// 判断待ちの一覧のページを出しているか
     inbox: bool,
+    /// 使用量のページを出しているか
+    usage_page: bool,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -251,6 +253,49 @@ struct Setup {
     models_sub: Option<Subscription>,
     /// 返事待ち
     busy: bool,
+}
+
+/// 12.3k / 1.23M
+fn fmt_tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.2}M", n as f64 / 1e6),
+    }
+}
+
+fn fmt_cost(c: Option<f64>) -> String {
+    c.map(|c| format!("${c:.2}")).unwrap_or_default()
+}
+
+/// サイドバーに出す一言。値段が分かれば費用、無ければトークン数（入力 + 出力）
+fn usage_short(s: &UsageSum) -> String {
+    match s.cost {
+        Some(_) => fmt_cost(s.cost),
+        None => fmt_tokens(s.input + s.output),
+    }
+}
+
+/// 使用量の表。1 列目は head、残りは呼び出し数・トークン数・費用
+fn usage_table(head: &'static str, rows: Vec<(String, UsageSum)>) -> Div {
+    let line = |cells: [String; 6], strong: bool| {
+        let [name, rest @ ..] = cells;
+        h_flex()
+            .mx_3()
+            .py_1()
+            .gap_3()
+            .text_sm()
+            .border_b_1()
+            .border_color(c(pal::LINE))
+            .text_color(if strong { c(pal::TEXT) } else { c(pal::MUTED) })
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .children(rest.into_iter().map(|v| div().w(px(84.)).flex_none().text_right().child(v)))
+    };
+    v_flex()
+        .child(line([head.into(), t("Calls").into(), t("Input").into(), t("Output").into(), t("Cache read").into(), t("Cost").into()], false).text_xs())
+        .children(rows.into_iter().map(|(k, s)| {
+            line([k, s.calls.to_string(), fmt_tokens(s.input), fmt_tokens(s.output), fmt_tokens(s.cache_read), fmt_cost(s.cost)], true)
+        }))
 }
 
 /// 文字だけの控えめなボタン。主操作だけ琥珀で塗る
@@ -637,6 +682,7 @@ impl BotnessApp {
             adding_bot: false,
             app_settings: false,
             inbox: false,
+            usage_page: false,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -812,6 +858,7 @@ impl BotnessApp {
         // Bot を選んだら全体の設定画面から会話に戻る
         self.app_settings = false;
         self.inbox = false;
+        self.usage_page = false;
         self.ws = None;
         self.diff_pane = None;
         if self.ws_open {
@@ -1158,10 +1205,23 @@ impl BotnessApp {
     /// 判断待ちの一覧のページを開く
     fn open_inbox(&mut self, cx: &mut Context<Self>) {
         self.inbox = true;
+        self.usage_page = false;
         self.app_settings = false;
         self.review = None;
         self.settings = None;
         self.action = None;
+        cx.notify();
+    }
+
+    /// 使用量のページを開く
+    fn open_usage(&mut self, cx: &mut Context<Self>) {
+        self.usage_page = true;
+        self.inbox = false;
+        self.app_settings = false;
+        self.review = None;
+        self.settings = None;
+        self.action = None;
+        self.send(crate::model::usage_request());
         cx.notify();
     }
 
@@ -1503,6 +1563,21 @@ impl BotnessApp {
             })
             .child(
                 div().px_2().py_2().border_t_1().border_color(c(pal::LINE)).child(
+                    // 今日の使用量。押すと使用量のページ
+                    h_flex()
+                        .id("usage")
+                        .px_2()
+                        .py_1p5()
+                        .gap_2()
+                        .rounded(px(6.))
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(self.usage_page, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                        .when(!self.usage_page, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                        .child(div().flex_1().child(t("Usage")))
+                        .child(div().text_xs().text_color(c(pal::FAINT)).child(usage_short(&self.today_usage())))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_usage(cx))),
+                ).child(
                     div()
                         .id("app-settings")
                         .px_2()
@@ -1516,6 +1591,7 @@ impl BotnessApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.app_settings = true;
                             this.inbox = false;
+                            this.usage_page = false;
                             this.send(TuiToDaemon::GetGlobalConfig);
                             this.confirm_delete = None;
                             this.review = None;
@@ -1561,6 +1637,33 @@ impl BotnessApp {
             .size_full()
             .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Waiting on you")))
             .child(div().id("inbox-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
+            .into_any_element()
+    }
+
+    /// この端末の暦日で今日の使用量
+    fn today_usage(&self) -> UsageSum {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        usage_by(&self.model.usage, |r| r.day.clone()).into_iter().find(|(d, _)| *d == today).map(|(_, s)| s).unwrap_or_default()
+    }
+
+    /// 使用量のページ。今日の合計、直近の Bot ごと・日ごとの合計
+    fn render_usage(&self) -> AnyElement {
+        let mut by_bot = usage_by(&self.model.usage, |r| r.bot_name.clone());
+        by_bot.sort_by(|a, b| b.1.cost.unwrap_or(0.).total_cmp(&a.1.cost.unwrap_or(0.)).then((b.1.input + b.1.output).cmp(&(a.1.input + a.1.output))));
+        let by_day = usage_by(&self.model.usage, |r| r.day.clone());
+        let body = v_flex()
+            .px_5()
+            .pb_8()
+            .child(Self::section(t("Today")))
+            .child(usage_table(t("Day"), vec![(chrono::Local::now().format("%Y-%m-%d").to_string(), self.today_usage())]))
+            .child(Self::section(t("By bot, last 30 days")))
+            .child(usage_table(t("Bot"), by_bot))
+            .child(Self::section(t("By day")))
+            .child(usage_table(t("Day"), by_day));
+        v_flex()
+            .size_full()
+            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Usage")))
+            .child(div().id("usage-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
             .into_any_element()
     }
 
@@ -3500,6 +3603,11 @@ impl Render for BotnessApp {
                 .justify_center()
                 .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_inbox(cx)))
                 .into_any_element(),
+            _ if self.usage_page => h_flex()
+                .size_full()
+                .justify_center()
+                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_usage()))
+                .into_any_element(),
             None if self.settings.is_some() => {
                 let bot = self.settings.clone().unwrap_or_default();
                 h_flex()
@@ -3620,6 +3728,8 @@ impl Render for BotnessApp {
             "review".into()
         } else if self.inbox {
             "inbox".into()
+        } else if self.usage_page {
+            "usage".into()
         } else {
             format!("bot-{}-{}", self.model.selected.clone().unwrap_or_default(), self.settings.is_some())
         };
@@ -3638,7 +3748,7 @@ impl Render for BotnessApp {
         }
         let preview = self.render_task_preview(window, cx);
         // 右上の操作ボタン（全体の設定画面では出さない）
-        let toolbar = if self.app_settings || self.inbox { None } else { self.render_toolbar(cx) };
+        let toolbar = if self.app_settings || self.inbox || self.usage_page { None } else { self.render_toolbar(cx) };
         h_flex()
             .size_full()
             .bg(c(pal::BG))
