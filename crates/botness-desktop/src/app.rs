@@ -565,7 +565,7 @@ fn source_label(source: &str) -> &'static str {
         "background" => t("Background task"),
         "webhook" => "Webhook",
         "guest" => t("Guest message"),
-        "system" => "botness",
+        "system" | "item_decision" => "botness",
         _ => t("You"),
     }
 }
