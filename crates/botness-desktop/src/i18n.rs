@@ -286,7 +286,7 @@ const JA: &[(&str, &str)] = &[
     ("Changes", "変更"),
     ("No uncommitted changes.", "コミットしていない変更はありません。"),
     ("No subagents yet", "サブエージェントはまだありません"),
-    ("Finished {n}", "終わったもの {n}"),
+    ("Finished subagents ({n})", "終わったサブエージェント（{n}）"),
     ("{n} more waiting", "ほかに {n} 件の判断待ち"),
     ("No shared tasks yet", "共有タスクはまだありません"),
     ("{n} steps · {state}", "{n} ステップ · {state}"),

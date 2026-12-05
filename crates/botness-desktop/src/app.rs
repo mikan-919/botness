@@ -2495,7 +2495,7 @@ impl BotnessApp {
                     .cursor_pointer()
                     .hover(|st| st.bg(c(pal::LINE)))
                     .child(div().w(px(16.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
-                    .child(div().flex_1().text_color(c(pal::MUTED)).child(tf("Finished {n}", &[("n", &n_done)])))
+                    .child(div().flex_1().text_color(c(pal::MUTED)).child(tf("Finished subagents ({n})", &[("n", &n_done)])))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
             );
             if open {
