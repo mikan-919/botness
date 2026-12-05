@@ -892,6 +892,45 @@ impl Db<'_> {
     }
 
     /// since_ms 以降の使用量を、日（UTC から tz_offset_min ずらした暦日）× Bot × モデルで合計する。cost_usd は None
+    /// 全 Bot の出来事を新しい順に limit 件。Bot の返答（ツールを呼ばずに終えた発言）、Bot を起こしたきっかけ（人以外からの依頼）、
+    /// 受信箱の項目ができたこと・閉じたこと
+    pub fn activity(&self, limit: usize) -> Result<Vec<botness_protocol::ActivityEvent>> {
+        use botness_protocol::ActivityEvent;
+        let mut out = vec![];
+        let mut st = self.0.prepare(
+            "SELECT e.bot_id, e.seq, e.role, e.payload_json, e.created_at FROM context_entries e
+             WHERE e.role IN ('assistant', 'user') ORDER BY e.created_at DESC LIMIT ?1",
+        )?;
+        let rows = st.query_map(params![(limit * 4) as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?)))?;
+        for row in rows {
+            let (bot_id, seq, role, payload, at) = row?;
+            let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+            let text = p["text"].as_str().unwrap_or("").trim().to_string();
+            let kind = match role.as_str() {
+                "assistant" if !text.is_empty() && p["tool_calls"].as_array().is_none_or(|c| c.is_empty()) => "replied".to_string(),
+                // 人が書いた指示と要約は出さない。ルーチン・Webhook・答え・バックグラウンドの終わりなど、Bot を起こしたもの
+                "user" if p.get("after_seq").is_none() => match p["source"].as_str().unwrap_or("user") {
+                    "user" | "deliverable_changes" => continue,
+                    s => format!("woke:{s}"),
+                },
+                _ => continue,
+            };
+            out.push(ActivityEvent { at, bot_id, kind, title: String::new(), text: text.chars().take(400).collect(), item_id: None, seq: Some(seq as u64) });
+        }
+        let mut st = self.0.prepare("SELECT item_id, bot_id, kind, title, status, created_at, resolved_at FROM bot_items ORDER BY created_at DESC LIMIT ?1")?;
+        let rows = st.query_map(params![limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, Option<i64>>(6)?)))?;
+        for row in rows {
+            let (item_id, bot_id, kind, title, status, created, resolved) = row?;
+            out.push(ActivityEvent { at: created, bot_id: bot_id.clone(), kind: format!("item:{kind}"), title: title.clone(), text: String::new(), item_id: Some(item_id.clone()), seq: None });
+            if let Some(at) = resolved {
+                out.push(ActivityEvent { at, bot_id, kind: format!("resolved:{status}"), title, text: String::new(), item_id: Some(item_id), seq: None });
+            }
+        }
+        out.sort_by(|a, b| b.at.cmp(&a.at));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     pub fn usage_by_day(&self, since_ms: i64, tz_offset_min: i32) -> Result<Vec<botness_protocol::UsageRow>> {
         let mut st = self.0.prepare(
             "SELECT date(u.created_at / 1000 + ?2 * 60, 'unixepoch') AS day, u.bot_id, COALESCE(b.name, u.bot_id), u.model, COUNT(*),
@@ -923,6 +962,24 @@ impl Db<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn activity_lists_replies_wakeups_and_items_newest_first() {
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            db.upsert_bot("a", "a", "p", "m", 1000)?;
+            db.insert_entry("a", &NewEntry::new(1, "user", json!({"text": "hi", "source": "user"})))?;
+            db.insert_entry("a", &NewEntry::new(1, "assistant", json!({"text": "", "tool_calls": [{"id": "c", "name": "bash"}]})))?;
+            db.insert_entry("a", &NewEntry::new(1, "assistant", json!({"text": "done"})))?;
+            db.insert_entry("a", &NewEntry::new(2, "user", json!({"text": "cron fired", "source": "schedule"})))?;
+            let ev = db.activity(10)?;
+            let kinds: Vec<&str> = ev.iter().map(|e| e.kind.as_str()).collect();
+            assert!(kinds.contains(&"replied") && kinds.contains(&"woke:schedule"), "{kinds:?}");
+            assert_eq!(kinds.len(), 2, "the human message and the tool call are not events");
+            Ok(())
+        })
+        .unwrap();
+    }
 
     #[test]
     fn delete_bot_keeps_other_bots_and_finished_shared_work() {

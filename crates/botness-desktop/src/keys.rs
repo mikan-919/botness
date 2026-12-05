@@ -1,0 +1,57 @@
+//! キーボードの操作。コマンドパレット（Ctrl+K）、会話の中の検索（Ctrl+F）、ページと欄の切り替え、Bot の切り替え。
+//! 端末にキーを渡している間は、端末の操作（Ctrl+B など）と重ならないように効かせない
+
+use gpui::{actions, App, KeyBinding};
+
+actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, ToggleWorkspace, NextBot, PrevBot]);
+
+/// 割り当て。mac は Ctrl の代わりに Cmd
+pub fn bind(cx: &mut App) {
+    let m = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+    let ctx = Some("BotnessApp && !Terminal");
+    cx.bind_keys([
+        KeyBinding::new(&format!("{m}-k"), CommandPalette, ctx),
+        KeyBinding::new(&format!("{m}-f"), FindInConversation, ctx),
+        KeyBinding::new(&format!("{m}-shift-e"), OpenEvents, ctx),
+        KeyBinding::new(&format!("{m}-shift-i"), OpenInbox, ctx),
+        KeyBinding::new(&format!("{m}-`"), ToggleTerminal, Some("BotnessApp")),
+        KeyBinding::new(&format!("{m}-b"), ToggleWorkspace, ctx),
+        KeyBinding::new("alt-down", NextBot, ctx),
+        KeyBinding::new("alt-up", PrevBot, ctx),
+    ]);
+}
+
+/// コマンドパレットの 1 項目
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    Bot(String),
+    Events,
+    Inbox,
+    Usage,
+    Settings,
+    ToggleWorkspace,
+    ToggleTerminal,
+    Find,
+    BotSettings,
+    Interrupt,
+    Start,
+    Stop,
+    Reload,
+}
+
+/// 打った語をすべて（大文字小文字を区別せず）含む項目だけ残す。空なら全部
+pub fn matches(label: &str, query: &str) -> bool {
+    let l = label.to_lowercase();
+    query.to_lowercase().split_whitespace().all(|w| l.contains(w))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn matches_all_words_case_insensitively() {
+        assert!(super::matches("Open Workspace", ""));
+        assert!(super::matches("Open Workspace", "work OPEN"));
+        assert!(!super::matches("Open Workspace", "work term"));
+        assert!(super::matches("Bot: 調査係", "調査"));
+    }
+}

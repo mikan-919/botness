@@ -9,6 +9,7 @@ mod i18n;
 mod local;
 mod model;
 mod settings;
+mod keys;
 mod term;
 
 use app::{c, pal};
@@ -93,6 +94,7 @@ fn main() {
             log::warn!("could not load the bundled fonts: {e:#}");
         }
         gpui_component::init(cx);
+        keys::bind(cx);
         apply_theme(cx);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

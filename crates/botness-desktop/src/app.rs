@@ -67,6 +67,8 @@ const DOCK_MAX_HEIGHT: f32 = 420.;
 const QUIET_SECS: u64 = 20;
 /// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
 const TOOLBAR_TOP: f32 = 12.;
+/// 全 Bot の出来事を取る件数
+const ACTIVITY_LIMIT: u32 = 150;
 /// Workspace のカード（T3 Code の詳細の欄）の幅、右と上の間、会話の列との間
 const DETAILS_W: f32 = 280.;
 const DETAILS_GAP: f32 = 12.;
@@ -213,6 +215,21 @@ pub struct BotnessApp {
     inbox: bool,
     /// 使用量のページを出しているか
     usage_page: bool,
+    /// 全 Bot の出来事のページを出しているか。activity は最後に受け取った出来事、activity_seen はページを最後に見た時点（これより新しいものが未読）
+    activity_page: bool,
+    activity: Vec<botness_protocol::ActivityEvent>,
+    activity_seen: i64,
+    /// コマンドパレット（Ctrl+K）。開いているか、打った語、選んでいる行
+    /// 画面全体のフォーカス。何も選んでいないときもキーの割り当てが効くように、一番外の要素に持たせる
+    focus: FocusHandle,
+    palette_open: bool,
+    palette_input: Entity<InputState>,
+    palette_sel: usize,
+    /// 会話の中の検索（Ctrl+F）。当たった行（list の番号）と、今見ている当たり
+    find_open: bool,
+    find_input: Entity<InputState>,
+    find_hits: Vec<usize>,
+    find_cur: usize,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -471,6 +488,34 @@ fn clock(ms: i64) -> String {
     chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%M:%S").to_string()).unwrap_or_default()
 }
 
+/// 出来事の時刻。今日なら時:分、それより前なら月/日
+fn clock_hm(ms: i64) -> String {
+    use chrono::TimeZone;
+    let Some(t) = chrono::Local.timestamp_millis_opt(ms).single() else { return String::new() };
+    if t.date_naive() == chrono::Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%m/%d").to_string() }
+}
+
+/// 受信箱の項目の閉じ方
+fn status_word_item(status: &str) -> &'static str {
+    match status {
+        "approved" => t("approved"),
+        "denied" => t("denied"),
+        "commented" => t("commented"),
+        _ => t("dismissed"),
+    }
+}
+
+/// 受信箱の項目の種類
+fn item_label(kind: &str) -> &'static str {
+    match kind {
+        "approval" => t("Approval needed"),
+        "ask" => t("Question"),
+        "deliverable" => t("Deliverable"),
+        "suggestion" => t("Suggestion"),
+        _ => t("Waiting on you"),
+    }
+}
+
 /// OS の通知を出す。通知の仕組みが応えるまで待つことがあるので、別のスレッドで出す
 fn notify(title: String, body: String) {
     std::thread::spawn(move || {
@@ -572,6 +617,8 @@ impl BotnessApp {
         let form_inputs = settings::fields().map(|f| cx.new(|cx| InputState::new(window, cx).placeholder(t(f.hint)))).collect();
         let form_vals = settings::fields().map(|_| String::new()).collect();
         let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder("bot id (a-z 0-9 _ -)"));
+        let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Type a command or a bot name")));
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Find in conversation")));
         let setup = Setup {
             provider: SETUP_PROVIDERS[0].0,
             model: cx.new(|cx| InputState::new(window, cx).default_value(SETUP_PROVIDERS[0].2)),
@@ -600,6 +647,19 @@ impl BotnessApp {
                     this.submit_action(window, cx);
                 }
             }),
+            cx.subscribe_in(&palette_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.run_palette(None, window, cx),
+                InputEvent::Change => {
+                    this.palette_sel = 0;
+                    cx.notify();
+                }
+                _ => {}
+            }),
+            cx.subscribe_in(&find_input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::PressEnter { .. } => this.find_step(1, cx),
+                InputEvent::Change => this.find_update(cx),
+                _ => {}
+            }),
             cx.subscribe_in(&new_bot_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.create_bot(window, cx);
@@ -611,6 +671,8 @@ impl BotnessApp {
                 }
             }),
         ];
+        // 起動したら入力欄で打てるようにする（キーの割り当てもここから効く）
+        prompt.update(cx, |s, cx| s.focus(window, cx));
         cx.spawn_in(window, async move |this, cx| {
             while let Some(msg) = events.next().await {
                 if this.update_in(cx, |this, window, cx| this.on_incoming(msg, window, cx)).is_err() {
@@ -696,6 +758,17 @@ impl BotnessApp {
             app_settings: false,
             inbox: false,
             usage_page: false,
+            activity_page: false,
+            activity: vec![],
+            activity_seen: botness_client::setting("activity_seen").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+            focus: cx.focus_handle(),
+            palette_open: false,
+            palette_input,
+            palette_sel: 0,
+            find_open: false,
+            find_input,
+            find_hits: vec![],
+            find_cur: 0,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -801,8 +874,21 @@ impl BotnessApp {
                     self.insert_attachment(&path, window, cx);
                 }
             }
+            Incoming::Event(DaemonToTui::Activity { events }) => {
+                self.activity = events;
+                // 見ている間に届いたものは、そのまま既読にする
+                if self.activity_page && window.is_window_active() {
+                    self.mark_activity_seen();
+                }
+            }
             Incoming::Event(ev) => {
                 let files = matches!(ev, DaemonToTui::WorkspaceFiles { .. });
+                // 出来事が増えうる知らせが来たら、全 Bot の出来事を取り直す
+                if matches!(ev, DaemonToTui::Snapshot { .. } | DaemonToTui::ItemCreated { .. } | DaemonToTui::ItemResolved { .. })
+                    || matches!(ev, DaemonToTui::BotStatusChanged { status, .. } if status != BotStatus::Running)
+                {
+                    self.send(TuiToDaemon::GetActivity { limit: ACTIVITY_LIMIT });
+                }
                 // アプリが前に出ていないときは、人の判断が要ることと作業が終わったことを OS の通知で知らせる
                 if !window.is_window_active() {
                     match &ev {
@@ -872,6 +958,7 @@ impl BotnessApp {
         self.app_settings = false;
         self.inbox = false;
         self.usage_page = false;
+        self.activity_page = false;
         self.ws = None;
         self.diff_pane = None;
         if self.ws_open {
@@ -1219,6 +1306,7 @@ impl BotnessApp {
     fn open_inbox(&mut self, cx: &mut Context<Self>) {
         self.inbox = true;
         self.usage_page = false;
+        self.activity_page = false;
         self.app_settings = false;
         self.review = None;
         self.settings = None;
@@ -1226,10 +1314,179 @@ impl BotnessApp {
         cx.notify();
     }
 
+    /// Workspace のカードを開け閉めする（閉じたら少しの間だけ描き続け、消えていく動きを見せる）
+    fn toggle_ws(&mut self, cx: &mut Context<Self>) {
+        self.ws_open = !self.ws_open;
+        self.ws_closed_at = (!self.ws_open).then(std::time::Instant::now);
+        if self.ws_open {
+            if let Some(id) = self.model.selected.clone() {
+                self.send(TuiToDaemon::GetWorkspace { bot_id: id });
+            }
+        }
+        cx.notify();
+    }
+
+    /// コマンドパレットの項目（見出し、右の補足、すること）。打った語で絞る
+    fn palette_entries(&self, cx: &App) -> Vec<(String, String, crate::keys::Cmd)> {
+        use crate::keys::Cmd;
+        let m = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+        let mut v: Vec<(String, String, Cmd)> = vec![];
+        for b in &self.model.bots {
+            v.push((format!("{}  @{}", b.name, b.bot_id), status_word(b.status).to_string(), Cmd::Bot(b.bot_id.clone())));
+        }
+        v.push((t("Events").into(), format!("{m}+Shift+E"), Cmd::Events));
+        v.push((t("Waiting on you").into(), format!("{m}+Shift+I"), Cmd::Inbox));
+        v.push((t("Usage").into(), String::new(), Cmd::Usage));
+        v.push((t("Settings").into(), String::new(), Cmd::Settings));
+        if let Some(b) = self.model.selected_bot() {
+            v.push(("Workspace".into(), format!("{m}+B"), Cmd::ToggleWorkspace));
+            v.push((t("Terminal").into(), format!("{m}+`"), Cmd::ToggleTerminal));
+            v.push((t("Find in conversation").into(), format!("{m}+F"), Cmd::Find));
+            v.push((t("Edit settings").into(), String::new(), Cmd::BotSettings));
+            match b.status {
+                BotStatus::Running => v.push((t("Interrupt").into(), String::new(), Cmd::Interrupt)),
+                BotStatus::Stopped | BotStatus::Error => v.push((t("Start").into(), String::new(), Cmd::Start)),
+                _ => {}
+            }
+            if b.status != BotStatus::Stopped {
+                v.push((t("Stop container").into(), String::new(), Cmd::Stop));
+            }
+            v.push((t("Reload settings").into(), String::new(), Cmd::Reload));
+        }
+        let q = self.palette_input.read(cx).value().to_string();
+        v.into_iter().filter(|(l, _, _)| crate::keys::matches(l, &q)).collect()
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette_sel = 0;
+        self.palette_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = false;
+        self.prompt.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// pick が None なら選んでいる行を実行する
+    fn run_palette(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::keys::Cmd;
+        let entries = self.palette_entries(cx);
+        let Some((_, _, cmd)) = entries.get(pick.unwrap_or(self.palette_sel)).cloned() else { return };
+        self.close_palette(window, cx);
+        let bot = self.model.selected.clone().unwrap_or_default();
+        match cmd {
+            Cmd::Bot(id) => self.select_bot(id, window, cx),
+            Cmd::Events => self.open_activity(cx),
+            Cmd::Inbox => self.open_inbox(cx),
+            Cmd::Usage => self.open_usage(cx),
+            Cmd::Settings => {
+                self.app_settings = true;
+                self.inbox = false;
+                self.usage_page = false;
+                self.activity_page = false;
+                self.send(TuiToDaemon::GetGlobalConfig);
+            }
+            Cmd::ToggleWorkspace => self.toggle_ws(cx),
+            Cmd::ToggleTerminal => self.toggle_term(window, cx),
+            Cmd::Find => self.open_find(window, cx),
+            Cmd::BotSettings => self.open_settings(bot, window, cx),
+            Cmd::Interrupt => self.send(TuiToDaemon::CancelBot { bot_id: bot }),
+            Cmd::Start => self.send(TuiToDaemon::StartBot { bot_id: bot }),
+            Cmd::Stop => self.send(TuiToDaemon::StopBot { bot_id: bot }),
+            Cmd::Reload => self.send(TuiToDaemon::ReloadBot { bot_id: bot }),
+        }
+        cx.notify();
+    }
+
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.selected.is_none() {
+            return;
+        }
+        self.find_open = true;
+        self.find_input.update(cx, |s, cx| s.focus(window, cx));
+        self.find_update(cx);
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find_hits.clear();
+        self.prompt.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// 打った語を含む行を探し、いちばん新しい当たりを見せる
+    fn find_update(&mut self, cx: &mut Context<Self>) {
+        let q = self.find_input.read(cx).value().to_lowercase();
+        let text = |seq: u64| self.model.entry(seq).map(|e| e.payload["text"].as_str().unwrap_or("").to_lowercase()).unwrap_or_default();
+        self.find_hits = if q.trim().is_empty() {
+            vec![]
+        } else {
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| match r {
+                    Row::Entry(seq) => text(*seq).contains(&q),
+                    Row::Group { seqs, .. } => seqs.iter().any(|s| text(*s).contains(&q)),
+                })
+                .map(|(ix, _)| ix)
+                .collect()
+        };
+        self.find_cur = self.find_hits.len().saturating_sub(1);
+        if let Some(&ix) = self.find_hits.get(self.find_cur) {
+            self.list.scroll_to_reveal_item(ix);
+        }
+        cx.notify();
+    }
+
+    /// 次（dir = 1）か前（-1）の当たりへ。端まで行ったら反対の端に戻る
+    fn find_step(&mut self, dir: isize, cx: &mut Context<Self>) {
+        let n = self.find_hits.len();
+        if n == 0 {
+            return;
+        }
+        self.find_cur = (self.find_cur as isize - dir).rem_euclid(n as isize) as usize;
+        self.list.scroll_to_reveal_item(self.find_hits[self.find_cur]);
+        cx.notify();
+    }
+
+    /// 全 Bot の出来事のページを開く。開いた時点までを既読にする
+    fn open_activity(&mut self, cx: &mut Context<Self>) {
+        self.activity_page = true;
+        self.inbox = false;
+        self.usage_page = false;
+        self.app_settings = false;
+        self.review = None;
+        self.settings = None;
+        self.action = None;
+        self.send(TuiToDaemon::GetActivity { limit: ACTIVITY_LIMIT });
+        self.mark_activity_seen();
+        cx.notify();
+    }
+
+    fn mark_activity_seen(&mut self) {
+        let newest = self.activity.first().map_or(0, |e| e.at);
+        if newest > self.activity_seen {
+            self.activity_seen = newest;
+            let _ = botness_client::save_setting("activity_seen", &newest.to_string());
+        }
+    }
+
+    /// 未読の出来事の数（Bot の返答と受信箱の項目だけ数える）
+    fn activity_unread(&self) -> usize {
+        self.activity.iter().filter(|e| e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"))).count()
+    }
+
     /// 使用量のページを開く
     fn open_usage(&mut self, cx: &mut Context<Self>) {
         self.usage_page = true;
         self.inbox = false;
+        self.activity_page = false;
         self.app_settings = false;
         self.review = None;
         self.settings = None;
@@ -1502,11 +1759,28 @@ impl BotnessApp {
                     v_flex()
                         .pb_4()
                         .child(
+                            // 全 Bot の出来事のページを開く。未読の数を出す
+                            h_flex()
+                                .id("activity")
+                                .mx_2()
+                                .mt_3()
+                                .px_2()
+                                .py_1p5()
+                                .gap_2()
+                                .rounded(px(6.))
+                                .text_sm()
+                                .cursor_pointer()
+                                .when(self.activity_page, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .when(!self.activity_page, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                                .child(div().flex_1().child(t("Events")))
+                                .when(self.activity_unread() > 0, |d| d.child(div().text_xs().text_color(c(pal::TEXT)).child(self.activity_unread().to_string())))
+                                .on_click(cx.listener(|this, _, _, cx| this.open_activity(cx))),
+                        )
+                        .child(
                             // 判断待ちの一覧のページを開く
                             h_flex()
                                 .id("inbox")
                                 .mx_2()
-                                .mt_3()
                                 .px_2()
                                 .py_1p5()
                                 .gap_2()
@@ -1595,6 +1869,7 @@ impl BotnessApp {
                             this.app_settings = true;
                             this.inbox = false;
                             this.usage_page = false;
+                            this.activity_page = false;
                             this.send(TuiToDaemon::GetGlobalConfig);
                             this.confirm_delete = None;
                             this.review = None;
@@ -1640,6 +1915,64 @@ impl BotnessApp {
             .size_full()
             .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Waiting on you")))
             .child(div().id("inbox-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
+            .into_any_element()
+    }
+
+    /// 全 Bot の出来事。新しい順に 1 行ずつ（時刻、Bot、何が起きたか、本文の書き出し）。動いている Bot は上にまとめて出す。
+    /// 押すとその Bot を開く。開いた時点より新しいものに印を付ける
+    fn render_activity_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let running: Vec<&botness_protocol::BotSummary> = self.model.bots.iter().filter(|b| b.status == BotStatus::Running).collect();
+        let row = |key: String, bot: &str, icon: Icon, label: String, text: String, at: Option<i64>, unread: bool| {
+            let id = bot.to_string();
+            let b = self.model.bots.iter().find(|b| b.bot_id == bot);
+            h_flex()
+                .id(SharedString::from(key))
+                .mx_3()
+                .px(px(10.))
+                .h(px(36.))
+                .gap(px(10.))
+                .rounded(px(8.))
+                .items_center()
+                .text_size(px(13.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::HOVER)))
+                .child(div().w(px(6.)).flex_none().when(unread, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::AMBER)))))
+                .child(div().w(px(44.)).flex_none().text_xs().text_color(c(pal::FAINT)).child(at.map(clock_hm).unwrap_or_default()))
+                .child(avatar(bot_color(bot, b.and_then(|b| b.color.as_deref())), b.and_then(|b| b.icon.as_deref()), &self.model.name_of(bot), 18.))
+                .child(div().w(px(120.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(self.model.name_of(bot)))
+                .child(icon.size_4().text_color(c(pal::MUTED)))
+                .child(div().flex_none().text_color(c(pal::MUTED)).child(label))
+                .child(div().flex_1().min_w_0().truncate().text_color(c(pal::TEXT).opacity(0.8)).child(text))
+                .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
+                .into_any_element()
+        };
+        let mut body = v_flex().px_5().pb_8().gap_0p5();
+        if !running.is_empty() {
+            body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Working now")));
+            for b in &running {
+                let what = self.model.live.get(&b.bot_id).and_then(|s| s.lines().rev().map(str::trim).find(|l| !l.is_empty())).unwrap_or("").to_string();
+                body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, Icon::new(IconName::LoaderCircle), t("Working").into(), what, None, false));
+            }
+        }
+        body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Recent")));
+        for (ix, e) in self.activity.iter().enumerate() {
+            let (icon, label): (Icon, String) = match e.kind.as_str() {
+                "replied" => (Icon::new(IconName::Bot), t("Replied").into()),
+                k if k.starts_with("woke:") => (Icon::new(IconName::Bell), source_label(&k[5..]).to_string()),
+                k if k.starts_with("item:") => (Icon::new(IconName::Inbox), item_label(&k[5..]).to_string()),
+                k if k.starts_with("resolved:") => (Icon::new(IconName::Check), tf("Closed ({status})", &[("status", &status_word_item(&k[9..]))])),
+                k => (Icon::new(IconName::Info), k.to_string()),
+            };
+            let text = if e.title.is_empty() { e.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { e.title.clone() };
+            body = body.child(row(format!("act-{ix}"), &e.bot_id, icon, label, text, Some(e.at), e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"))));
+        }
+        if self.activity.is_empty() {
+            body = body.child(div().mx_3().px(px(10.)).pt_2().text_sm().text_color(c(pal::MUTED)).child(t("Nothing has happened yet.")));
+        }
+        v_flex()
+            .size_full()
+            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Events")))
+            .child(div().id("activity-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
             .into_any_element()
     }
 
@@ -1976,6 +2309,7 @@ impl BotnessApp {
             div().flex_none().overflow_hidden().child(
             div()
                 .id("terminal")
+                .key_context("Terminal")
                 .track_focus(&focus)
                 .relative()
                 // 会話の列の下に付けた引き出し。上の線をドラッグして高さを変える
@@ -2149,16 +2483,7 @@ impl BotnessApp {
                 cx.notify();
             })
         };
-        let id = b.bot_id.clone();
-        let ws = tool("tb-workspace", Icon::new(IconName::PanelRight), "Workspace", self.ws_open).on_click(cx.listener(move |this, _, _, cx| {
-            this.ws_open = !this.ws_open;
-            // 閉じたら少しの間だけ描き続け、幅を 0 まで縮める
-            this.ws_closed_at = (!this.ws_open).then(std::time::Instant::now);
-            if this.ws_open {
-                this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
-            }
-            cx.notify();
-        }));
+        let ws = tool("tb-workspace", Icon::new(IconName::PanelRight), "Workspace", self.ws_open).on_click(cx.listener(|this, _, _, cx| this.toggle_ws(cx)));
         let term = tool("tb-terminal", Icon::new(IconName::SquareTerminal), t("Terminal"), self.term.is_some()).on_click(cx.listener(|this, _, window, cx| this.toggle_term(window, cx)));
         let id = b.bot_id.clone();
         let settings = tool("tb-settings", Icon::new(IconName::Settings), "Edit settings", self.settings.is_some())
@@ -3098,7 +3423,9 @@ impl BotnessApp {
             Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
             None => div().into_any_element(),
         };
-        centered(row).into_any_element()
+        // 検索で今見ている当たりの行は、左に印を付ける
+        let hit = self.find_open && self.find_hits.get(self.find_cur) == Some(&ix);
+        centered(div().when(hit, |d| d.border_l_2().border_color(c(pal::AMBER))).child(row)).into_any_element()
     }
 
     /// 判断待ちの帯（選択中の Bot の項目だけ、入力欄の直上に出す）
@@ -3677,6 +4004,11 @@ impl Render for BotnessApp {
                 .justify_center()
                 .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_review(r, cx)))
                 .into_any_element(),
+            _ if self.activity_page => h_flex()
+                .size_full()
+                .justify_center()
+                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_activity_page(cx)))
+                .into_any_element(),
             _ if self.inbox => h_flex()
                 .size_full()
                 .justify_center()
@@ -3810,6 +4142,7 @@ impl Render for BotnessApp {
                     .size_full()
                     .relative()
                     .child(self.render_header())
+                    .children(self.render_find(cx))
                     .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx)))
                     .when(sel.is_none(), |d| d.children(self.render_setup(cx)))
                     .child(
@@ -3876,6 +4209,8 @@ impl Render for BotnessApp {
             "settings".to_string()
         } else if self.review.is_some() {
             "review".into()
+        } else if self.activity_page {
+            "activity".into()
         } else if self.inbox {
             "inbox".into()
         } else if self.usage_page {
@@ -3898,7 +4233,7 @@ impl Render for BotnessApp {
         }
         let preview = self.render_task_preview(window, cx);
         // 右上の操作ボタン（全体の設定画面では出さない）
-        let toolbar = if self.app_settings || self.inbox || self.usage_page { None } else { self.render_toolbar(cx) };
+        let toolbar = if self.app_settings || self.inbox || self.usage_page || self.activity_page { None } else { self.render_toolbar(cx) };
         h_flex()
             .size_full()
             .bg(c(pal::BG))
@@ -3923,6 +4258,149 @@ impl Render for BotnessApp {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
             .children(preview)
+            .children(self.palette_open.then(|| self.render_palette(cx)))
+            // キーボードの操作（割り当ては keys.rs）
+            .key_context("BotnessApp")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &crate::keys::CommandPalette, window, cx| {
+                if this.palette_open { this.close_palette(window, cx) } else { this.open_palette(window, cx) }
+            }))
+            .on_action(cx.listener(|this, _: &crate::keys::FindInConversation, window, cx| this.open_find(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::OpenEvents, _, cx| this.open_activity(cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::OpenInbox, _, cx| this.open_inbox(cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::ToggleTerminal, window, cx| this.toggle_term(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::ToggleWorkspace, _, cx| this.toggle_ws(cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::NextBot, window, cx| this.step_bot(1, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::PrevBot, window, cx| this.step_bot(-1, window, cx)))
+    }
+}
+
+impl BotnessApp {
+    /// サイドバーの並びで次（1）か前（-1）の Bot を開く
+    fn step_bot(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let n = self.model.bots.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let cur = self.model.selected.as_ref().and_then(|s| self.model.bots.iter().position(|b| &b.bot_id == s)).map_or(-1, |i| i as isize);
+        let next = (cur + dir).rem_euclid(n) as usize;
+        let id = self.model.bots[next].bot_id.clone();
+        self.select_bot(id, window, cx);
+    }
+
+    /// コマンドパレット。画面の上の中央に重ね、打った語で絞った項目を並べる。↑↓ で選び、Enter で実行、Esc か外を押すと閉じる
+    fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
+        let entries = self.palette_entries(cx);
+        let sel = self.palette_sel.min(entries.len().saturating_sub(1));
+        let rows = entries.iter().take(14).enumerate().map(|(ix, (label, hint, _))| {
+            h_flex()
+                .id(("palette", ix))
+                .h(px(32.))
+                .px(px(10.))
+                .gap(px(10.))
+                .rounded(px(8.))
+                .items_center()
+                .text_size(px(13.))
+                .cursor_pointer()
+                .when(ix == sel, |d| d.bg(c(pal::LINE)))
+                .hover(|s| s.bg(c(pal::LINE)))
+                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(hint.clone()))
+                .on_click(cx.listener(move |this, _, window, cx| this.run_palette(Some(ix), window, cx)))
+        });
+        let n = entries.len().min(14);
+        deferred(
+            div()
+                .absolute()
+                .size_full()
+                .top_0()
+                .left_0()
+                .flex()
+                .justify_center()
+                .items_start()
+                .pt(px(96.))
+                .child(
+                    v_flex()
+                        .id("palette")
+                        .occlude()
+                        .w(px(560.))
+                        .max_h(px(520.))
+                        .rounded(px(16.))
+                        .bg(c(pal::SIDEBAR))
+                        .border_1()
+                        .border_color(gpui::white().opacity(0.10))
+                        .shadow_lg()
+                        .overflow_hidden()
+                        .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                            this.palette_sel = this.palette_sel.checked_sub(1).unwrap_or(n.saturating_sub(1));
+                            cx.notify();
+                            cx.stop_propagation();
+                        }))
+                        .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                            this.palette_sel = if this.palette_sel + 1 >= n { 0 } else { this.palette_sel + 1 };
+                            cx.notify();
+                            cx.stop_propagation();
+                        }))
+                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                            this.close_palette(window, cx);
+                            cx.stop_propagation();
+                        }))
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
+                        .child(div().px_4().py_2p5().border_b_1().border_color(c(pal::LINE)).child(Input::new(&self.palette_input).appearance(false)))
+                        .child(v_flex().p_1p5().children(rows)),
+                ),
+        )
+        .with_priority(3)
+        .into_any_element()
+    }
+
+    /// 会話の中の検索の帯。見出しの下に出し、当たりの数と今の位置、前後へ動くボタン
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.find_open {
+            return None;
+        }
+        let n = self.find_hits.len();
+        let pos = if n == 0 { "0/0".to_string() } else { format!("{}/{}", n - self.find_cur, n) };
+        let step = |key: &'static str, icon: IconName, dir: isize| {
+            div()
+                .id(key)
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_color(c(pal::MUTED))
+                .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
+                .child(Icon::new(icon).size_4())
+                .on_click(cx.listener(move |this, _, _, cx| this.find_step(dir, cx)))
+        };
+        Some(
+            centered(
+                h_flex()
+                    .mx_8()
+                    .mb_1()
+                    .px_3()
+                    .h(px(36.))
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(10.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                        this.close_find(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(Icon::new(IconName::Search).size_4().text_color(c(pal::FAINT)))
+                    .child(div().flex_1().child(Input::new(&self.find_input).appearance(false)))
+                    .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(pos))
+                    .child(step("find-prev", IconName::ChevronUp, 1))
+                    .child(step("find-next", IconName::ChevronDown, -1))
+                    .child(step("find-close", IconName::Close, 0).on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))),
+            )
+            .into_any_element(),
+        )
     }
 }
 

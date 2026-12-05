@@ -1003,6 +1003,10 @@ impl Daemon {
             TuiToDaemon::GetUsage { days, tz_offset_min } => {
                 let _ = tx.send(usage::report(&self.home, &self.store, days, tz_offset_min)?);
             }
+            TuiToDaemon::GetActivity { limit } => {
+                let events = self.store.with(|db| db.activity(limit.min(500) as usize))?;
+                let _ = tx.send(DaemonToTui::Activity { events });
+            }
             TuiToDaemon::GetGlobalConfig => {
                 let toml = std::fs::read_to_string(self.home.config_toml()).unwrap_or_default();
                 let _ = tx.send(DaemonToTui::GlobalConfig { toml });

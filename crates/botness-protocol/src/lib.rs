@@ -379,6 +379,8 @@ pub enum TuiToDaemon {
     GetPushKey,
     /// この端末（リレー経由でペアリングしたもの）の Web Push の購読を登録する。新しい判断待ちが出ると知らせる
     SubscribePush { endpoint: String, p256dh: String, auth: String },
+    /// 全 Bot の出来事を新しい順に limit 件、Activity で返す
+    GetActivity { limit: u32 },
 }
 
 pub const PAIR_LINK_TTL_SECS: u64 = 600;
@@ -455,6 +457,25 @@ pub enum DaemonToTui {
     Usage { rows: Vec<UsageRow> },
     /// GetPushKey の結果（非圧縮の P-256 公開鍵、base64url）
     PushKey { public_key: String },
+    /// GetActivity の結果
+    Activity { events: Vec<ActivityEvent> },
+}
+
+/// 全 Bot の出来事の 1 件
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ActivityEvent {
+    /// UNIX ミリ秒
+    pub at: i64,
+    pub bot_id: String,
+    /// "replied"（返答）、"woke:<source>"（schedule・webhook・answer などで起きた）、"item:<kind>"（受信箱の項目ができた）、"resolved:<status>"（閉じた）
+    pub kind: String,
+    /// 受信箱の項目の題
+    pub title: String,
+    /// 返答・依頼の本文（先頭だけ）
+    pub text: String,
+    pub item_id: Option<String>,
+    /// 会話の中の位置（返答・依頼）
+    pub seq: Option<u64>,
 }
 
 /// LLM の使用量の 1 行
