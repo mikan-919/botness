@@ -68,8 +68,10 @@ const DOCK_MAX_HEIGHT: f32 = 420.;
 /// 処理中の表示で「何も届いていない」と出すまでの秒数
 const QUIET_SECS: u64 = 20;
 /// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
-const TOOLBAR_TOP: f32 = 14.;
-const SIDE_TOP: f32 = 58.;
+const TOOLBAR_TOP: f32 = 12.;
+/// Workspace 欄の行の高さ（T3 Code の h-8）
+const WS_ROW: f32 = 32.;
+const SIDE_TOP: f32 = 52.;
 /// ワークスペース欄のカードの周りの余白
 const WS_MARGIN: f32 = 16.;
 const WS_REFRESH_SECS: u64 = 8;
@@ -1893,7 +1895,7 @@ impl BotnessApp {
             .pb(px(TOOLBAR_TOP))
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(28.))
                     .gap_3()
                     .items_center()
                     .min_w_0()
@@ -2127,7 +2129,7 @@ impl BotnessApp {
         let tool = |key: &'static str, icon: Icon, tip: &'static str, active: bool| {
             div()
                 .id(key)
-                .size(px(30.))
+                .size(px(28.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2186,37 +2188,45 @@ impl BotnessApp {
         )
     }
 
+    /// Workspace 欄の 1 行の土台（T3 Code の詳細の欄の行: 高さ 32、角丸 8、左右 10、間 10、13px の中太、本文の 80% の明るさ）
+    fn ws_row(id: impl Into<ElementId>) -> Stateful<Div> {
+        h_flex()
+            .id(id)
+            .h(px(WS_ROW))
+            .px(px(10.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .items_center()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(c(pal::TEXT).opacity(0.8))
+    }
+
     /// ワークスペース欄。アイコン・見出し・右の補足の行を、細い線で区切った節に並べたカード
     fn render_ws_panel(&self, bot: &str, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        // 1 行: 左にアイコン、見出し、右に補足（矢印や数）
+        // 1 行: 左にアイコン、見出し、右に補足（矢印や数）。T3 Code の詳細の欄の行と同じ寸法
         let row = |id: SharedString, icon: Icon, label: AnyElement, right: Option<AnyElement>| {
-            h_flex()
-                .id(id)
-                .h(px(34.))
-                .px_5()
-                .gap_3()
-                .items_center()
-                .text_sm()
-                .child(div().w(px(18.)).flex_none().flex().justify_center().child(icon.size_4()))
-                .child(div().flex_1().min_w_0().flex().items_center().gap_2().child(label))
-                .children(right)
+            Self::ws_row(id).child(div().w(px(16.)).flex_none().flex().justify_center().child(icon.size_4())).child(div().flex_1().min_w_0().flex().items_center().gap_2().child(label)).children(right)
         };
         let muted = |s: String| div().min_w_0().truncate().text_color(c(pal::MUTED)).child(s).into_any_element();
-        let strong = |s: String| div().min_w_0().truncate().text_color(c(pal::TEXT)).font_weight(FontWeight::MEDIUM).child(s).into_any_element();
-        let section = || v_flex().py_2().border_t_1().border_color(c(pal::LINE));
-        let card = v_flex().w_full().max_h_full().py_1();
+        let strong = |s: String| div().min_w_0().truncate().child(s).into_any_element();
+        // 節: 左右 8、上 8、下 10。節の間は薄い線（T3 Code の border-border/65）
+        let section = || v_flex().px_2().pt_2().pb(px(10.)).border_t_1().border_color(c(pal::LINE).opacity(0.65));
+        let card = v_flex().w_full().max_h_full();
         let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
 
         // 場所と取り直し
         let copy = ws.map(|w| w.host_root.clone()).unwrap_or_default();
         let id = bot.to_string();
         let top = v_flex()
-            .py_2()
+            .px_2()
+            .pt_2()
+            .pb(px(10.))
             .child(
                 row("ws-loc".into(), ico(IconName::Bot, c(pal::MUTED)), muted(format!("{} · {}", self.model.name_of(bot), ws.map_or("/workspace", |w| w.focus.as_str()))), Some(ico(IconName::Folder, c(pal::MUTED)).into_any_element()))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .hover(|s| s.bg(c(pal::LINE)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));
@@ -2226,7 +2236,7 @@ impl BotnessApp {
             .child(
                 row("ws-refresh".into(), ico(Ico::Refresh, c(pal::TEXT)), strong(t("Refresh").into()), None)
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .hover(|s| s.bg(c(pal::LINE)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
                         cx.notify();
@@ -2239,12 +2249,15 @@ impl BotnessApp {
                 .text_color(c(pal::FAINT))
                 .with_animation("ws-spin", Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))));
             let loading = h_flex()
-                .h(px(34.))
-                .px_5()
-                .gap_3()
+                .h(px(WS_ROW))
+                .px(px(10.))
+                .gap(px(10.))
+                .rounded(px(8.))
                 .items_center()
-                .text_sm()
-                .child(div().w(px(18.)).flex_none().flex().justify_center().child(spin))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(pal::TEXT).opacity(0.8))
+                .child(div().w(px(16.)).flex_none().flex().justify_center().child(spin))
                 .child(muted(t("Loading…").into()));
             return card.child(section().child(loading)).into_any_element();
         };
@@ -2274,8 +2287,8 @@ impl BotnessApp {
                         let current = b == r.branch;
                         h_flex()
                             .h(px(28.))
-                            .pl(px(50.))
-                            .pr_5()
+                            .pl(px(36.))
+                            .pr(px(10.))
                             .gap_2()
                             .items_center()
                             .text_sm()
@@ -2293,7 +2306,7 @@ impl BotnessApp {
                         right.child(self.chevron(&toggle_key, open, IconName::ChevronDown, 0.5, c(pal::MUTED))).into_any_element(),
                     ))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .hover(|s| s.bg(c(pal::LINE)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(toggle_key.clone(), cx))),
                 )
                 .children(branch_list)
@@ -2320,7 +2333,7 @@ impl BotnessApp {
                 changes
             } else {
                 let (bot, repo) = (bot.to_string(), r.path.clone());
-                changes.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, _, cx| {
+                changes.cursor_pointer().hover(|s| s.bg(c(pal::LINE))).on_click(cx.listener(move |this, _, _, cx| {
                     this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
                     cx.notify();
                 }))
@@ -2332,8 +2345,8 @@ impl BotnessApp {
                     sec = sec.child(
                         h_flex()
                             .h(px(26.))
-                            .pl(px(50.))
-                            .pr_5()
+                            .pl(px(36.))
+                            .pr(px(10.))
                             .gap_2()
                             .items_center()
                             .font_family(mono.clone())
@@ -2346,7 +2359,7 @@ impl BotnessApp {
                     );
                 }
                 if r.files.len() > 12 {
-                    sec = sec.child(div().pl(px(50.)).pb_1().text_xs().text_color(c(pal::FAINT)).child(format!("… {} more", r.files.len() - 12)));
+                    sec = sec.child(div().pl(px(36.)).pb_1().text_xs().text_color(c(pal::FAINT)).child(format!("… {} more", r.files.len() - 12)));
                 }
             }
             card = card.child(sec);
@@ -2396,21 +2409,24 @@ impl BotnessApp {
                 "running" => "interrupted".to_string(),
                 st => st.to_string(),
             };
-            let right = div().flex_none().text_xs().text_color(c(pal::FAINT)).child(tf("{n} steps · {state}", &[("n", &s.steps), ("state", &if live { state.clone() } else { ago(s.updated_at) })]));
+            let right = div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(pal::MUTED)).child(tf("{n} steps · {state}", &[("n", &s.steps), ("state", &if live { state.clone() } else { ago(s.updated_at) })]));
             let first = s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
             let k = key.clone();
             els.push(
                 h_flex()
                     .id(SharedString::from(key.clone()))
-                    .h(px(34.))
-                    .px_5()
-                    .gap_3()
+                    .h(px(WS_ROW))
+                    .px(px(10.))
+                    .gap(px(10.))
+                    .rounded(px(8.))
                     .items_center()
-                    .text_sm()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(pal::TEXT).opacity(0.8))
                     .cursor_pointer()
-                    .hover(|st| st.bg(c(pal::HOVER)))
-                    .child(div().w(px(18.)).flex_none().flex().justify_center().child(icon))
-                    .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(first))
+                    .hover(|st| st.bg(c(pal::LINE)))
+                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::TEXT).opacity(0.85)).child(first))
                     .child(right)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)))
                     .into_any_element(),
@@ -2426,8 +2442,8 @@ impl BotnessApp {
                 }
                 let tools = counts.iter().map(|(n, c)| format!("{n} ×{c}")).collect::<Vec<_>>().join(", ");
                 let mut detail = v_flex()
-                    .pl(px(50.))
-                    .pr_5()
+                    .pl(px(36.))
+                    .pr(px(10.))
                     .pb_2()
                     .gap_1p5()
                     .text_xs()
@@ -2456,14 +2472,17 @@ impl BotnessApp {
             subs = subs.child(
                 h_flex()
                     .id("ws-subs-done")
-                    .h(px(34.))
-                    .px_5()
-                    .gap_3()
+                    .h(px(WS_ROW))
+                    .px(px(10.))
+                    .gap(px(10.))
+                    .rounded(px(8.))
                     .items_center()
-                    .text_sm()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(pal::TEXT).opacity(0.8))
                     .cursor_pointer()
-                    .hover(|st| st.bg(c(pal::HOVER)))
-                    .child(div().w(px(18.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
+                    .hover(|st| st.bg(c(pal::LINE)))
+                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
                     .child(div().flex_1().text_color(c(pal::MUTED)).child(tf("Finished {n}", &[("n", &n_done)])))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
             );
@@ -2480,11 +2499,11 @@ impl BotnessApp {
         }
         for (ix, a) in ws.artifacts.iter().take(5).enumerate() {
             let path = format!("{}/{}", ws.artifacts_root, a.task_id);
-            let right = div().text_xs().text_color(c(pal::FAINT)).child(if a.files.is_empty() { a.status.clone() } else { format!("{} · {}", a.files.len(), a.status) });
+            let right = div().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(pal::MUTED)).child(if a.files.is_empty() { a.status.clone() } else { format!("{} · {}", a.files.len(), a.status) });
             arts = arts.child(
                 row(SharedString::from(format!("ws-art-{ix}")), ico(Ico::Package, c(pal::MUTED)), muted(a.scope.clone()), Some(right.into_any_element()))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .hover(|s| s.bg(c(pal::LINE)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
                         this.model.set_status(tf("Copied {path}", &[("path", &path)]));
@@ -3769,7 +3788,12 @@ impl Render for BotnessApp {
                     .map(|bot| {
                         let edge = |w: f32| v_flex().w(px(w)).h_full().flex_none().relative().bg(c(pal::SIDEBAR)).border_l_1().border_color(c(pal::LINE));
                         // 会話の見出しと同じ高さの見出し
-                        let title = h_flex().h(px(SIDE_TOP)).flex_none().px_5().items_center().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child("Workspace");
+                        let title = h_flex().h(px(SIDE_TOP)).flex_none().pl_2().pr_3().items_center().child(
+                            // T3 Code の右の欄のタブ（h-6、角丸 6、左 6 右 8、12px、選んでいるタブは白 4% の背景）
+                            h_flex().h(px(24.)).pl(px(6.)).pr_2().gap_0p5().rounded(px(6.)).items_center().text_xs().bg(gpui::white().opacity(0.04)).text_color(c(pal::TEXT))
+                                .child(Icon::new(IconName::PanelRight).size_3().mr(px(4.)))
+                                .child("Workspace"),
+                        );
                         match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
                             Some(p) => edge(DIFF_WIDTH).pt(px(SIDE_TOP - 8.)).child(self.render_diff_pane(p, cx)).into_any_element(),
                             // 開いたときは幅を 0 から広げ、会話の列もそれに合わせて縮む。中身は右に寄せて、右から現れるように見せる
@@ -3777,7 +3801,7 @@ impl Render for BotnessApp {
                                 .h_full()
                                 .flex_none()
                                 .justify_end()
-                                .child(edge(ws_w).child(title).child(div().flex_1().min_h_0().border_t_1().border_color(c(pal::LINE)).child(self.render_ws_panel(&bot, cx))).child(handle))
+                                .child(edge(ws_w).child(title).child(div().flex_1().min_h_0().child(self.render_ws_panel(&bot, cx))).child(handle))
                                 .with_animation(
                                     SharedString::from(ws_closing.map_or("ws-in".to_string(), |at| format!("ws-out-{at:?}"))),
                                     Animation::new(MORPH).with_easing(ease_out_quint()),
