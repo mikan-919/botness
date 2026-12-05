@@ -49,6 +49,49 @@ pub struct Model {
     /// 最後に届いたストリームの種類と、最後に何か届いた時刻（止まっているように見えるかを出す）
     pub live_kind: HashMap<String, botness_protocol::DeltaKind>,
     pub last_output: HashMap<String, std::time::Instant>,
+    /// 直近 USAGE_DAYS 日の LLM の使用量（日 × Bot × モデル）
+    pub usage: Vec<botness_protocol::UsageRow>,
+}
+
+pub const USAGE_DAYS: u32 = 30;
+
+/// 使用量を取り直す。日の区切りはこの端末の時刻に合わせる
+pub fn usage_request() -> TuiToDaemon {
+    TuiToDaemon::GetUsage { days: USAGE_DAYS, tz_offset_min: chrono::Local::now().offset().local_minus_utc() / 60 }
+}
+
+/// 使用量の合計。cost は値段の分かる行だけの合計で、1 行も無ければ None
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageSum {
+    pub calls: u64,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cost: Option<f64>,
+}
+
+/// key ごとに合計する（key が最初に出た順）
+pub fn usage_by<K: PartialEq>(rows: &[botness_protocol::UsageRow], key: impl Fn(&botness_protocol::UsageRow) -> K) -> Vec<(K, UsageSum)> {
+    let mut out: Vec<(K, UsageSum)> = vec![];
+    for r in rows {
+        let k = key(r);
+        let i = match out.iter().position(|(x, _)| *x == k) {
+            Some(i) => i,
+            None => {
+                out.push((k, UsageSum::default()));
+                out.len() - 1
+            }
+        };
+        let s = &mut out[i].1;
+        s.calls += r.calls;
+        s.input += r.input_tokens;
+        s.output += r.output_tokens;
+        s.cache_read += r.cache_read_tokens;
+        if let Some(c) = r.cost_usd {
+            *s.cost.get_or_insert(0.) += c;
+        }
+    }
+    out
 }
 
 /// 処理中の Bot が今していること
@@ -90,6 +133,7 @@ impl Model {
             running_since: HashMap::new(),
             live_kind: HashMap::new(),
             last_output: HashMap::new(),
+            usage: vec![],
         }
     }
 
@@ -179,6 +223,7 @@ impl Model {
                 }
                 self.items = open_items;
                 self.tasks = shared_tasks;
+                out.push(usage_request());
                 let keep = self.selected.as_ref().is_some_and(|s| self.bots.iter().any(|b| &b.bot_id == s));
                 if !keep {
                     self.selected = None;
@@ -225,7 +270,10 @@ impl Model {
                 } else {
                     self.live.remove(&bot_id);
                     self.live_kind.remove(&bot_id);
-                    self.running_since.remove(&bot_id);
+                    // 作業が終わったら使用量を取り直す
+                    if self.running_since.remove(&bot_id).is_some() {
+                        out.push(usage_request());
+                    }
                     self.last_output.remove(&bot_id);
                 }
             }
@@ -295,6 +343,7 @@ impl Model {
             DaemonToTui::WorkspaceFiles { bot_id, paths } => {
                 self.files.insert(bot_id, (std::time::Instant::now(), paths));
             }
+            DaemonToTui::Usage { rows } => self.usage = rows,
         }
         out
     }
@@ -442,7 +491,7 @@ mod tests {
     fn snapshot_selects_first_bot_and_timeline_merges() {
         let mut m = Model::new();
         let out = m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] });
-        assert!(matches!(&out[..], [TuiToDaemon::GetBotTimeline { bot_id, .. }] if bot_id == "a"));
+        assert!(matches!(&out[..], [TuiToDaemon::GetUsage { .. }, TuiToDaemon::GetBotTimeline { bot_id, .. }] if bot_id == "a"));
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(2, "user", json!({"text": "x"})), entry(1, "user", json!({}))] });
         m.apply(DaemonToTui::StreamDelta { bot_id: "a".into(), kind: botness_protocol::DeltaKind::Text, chunk: "typing".into() });
         let group = |seqs: &[u64], live: bool| Row::Group { seqs: seqs.to_vec(), live };
@@ -465,7 +514,7 @@ mod tests {
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![changed] });
         assert!(m.touched);
         // 再度の Snapshot では選択を保つ
-        assert!(m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] }).is_empty());
+        assert!(matches!(&m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] })[..], [TuiToDaemon::GetUsage { .. }]));
     }
 
     #[test]
@@ -526,5 +575,30 @@ mod tests {
         m.apply(DaemonToTui::ContextSuperseded { bot_id: "a".into(), target_seq: 1, by_seq: 2, reason: "mutated".into() });
         assert_eq!(m.take_refetch().len(), 1);
         assert!(m.take_refetch().is_empty());
+    }
+
+    #[test]
+    fn usage_refetches_after_work_and_sums_by_key() {
+        let mut m = Model::new();
+        m.apply(DaemonToTui::Snapshot { bots: vec![bot("a")], open_items: vec![], shared_tasks: vec![] });
+        m.apply(DaemonToTui::BotStatusChanged { bot_id: "a".into(), status: BotStatus::Running });
+        let out = m.apply(DaemonToTui::BotStatusChanged { bot_id: "a".into(), status: BotStatus::Idle });
+        assert!(matches!(&out[..], [TuiToDaemon::GetUsage { .. }]));
+        let row = |day: &str, bot: &str, cost| botness_protocol::UsageRow {
+            day: day.into(),
+            bot_id: bot.into(),
+            bot_name: bot.into(),
+            model: "m".into(),
+            calls: 1,
+            input_tokens: 10,
+            output_tokens: 2,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: cost,
+        };
+        let rows = [row("2026-12-05", "a", None), row("2026-12-05", "b", Some(0.5)), row("2026-12-04", "a", Some(0.25))];
+        let by_day = usage_by(&rows, |r| r.day.clone());
+        assert_eq!(by_day.iter().map(|(d, s)| (d.as_str(), s.calls, s.cost)).collect::<Vec<_>>(), [("2026-12-05", 2, Some(0.5)), ("2026-12-04", 1, Some(0.25))]);
+        assert_eq!(usage_by(&rows[..1], |r| r.bot_id.clone())[0].1.cost, None, "no price, no cost");
     }
 }

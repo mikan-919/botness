@@ -205,6 +205,7 @@ botness-desktop
 | 列の上 | Bot の名前と状態、モデル。状態に応じて Interrupt / Start / Stop container と Reload settings |
 | タイムライン | 指示、返答、ツール呼び出しと結果の組。思考は 1 行目だけ表示し、クリックで全文。ツールの出力は 4 行まで表示し、残りはクリックで展開。Supersede された出力と要約済みの部分は短い注記になる。実行中の出力は末尾に流れる |
 | 判断の帯 | 選択中の Bot が人間を待っていると、入力欄の直上に琥珀色の帯で出る。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss |
+| 使用量 | サイドバーの下に今日の費用（値段が無ければ入力と出力のトークン数）を出し、押すと直近 30 日の使用量のページを開く。今日の合計、Bot ごとの合計、日ごとの合計を、呼び出し数・入力・出力・キャッシュ読み・費用で出す。LLM の呼び出し 1 回ごとの記録（サブエージェントの分を含む）は `botness.db` の `llm_usage` に残り、Bot を消しても消えない。日の区切りはデスクトップアプリの動いている端末の時刻に合わせる |
 | 設定 | Bot の一覧と削除、config.toml の編集、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存） |
 | 入力欄 | Enter で選択中の Bot に送信。`/group ` で始めると本文中の `@bot_id` 全員に送る。`/focuson <場所>` で Bot の作業場所（bash の既定の cwd、相対パスの基点、ワークスペース欄で git リポジトリを探す場所）を `/workspace` か `/shared` の下の別の場所に移し、`/focusoff` で `/workspace` に戻す。Bot も `focus_on` / `focus_off` ツールで自分の作業場所を変えられる |
 | ターミナル | 右上のボタンで、選択中の Bot のコンテナの中の bash を会話の下に開く。Bot と同じ利用者で、作業場所（focus）から始まる。押すとキー入力を受け取り、ホイールで過去の行を遡る。貼り付けは Ctrl+Shift+V。botnessd が `docker exec -it` を PTY 付きで動かして中継するので、リレー越しの端末でも使える。日本語の入力（IME）にはまだ対応していない |
@@ -372,7 +373,15 @@ docker_image = "node:22-bookworm"
 kind = "openai_compat"                 # "openai_compat" | "anthropic" | "gemini"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"         # この名前の環境変数（または .env）から読む
+
+[prices."gpt-5"]                       # 省略可。モデル ID ごとの値段（USD / 100 万トークン）
+input = 1.25
+output = 10.0
+cache_read = 0.125                     # 省略時は input と同じ
+cache_write = 1.25                     # 省略時は input と同じ
 ```
+
+`[prices]` は使用量の画面で費用を出すのに使います。値段を書いていないモデルは、トークン数だけを出します。値段は書き換えるとすぐに反映され、過去の分も新しい値段で計算し直します。botness は値段の表を持たないので、プロバイダの料金表から書き写してください。
 
 `base_url` と `api_key_env` を省略した場合の既定値です。
 

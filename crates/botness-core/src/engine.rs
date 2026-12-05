@@ -586,6 +586,7 @@ impl Engine {
         let payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls, "finish_reason": r.finish_reason, "truncated": r.truncated});
         let seq = self.store.tx(|db| {
             let seq = db.insert_entry(id, &NewEntry::new(turn, "assistant", payload))?.unwrap_or(0);
+            db.record_usage(id, &key, &bot.cfg.model_id, &r.usage)?;
             db.next_turn(id)?;
             db.set_task_status(&key, "completed", None)?;
             Ok(seq)

@@ -352,6 +352,18 @@ const JA: &[(&str, &str)] = &[
     ("Attaching {name}…", "{name} を添付しています…"),
     ("Could not read {name}: {e}", "{name} を読めませんでした: {e}"),
     ("Attached {path}. It is sent with your message.", "{path} を添付しました。メッセージと一緒に送ります。"),
+    // 使用量
+    ("Usage", "使用量"),
+    ("Today", "今日"),
+    ("By bot, last 30 days", "Bot ごと（直近 30 日）"),
+    ("By day", "日ごと"),
+    ("Bot", "Bot"),
+    ("Day", "日"),
+    ("Calls", "呼び出し"),
+    ("Input", "入力"),
+    ("Output", "出力"),
+    ("Cache read", "キャッシュ読み"),
+    ("Cost", "費用"),
 ];
 
 #[cfg(test)]

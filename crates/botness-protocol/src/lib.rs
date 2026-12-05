@@ -373,6 +373,8 @@ pub enum TuiToDaemon {
     Setup { provider: String, base_url: Option<String>, model_id: String, api_key: String, bot_id: String, name: String },
     /// プロバイダのモデル一覧 API を呼び、Models で返す（provider は Setup と同じ）。request_id は Models にそのまま返す
     ListModels { request_id: String, provider: String, base_url: Option<String>, api_key: String },
+    /// 直近 days 日（今日を含む）の LLM の使用量を Usage で返す。日の区切りは tz_offset_min（UTC からの分）で決める
+    GetUsage { days: u32, tz_offset_min: i32 },
 }
 
 pub const PAIR_LINK_TTL_SECS: u64 = 600;
@@ -445,6 +447,27 @@ pub enum DaemonToTui {
     /// 送信待ち（Bot が次に読む）のメッセージ。古い順
     Queue { bot_id: String, messages: Vec<QueuedMessage> },
     Error { code: String, message: String },
+    /// GetUsage の結果。日 × Bot × モデルごとの合計（新しい日から）
+    Usage { rows: Vec<UsageRow> },
+}
+
+/// LLM の使用量の 1 行
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageRow {
+    /// YYYY-MM-DD
+    pub day: String,
+    pub bot_id: String,
+    /// 消した Bot は bot_id
+    pub bot_name: String,
+    pub model: String,
+    pub calls: u64,
+    /// キャッシュ分を含む
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// USD。config.toml の [prices] にモデルの値段が無ければ None
+    pub cost_usd: Option<f64>,
 }
 
 impl DaemonToTui {

@@ -195,6 +195,30 @@ pub struct GlobalConfig {
     pub daemon_tcp: Option<String>,
     /// 指定するとリレー（例 "https://relay.example.com"）に接続し、ペアリングした端末からの E2EE の接続を受ける
     pub relay_url: Option<String>,
+    /// モデル ID ごとの値段（USD / 100 万トークン）。使用量の画面で費用を出すのに使う。無いモデルはトークン数だけ出す
+    #[serde(default)]
+    pub prices: HashMap<String, Price>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
+    /// 省略時は input と同じ
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+}
+
+impl Price {
+    /// input はキャッシュ分を含む入力トークン総数
+    pub fn cost(&self, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
+        let plain = input.saturating_sub(cache_read + cache_write) as f64;
+        (plain * self.input
+            + cache_read as f64 * self.cache_read.unwrap_or(self.input)
+            + cache_write as f64 * self.cache_write.unwrap_or(self.input)
+            + output as f64 * self.output)
+            / 1e6
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

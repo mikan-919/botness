@@ -4,6 +4,7 @@ mod attach;
 mod relay;
 mod setup;
 mod term;
+mod usage;
 mod workspace;
 
 use anyhow::{bail, Context, Result};
@@ -967,6 +968,9 @@ impl Daemon {
                 }
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::GetUsage { days, tz_offset_min } => {
+                let _ = tx.send(usage::report(&self.home, &self.store, days, tz_offset_min)?);
             }
             TuiToDaemon::GetGlobalConfig => {
                 let toml = std::fs::read_to_string(self.home.config_toml()).unwrap_or_default();

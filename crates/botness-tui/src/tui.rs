@@ -151,6 +151,7 @@ impl App {
             | DaemonToTui::RepoDiff { .. }
             | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. } => {}
+            DaemonToTui::Usage { .. } => {}
         }
         out
     }
