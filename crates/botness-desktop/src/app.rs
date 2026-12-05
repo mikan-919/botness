@@ -488,6 +488,30 @@ fn clock(ms: i64) -> String {
     chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%M:%S").to_string()).unwrap_or_default()
 }
 
+/// ツールの結果の画像（mime と base64）を描ける形にする。同じ画像は 1 回だけ読み解く
+fn decode_image(v: &Value) -> Option<std::sync::Arc<gpui::Image>> {
+    use base64::Engine as _;
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<u64, std::sync::Arc<gpui::Image>>> = Default::default();
+    }
+    let data = v["data"].as_str()?;
+    let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); data.len().hash(&mut h); data.get(..256).hash(&mut h); h.finish() };
+    if let Some(i) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return Some(i);
+    }
+    let format = match v["mime"].as_str()? {
+        "image/png" => gpui::ImageFormat::Png,
+        "image/jpeg" => gpui::ImageFormat::Jpeg,
+        "image/gif" => gpui::ImageFormat::Gif,
+        "image/webp" => gpui::ImageFormat::Webp,
+        _ => return None,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    let image = std::sync::Arc::new(gpui::Image::from_bytes(format, bytes));
+    CACHE.with(|c| c.borrow_mut().insert(key, image.clone()));
+    Some(image)
+}
+
 /// 前に保存した画面の状態（設定の値）
 fn saved(name: &str) -> Option<String> {
     botness_client::setting(name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -3210,7 +3234,12 @@ impl BotnessApp {
                     .into_any_element()
             }
         });
-        self.fold_row(id, icon, parts, color, pending && !waiting, body, cx)
+        let row = self.fold_row(id.clone(), icon, parts, color, pending && !waiting, body, cx);
+        // view_image の結果は、人にも画像をそのまま見せる（Bot が描いた図など）
+        match self.model.result_for(&id).and_then(|r| r.payload.get("image").cloned()).and_then(|i| decode_image(&i)) {
+            Some(image) => v_flex().gap_1().child(row).child(div().pl(px(26.)).child(img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)))).into_any_element(),
+            None => row,
+        }
     }
 
     fn render_entry(&self, e: &TimelineEntry, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3429,7 +3458,17 @@ impl BotnessApp {
                     let parts = vec![div().min_w_0().truncate().child(label).into_any_element()];
                     self.fold_row(format!("log-{key}"), icon, parts, c(pal::MUTED), false, Some(w), cx)
                 });
-                v_flex().gap_1().children(log).child(answer)
+                // 作業の中で見た画像は、記録を畳んでも返答の下に出す
+                let shots: Vec<AnyElement> = seqs
+                    .iter()
+                    .filter_map(|s| self.model.entry(*s))
+                    .flat_map(|e| e.payload["tool_calls"].as_array().cloned().unwrap_or_default())
+                    .filter(|c| c["name"] == "view_image")
+                    .filter_map(|c| self.model.result_for(c["id"].as_str().unwrap_or("")).and_then(|r| r.payload.get("image").cloned()))
+                    .filter_map(|i| decode_image(&i))
+                    .map(|image| img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)).into_any_element())
+                    .collect();
+                v_flex().gap_1().children(log).child(answer).children(shots)
             }
             None => v_flex().gap_1().children(work),
         };
