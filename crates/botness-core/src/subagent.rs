@@ -76,12 +76,19 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
             let repo = tools::norm_path(&ctx.home.focus(parent), repo);
             let short: String = ctx.call_id.chars().filter(char::is_ascii_alphanumeric).rev().take(8).collect();
             let (dir, branch) = (format!("/workspace/.worktrees/{short}"), format!("botness/{short}"));
-            let cmd = format!("git -C {} worktree add -b {} {} 2>&1", tools::sh_quote(&repo), tools::sh_quote(&branch), tools::sh_quote(&dir));
+            // 作れたら、リポジトリの .botness/worktree-setup（依存の導入など）を新しい worktree の中で走らせる
+            let cmd = format!(
+                "git -C {r} worktree add -b {b} {d} 2>&1 && cd {d} && if [ -x .botness/worktree-setup ]; then echo '[worktree-setup]'; ./.botness/worktree-setup 2>&1 | tail -20; fi",
+                r = tools::sh_quote(&repo),
+                b = tools::sh_quote(&branch),
+                d = tools::sh_quote(&dir)
+            );
             let r = ctx.bot.runner.exec(next_id(), &cmd, None, 60_000, false, vec![], |_, _| {}, ctx.cancel).await?;
             if r.exit_code != Some(0) && !r.stdout.contains("already exists") {
                 bail!("could not create the worktree: {}", r.stdout.trim());
             }
-            msgs.push(Msg::User(format!("You work in the git worktree {dir} on branch {branch} (from {repo}). Relative paths and bash start there. Commit your changes on that branch; do not touch the original checkout.")));
+            let setup = r.stdout.split_once("[worktree-setup]").map(|(_, s)| format!("\nIts .botness/worktree-setup ran:\n{}", s.trim())).unwrap_or_default();
+            msgs.push(Msg::User(format!("You work in the git worktree {dir} on branch {branch} (from {repo}). Relative paths and bash start there. Commit your changes on that branch; do not touch the original checkout.{setup}")));
             Some(dir)
         }
         None => None,
