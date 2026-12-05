@@ -2357,9 +2357,12 @@ impl BotnessApp {
         if ws.subagents.is_empty() {
             subs = subs.child(row("ws-nosub".into(), ico(IconName::Bot, c(pal::FAINT)), muted(t("No subagents yet").into()), None));
         }
+        // 終わったもの（中断を含む）は畳んだ行の下にまとめる
+        let (mut done, mut n_done) = (v_flex(), 0);
         for (ix, s) in ws.subagents.iter().enumerate() {
             // 走っている記録でも、Bot が止まっていれば中断されたもの
             let live = s.status == "running" && bot_running;
+            let mut els: Vec<AnyElement> = vec![];
             let icon: AnyElement = match s.status.as_str() {
                 "running" if live => Icon::new(IconName::LoaderCircle)
                     .size_4()
@@ -2382,7 +2385,7 @@ impl BotnessApp {
             let right = div().flex_none().text_xs().text_color(c(pal::FAINT)).child(tf("{n} steps · {state}", &[("n", &s.steps), ("state", &if live { state.clone() } else { ago(s.updated_at) })]));
             let first = s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
             let k = key.clone();
-            subs = subs.child(
+            els.push(
                 h_flex()
                     .id(SharedString::from(key.clone()))
                     .h(px(34.))
@@ -2395,7 +2398,8 @@ impl BotnessApp {
                     .child(div().w(px(18.)).flex_none().flex().justify_center().child(icon))
                     .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(first))
                     .child(right)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)))
+                    .into_any_element(),
             );
             if open {
                 // 使ったツールを数でまとめる（bash ×5, fs_read ×3）
@@ -2422,7 +2426,35 @@ impl BotnessApp {
                 if let Some(sum) = &s.summary {
                     detail = detail.child(div().pt_1().border_t_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).line_height(relative(1.5)).child(sum.clone()));
                 }
-                subs = subs.child(self.appear(&key, detail));
+                els.push(self.appear(&key, detail));
+            }
+            if live {
+                subs = subs.children(els);
+            } else {
+                done = done.children(els);
+                n_done += 1;
+            }
+        }
+        if n_done > 0 {
+            let key = "ws-subs-done".to_string();
+            let open = self.expanded.contains(&key);
+            let k = key.clone();
+            subs = subs.child(
+                h_flex()
+                    .id("ws-subs-done")
+                    .h(px(34.))
+                    .px_5()
+                    .gap_3()
+                    .items_center()
+                    .text_sm()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(c(pal::HOVER)))
+                    .child(div().w(px(18.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
+                    .child(div().flex_1().text_color(c(pal::MUTED)).child(tf("Finished {n}", &[("n", &n_done)])))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
+            );
+            if open {
+                subs = subs.child(self.appear(&key, done));
             }
         }
         card = card.child(subs);
