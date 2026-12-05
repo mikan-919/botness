@@ -279,6 +279,7 @@ const JA: &[(&str, &str)] = &[
     ("Applied artifact", "成果物を適用"),
     // ワークスペース
     ("Refresh", "更新"),
+    ("Copy path", "場所を写す"),
     ("Loading…", "読み込み中…"),
     ("No git repository", "git リポジトリがありません"),
     ("No commits yet", "まだコミットがありません"),

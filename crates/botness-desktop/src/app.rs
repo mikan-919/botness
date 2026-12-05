@@ -57,8 +57,6 @@ fn centered(child: impl IntoElement) -> Div {
 /// ツールの出力を開いたときに見せる最大行数
 const OUTPUT_LINES: usize = 400;
 
-/// 会話の右のワークスペース欄の幅と、取り直す間隔
-const WS_WIDTH: f32 = 320.;
 /// 差分の欄の幅
 const DIFF_WIDTH: f32 = 560.;
 /// 差分の欄で 1 ファイルに出す最大の行数
@@ -69,6 +67,10 @@ const DOCK_MAX_HEIGHT: f32 = 420.;
 const QUIET_SECS: u64 = 20;
 /// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
 const TOOLBAR_TOP: f32 = 12.;
+/// Workspace のカード（T3 Code の詳細の欄）の幅、右と上の間、会話の列との間
+const DETAILS_W: f32 = 280.;
+const DETAILS_GAP: f32 = 12.;
+const DETAILS_CLEARANCE: f32 = 32.;
 /// Workspace 欄の行の高さ（T3 Code の h-8）
 const WS_ROW: f32 = 32.;
 const SIDE_TOP: f32 = 52.;
@@ -678,7 +680,7 @@ impl BotnessApp {
             app_config: false,
             ws_open: true,
             ws_closed_at: None,
-            ws_width: WS_WIDTH,
+            ws_width: DIFF_WIDTH,
             term_height: TERM_HEIGHT,
             drag: None,
             ws: None,
@@ -2219,29 +2221,39 @@ impl BotnessApp {
         // 場所と取り直し
         let copy = ws.map(|w| w.host_root.clone()).unwrap_or_default();
         let id = bot.to_string();
-        let top = v_flex()
-            .px_2()
-            .pt_2()
-            .pb(px(10.))
-            .child(
-                row("ws-loc".into(), ico(IconName::Bot, c(pal::MUTED)), muted(format!("{} · {}", self.model.name_of(bot), ws.map_or("/workspace", |w| w.focus.as_str()))), Some(ico(IconName::Folder, c(pal::MUTED)).into_any_element()))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::LINE)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));
-                        cx.notify();
-                    })),
-            )
-            .child(
-                row("ws-refresh".into(), ico(Ico::Refresh, c(pal::TEXT)), strong(t("Refresh").into()), None)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::LINE)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
-                        cx.notify();
-                    })),
-            );
+        // 行の右の操作は T3 Code の詳細の欄のアイコンボタン（24px、角丸 6、乗せると白 8%）
+        let action = |key: &'static str, icon: Icon, tip: &'static str| {
+            div()
+                .id(key)
+                .size(px(24.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_color(c(pal::MUTED))
+                .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
+                .child(icon.size_4())
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+        };
+        let actions = h_flex()
+            .gap_0p5()
+            .child(action("ws-copy", Icon::new(IconName::Folder), t("Copy path")).on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));
+                cx.notify();
+            })))
+            .child(action("ws-refresh", Icon::from(Ico::Refresh), t("Refresh")).on_click(cx.listener(move |this, _, _, cx| {
+                this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
+                cx.notify();
+            })));
+        let top = v_flex().px_2().pt_2().pb(px(10.)).child(row(
+            "ws-loc".into(),
+            ico(IconName::Bot, c(pal::MUTED)),
+            strong(format!("{} · {}", self.model.name_of(bot), ws.map_or("/workspace", |w| w.focus.as_str()))),
+            Some(actions.into_any_element()),
+        ));
         let mut card = card.child(top);
         let Some(ws) = ws else {
             let spin = Icon::new(IconName::LoaderCircle)
@@ -3756,23 +3768,66 @@ impl Render for BotnessApp {
                         )
                     })
                     .child(input_row);
+                // Workspace は T3 Code の詳細の欄と同じく、会話の領域の右上に浮かせたカード（幅 280、右と上から 12、角丸 16、白 10% の縁）。
+                // 会話の列はカードの左端から 32 離して避ける。差分は画面の右端に付けた欄（タブ付き、左の境目で幅を変える）に出す
+                let view = window.viewport_size();
+                let wide = f32::from(view.width) >= WS_MIN_WINDOW;
+                let ws_closing = self.ws_closed_at.filter(|at| !self.ws_open && at.elapsed() < MORPH);
+                let card_shown = sel.is_some() && wide && (self.ws_open || ws_closing.is_some());
+                let avoid = if sel.is_some() && wide && self.ws_open { DETAILS_W + DETAILS_GAP + DETAILS_CLEARANCE } else { 0. };
+                let term_h = if self.term.is_some() { self.term_height } else { 0. };
+                let card = sel.clone().filter(|_| card_shown).map(|bot| {
+                    let top = SIDE_TOP + DETAILS_GAP;
+                    div()
+                        .id("ws-card")
+                        .occlude()
+                        .absolute()
+                        .top(px(top))
+                        .right(px(DETAILS_GAP))
+                        .w(px(DETAILS_W))
+                        .max_h(px((f32::from(view.height) - top - DETAILS_GAP - term_h).max(160.)))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .rounded(px(16.))
+                        .bg(c(pal::SIDEBAR))
+                        .border_1()
+                        .border_color(gpui::white().opacity(0.10))
+                        .shadow_lg()
+                        .child(self.render_ws_panel(&bot, cx))
+                        .with_animation(
+                            SharedString::from(ws_closing.map_or("ws-in".to_string(), |at| format!("ws-out-{at:?}"))),
+                            Animation::new(MORPH).with_easing(ease_out_quint()),
+                            move |d, t| {
+                                // 閉じるときは開くときの逆に、右へ少し滑らせながら消す
+                                let k = if ws_closing.is_some() { 1. - t } else { t };
+                                d.opacity(k).right(px(DETAILS_GAP - 8. * (1. - k)))
+                            },
+                        )
+                        .into_any_element()
+                });
                 let convo = v_flex()
                     .size_full()
+                    .relative()
                     .child(self.render_header())
                     .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx)))
                     .when(sel.is_none(), |d| d.children(self.render_setup(cx)))
-                    .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
-                    .children(self.render_activity().map(centered))
-                    .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
-                    .when(sel.is_some(), |d| {
-                        d.child(centered(v_flex().pr_8().pl(px(32. + GUTTER)).pb_3().pt_1().gap_1p5().child(composer).children(self.render_info_row())))
-                    })
-                    .children(term);
-                // 会話の右に、選んでいる Bot のワークスペース欄を画面の端に付けて並べる（窓が狭いときは出さない）。左の境目をドラッグして幅を変える
-                let ws_closing = self.ws_closed_at.filter(|at| !self.ws_open && at.elapsed() < MORPH);
-                let ws_w = self.ws_width;
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .pr(px(avoid))
+                            .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
+                            .children(self.render_activity().map(centered))
+                            .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
+                            .when(sel.is_some(), |d| {
+                                d.child(centered(v_flex().pr_8().pl(px(32. + GUTTER)).pb_3().pt_1().gap_1p5().child(composer).children(self.render_info_row())))
+                            }),
+                    )
+                    .children(term)
+                    .children(card);
                 let handle = div()
-                    .id("ws-resize")
+                    .id("panel-resize")
                     .absolute()
                     .left(px(-3.))
                     .top_0()
@@ -3783,42 +3838,36 @@ impl Render for BotnessApp {
                         this.drag = Some(Drag::Panel);
                         cx.stop_propagation();
                     }));
-                let side = sel.clone()
-                    .filter(|_| (self.ws_open || ws_closing.is_some()) && f32::from(window.viewport_size().width) >= WS_MIN_WINDOW)
-                    .map(|bot| {
-                        let edge = |w: f32| v_flex().w(px(w)).h_full().flex_none().relative().bg(c(pal::SIDEBAR)).border_l_1().border_color(c(pal::LINE));
-                        // 会話の見出しと同じ高さの見出し
-                        let title = h_flex().h(px(SIDE_TOP)).flex_none().pl_2().pr_3().items_center().child(
-                            // T3 Code の右の欄のタブ（h-6、角丸 6、左 6 右 8、12px、選んでいるタブは白 4% の背景）
-                            h_flex().h(px(24.)).pl(px(6.)).pr_2().gap_0p5().rounded(px(6.)).items_center().text_xs().bg(gpui::white().opacity(0.04)).text_color(c(pal::TEXT))
-                                .child(Icon::new(IconName::PanelRight).size_3().mr(px(4.)))
-                                .child("Workspace"),
-                        );
-                        match self.diff_pane.as_ref().filter(|p| p.bot_id == bot) {
-                            Some(p) => edge(DIFF_WIDTH).pt(px(SIDE_TOP - 8.)).child(self.render_diff_pane(p, cx)).into_any_element(),
-                            // 開いたときは幅を 0 から広げ、会話の列もそれに合わせて縮む。中身は右に寄せて、右から現れるように見せる
-                            None => h_flex()
-                                .h_full()
-                                .flex_none()
-                                .justify_end()
-                                .child(edge(ws_w).child(title).child(div().flex_1().min_h_0().child(self.render_ws_panel(&bot, cx))).child(handle))
-                                .with_animation(
-                                    SharedString::from(ws_closing.map_or("ws-in".to_string(), |at| format!("ws-out-{at:?}"))),
-                                    Animation::new(MORPH).with_easing(ease_out_quint()),
-                                    move |d, t| {
-                                        // 閉じるときは開くときの逆に縮める
-                                        let k = if ws_closing.is_some() { 1. - t } else { t };
-                                        d.w(px(ws_w * k)).opacity(k)
-                                    },
-                                )
-                                .into_any_element(),
-                        }
-                    });
-                side_w = match (&side, self.diff_pane.as_ref().filter(|p| sel.as_ref() == Some(&p.bot_id))) {
-                    (None, _) => 0.,
-                    (Some(_), Some(_)) => DIFF_WIDTH,
-                    (Some(_), None) => ws_w,
-                };
+                let panel_w = self.ws_width;
+                let side = self.diff_pane.as_ref().filter(|p| wide && sel.as_ref() == Some(&p.bot_id)).map(|p| {
+                    // T3 Code の右の欄: 52px の帯にタブ（h-6、角丸 6、左 6 右 8、12px、選んでいるタブは白 4% の背景）
+                    let tabs = h_flex().h(px(SIDE_TOP)).flex_none().pl_2().pr_3().items_center().child(
+                        h_flex()
+                            .h(px(24.))
+                            .pl(px(6.))
+                            .pr_2()
+                            .rounded(px(6.))
+                            .items_center()
+                            .text_xs()
+                            .bg(gpui::white().opacity(0.04))
+                            .text_color(c(pal::TEXT))
+                            .child(Icon::from(Ico::FileDiff).size_3().mr(px(4.)))
+                            .child(t("Changes")),
+                    );
+                    v_flex()
+                        .w(px(panel_w))
+                        .h_full()
+                        .flex_none()
+                        .relative()
+                        .bg(c(pal::SIDEBAR))
+                        .border_l_1()
+                        .border_color(c(pal::LINE))
+                        .child(tabs)
+                        .child(div().flex_1().min_h_0().child(self.render_diff_pane(p, cx)))
+                        .child(handle)
+                        .into_any_element()
+                });
+                side_w = if side.is_some() { panel_w } else { 0. };
                 h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
             }
         };
@@ -3867,7 +3916,7 @@ impl Render for BotnessApp {
                 }
                 let view = window.viewport_size();
                 match drag {
-                    Drag::Panel => this.ws_width = (f32::from(view.width) - f32::from(ev.position.x)).clamp(260., 720.),
+                    Drag::Panel => this.ws_width = (f32::from(view.width) - f32::from(ev.position.x)).clamp(320., 960.),
                     Drag::Term => this.term_height = (f32::from(view.height) - f32::from(ev.position.y)).clamp(120., f32::from(view.height) * 0.7),
                 }
                 cx.notify();
