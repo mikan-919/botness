@@ -48,6 +48,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
     let s = json!({"type": "string"});
     let i = json!({"type": "integer"});
     Some(match name {
+        "view_image" => def(
+            "view_image",
+            "Look at an image file (png, jpg, gif, webp; up to 3.75 MB), such as a screenshot the human attached or one you rendered. The image is shown to you for the next few turns.",
+            obj(json!({"path": s}), &["path"]),
+        ),
         "fs_read" => def(
             "fs_read",
             "Read a text file. Returns `LINE:HASH| content` lines. offset is the 1-indexed first line (default 1), limit the line count (default 2000). Relative paths resolve from your working directory (/workspace unless focused elsewhere).",
@@ -154,6 +159,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
     match mode {
         ToolMode::Normal => &[
             "fs_read",
+            "view_image",
             "fs_edit",
             "fs_write",
             "bash",
@@ -183,10 +189,10 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "expand",
             "apply",
         ],
-        ToolMode::LookAround => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "web_search", "suggest"],
+        ToolMode::LookAround => &["fs_read", "view_image", "bash", "load_skill", "search_history", "read_history", "read_memory", "web_search", "suggest"],
         ToolMode::MemoryUpkeep => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "update_memory"],
-        ToolMode::SubReadOnly => &["fs_read", "bash", "load_skill", "search_history", "read_history", "web_search"],
-        ToolMode::SubFull => &["fs_read", "fs_edit", "fs_write", "bash", "load_skill", "search_history", "read_history", "web_search"],
+        ToolMode::SubReadOnly => &["fs_read", "view_image", "bash", "load_skill", "search_history", "read_history", "web_search"],
+        ToolMode::SubFull => &["fs_read", "view_image", "fs_edit", "fs_write", "bash", "load_skill", "search_history", "read_history", "web_search"],
     }
 }
 
@@ -229,7 +235,7 @@ pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
 pub fn replay_policy(name: &str) -> &'static str {
     match name {
         // mention は tool_call_id ごとに一度しか配達されないので、再実行しても重ならない
-        "fs_read" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "focus_on" | "focus_off" | "create_webhook" | "web_search" | "subagent" | "expand" | "mention" => "safe",
+        "fs_read" | "view_image" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "focus_on" | "focus_off" | "create_webhook" | "web_search" | "subagent" | "expand" | "mention" => "safe",
         _ => "unsafe",
     }
 }
@@ -321,6 +327,8 @@ pub struct ToolOutput {
     /// true なら resource_key の path への書込として Mutated を発火する
     pub is_write: bool,
     pub edit_failed: bool,
+    /// 画像（MIME と base64）。view_image の結果で、続けて画像としてモデルに見せる
+    pub image: Option<(String, String)>,
 }
 
 impl ToolOutput {
@@ -455,6 +463,11 @@ pub async fn execute(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> ToolOutput 
 async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
     let bot_id = ctx.bot.cfg.bot_id.as_str();
     match name {
+        "view_image" => {
+            let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
+            let (mime, data) = read_image(ctx.home, bot_id, &path)?;
+            Ok(ToolOutput { content: format!("{path} ({mime}, {} KB) is shown below.", data.len() * 3 / 4 / 1024), image: Some((mime, data)), resource_key: Some(ResourceKey::EphemeralCmd { tag: "view_image".into() }), ttl_turns: Some(3), ..Default::default() })
+        }
         "fs_read" => {
             let path = norm_path(&ctx.home.focus(bot_id), str_arg(a, "path")?);
             let offset = a["offset"].as_u64().unwrap_or(1).max(1) as usize;
@@ -943,5 +956,57 @@ mod strip_tests {
     #[test]
     fn strip_anchors_keeps_pipes_in_content() {
         assert_eq!(super::strip_anchors("1:abcd| a | b\n2:ffff| \n"), "1\ta | b\n2\t\n");
+    }
+}
+
+/// view_image で渡せる画像の大きさの上限（base64 にすると Anthropic の 5 MB に収まる）
+const MAX_IMAGE_BYTES: u64 = 3_750_000;
+
+/// コンテナの中の画像を、ホストの側から読んで base64 にする。/workspace と /shared の下だけ読み、
+/// シンボリックリンクでその外を指していれば断る（ホストの別の場所を LLM に送らない）
+fn read_image(home: &Home, bot: &str, path: &str) -> Result<(String, String)> {
+    use base64::Engine as _;
+    let mime = match path.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        _ => anyhow::bail!("{path}: only png, jpg, gif and webp images can be viewed"),
+    };
+    let host = home.container_to_host(bot, path).ok_or_else(|| anyhow::anyhow!("{path} is outside /workspace and /shared"))?;
+    let real = host.canonicalize().map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    let roots = [home.workspace(bot), home.shared()].map(|r| r.canonicalize().unwrap_or(r));
+    if !roots.iter().any(|r| real.starts_with(r)) {
+        anyhow::bail!("{path} points outside /workspace and /shared");
+    }
+    let len = std::fs::metadata(&real)?.len();
+    if len > MAX_IMAGE_BYTES {
+        anyhow::bail!("{path} is {} KB; images up to {} KB can be viewed. Shrink it first (for example with ImageMagick).", len / 1024, MAX_IMAGE_BYTES / 1024);
+    }
+    Ok((mime.to_string(), base64::engine::general_purpose::STANDARD.encode(std::fs::read(&real)?)))
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn view_image_reads_inside_and_refuses_outside() {
+        let dir = std::env::temp_dir().join(format!("bn-img-{}", std::process::id()));
+        let home = Home::new(&dir);
+        std::fs::create_dir_all(home.workspace("b")).unwrap();
+        std::fs::create_dir_all(home.shared()).unwrap();
+        std::fs::write(home.workspace("b").join("a.png"), b"\x89PNG").unwrap();
+        let (mime, data) = read_image(&home, "b", "/workspace/a.png").unwrap();
+        assert_eq!((mime.as_str(), data.as_str()), ("image/png", "iVBORw=="));
+        assert!(read_image(&home, "b", "/workspace/a.txt").is_err(), "not an image");
+        assert!(read_image(&home, "b", "/etc/a.png").is_err(), "outside");
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("secret.png"), b"x").unwrap();
+            std::os::unix::fs::symlink(dir.join("secret.png"), home.workspace("b").join("link.png")).unwrap();
+            assert!(read_image(&home, "b", "/workspace/link.png").is_err(), "symlink out of the workspace");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

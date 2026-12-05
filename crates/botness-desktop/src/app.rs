@@ -552,6 +552,7 @@ fn active_verb(name: &str) -> String {
     match name {
         "bash" => t("Running").into(),
         "fs_read" => t("Reading").into(),
+        "view_image" => t("Looking at an image").into(),
         "fs_edit" => t("Editing").into(),
         "fs_write" => t("Writing").into(),
         "subagent" => t("Waiting for a subagent").into(),
@@ -565,6 +566,7 @@ fn call_verb(name: &str) -> String {
     match name {
         "bash" => t("Ran"),
         "fs_read" => t("Read"),
+        "view_image" => t("Viewed image"),
         "fs_edit" => t("Edited"),
         "fs_write" => t("Wrote"),
         "load_skill" => t("Loaded skill"),

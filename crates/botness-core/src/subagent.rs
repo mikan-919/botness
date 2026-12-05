@@ -17,6 +17,8 @@ fn transcript(msgs: &[Msg]) -> Value {
             Msg::User(t) => json!({"role": "user", "text": t}),
             Msg::Assistant { text, calls } => json!({"role": "assistant", "text": text, "tool_calls": calls}),
             Msg::Tool { call_id, name, content } => json!({"role": "tool", "tool_call_id": call_id, "name": name, "content": content}),
+            Msg::Thinking { text, .. } => json!({"role": "thinking", "text": text}),
+            Msg::Image { mime, .. } => json!({"role": "image", "mime": mime}),
         })
         .collect()
 }

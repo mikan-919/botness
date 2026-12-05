@@ -86,6 +86,10 @@ pub fn project(entries: &[Entry]) -> Projection {
     for e in pinned.iter().copied().chain(ordered.into_iter().map(|(_, _, e)| e)) {
         match e.role.as_str() {
             "assistant" => {
+                // 署名付きの思考は、その発言の前に置く（送るかはプロバイダの側で決める）
+                if let (Some(t), Some(s)) = (e.payload["thinking"].as_str().filter(|t| !t.is_empty()), e.payload["thinking_signature"].as_str()) {
+                    msgs.push(Msg::Thinking { text: t.to_string(), signature: s.to_string() });
+                }
                 let calls = calls_of(e)
                     .into_iter()
                     .map(|mut c| {
@@ -101,11 +105,17 @@ pub fn project(entries: &[Entry]) -> Projection {
                     .collect();
                 msgs.push(Msg::Assistant { text: e.payload["text"].as_str().unwrap_or("").to_string(), calls });
             }
-            "tool_result" => msgs.push(Msg::Tool {
-                call_id: e.payload["tool_call_id"].as_str().unwrap_or("").to_string(),
-                name: e.payload["name"].as_str().unwrap_or("").to_string(),
-                content: format!("[t{}] {}", e.turn, tool_content(e)),
-            }),
+            "tool_result" => {
+                msgs.push(Msg::Tool {
+                    call_id: e.payload["tool_call_id"].as_str().unwrap_or("").to_string(),
+                    name: e.payload["name"].as_str().unwrap_or("").to_string(),
+                    content: format!("[t{}] {}", e.turn, tool_content(e)),
+                });
+                // 画像は Supersede されるまで（数ターン）だけ見せる
+                if let (EntryLifecycle::Active | EntryLifecycle::Pinned, Some(img)) = (&e.lifecycle, e.payload.get("image")) {
+                    msgs.push(Msg::Image { mime: img["mime"].as_str().unwrap_or("image/png").into(), data: img["data"].as_str().unwrap_or("").into() });
+                }
+            }
             _ => msgs.push(Msg::User(format!("[t{}] {}", e.turn, e.payload["text"].as_str().unwrap_or("")))),
         }
     }
@@ -116,6 +126,9 @@ pub fn project(entries: &[Entry]) -> Projection {
             Msg::User(t) => t.len(),
             Msg::Assistant { text, calls } => text.len() + calls.iter().map(|c| c.arguments.to_string().len() + c.name.len()).sum::<usize>(),
             Msg::Tool { content, .. } => content.len(),
+            Msg::Thinking { text, .. } => text.len(),
+            // 画像は大きさによらず 1,500 トークンほどと見積もる
+            Msg::Image { .. } => 6000,
         })
         .sum();
     Projection { messages, pinned: pinned.len(), chars }
@@ -124,6 +137,8 @@ pub fn project(entries: &[Entry]) -> Projection {
 fn repair_pairs(msgs: Vec<Msg>) -> Vec<Msg> {
     let mut out: Vec<Msg> = Vec::with_capacity(msgs.len());
     let mut open: Vec<(String, String)> = Vec::new(); // (call_id, name) で結果待ちのもの
+    // 画像はツールの結果がひと続き出終わってから置く（Anthropic は tool_result を同じ発言の先頭に並べることを求める）
+    let mut images: Vec<Msg> = Vec::new();
     let flush = |out: &mut Vec<Msg>, open: &mut Vec<(String, String)>| {
         for (id, name) in open.drain(..) {
             out.push(Msg::Tool { call_id: id, name, content: "(no result recorded)".into() });
@@ -137,8 +152,10 @@ fn repair_pairs(msgs: Vec<Msg>) -> Vec<Msg> {
                     out.push(Msg::Tool { call_id, name, content });
                 }
             }
+            img @ Msg::Image { .. } => images.push(img),
             other => {
                 flush(&mut out, &mut open);
+                out.append(&mut images);
                 if let Msg::Assistant { calls, .. } = &other {
                     open = calls.iter().map(|c| (c.id.clone(), c.name.clone())).collect();
                 }
@@ -146,6 +163,7 @@ fn repair_pairs(msgs: Vec<Msg>) -> Vec<Msg> {
             }
         }
     }
+    out.append(&mut images);
     // 末尾の未回答はそのまま（engine が実行中）。送信時点では全て回答済みになっている
     out
 }
@@ -378,6 +396,7 @@ mod tests {
             project(entries).messages.iter().map(|m| match m {
                 Msg::User(t) | Msg::Tool { content: t, .. } => t.clone(),
                 Msg::Assistant { .. } => "<assistant>".into(),
+                Msg::Thinking { .. } | Msg::Image { .. } => "<other>".into(),
             }).collect()
         };
         assert_eq!(texts(&entries), ["[t1] do it", "<assistant>", "[t1] long output", "[t2] next"]);

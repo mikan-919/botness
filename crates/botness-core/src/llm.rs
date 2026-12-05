@@ -26,6 +26,10 @@ pub enum Msg {
     User(String),
     Assistant { text: String, calls: Vec<ToolCall> },
     Tool { call_id: String, name: String, content: String },
+    /// 直後の Assistant の前に置く、署名付きの思考（Anthropic の拡張思考。ツールを呼んだ続きでは送り返す必要がある）。ほかのプロバイダには送らない
+    Thinking { text: String, signature: String },
+    /// 画像（view_image の結果）。直前のツールの結果に続けて、人の側の発言として送る
+    Image { mime: String, data: String },
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +63,8 @@ pub struct Usage {
 pub struct LlmResponse {
     pub text: String,
     pub thinking: String,
+    /// 思考の署名（Anthropic の拡張思考）。次の要求で思考を送り返すときに要る
+    pub signature: String,
     pub calls: Vec<ToolCall>,
     pub usage: Usage,
     pub ttft_ms: Option<u64>,
@@ -117,6 +123,8 @@ pub struct Llm {
     pub dump_dir: Option<std::path::PathBuf>,
     /// Provider::requests_per_minute（同じ base_url の Llm 全体で分け合う）
     pub requests_per_minute: Option<u32>,
+    /// Provider::thinking_budget（anthropic のみ。拡張思考に使うトークン数）
+    pub thinking_budget: Option<u32>,
     http: reqwest::Client,
 }
 
@@ -125,7 +133,7 @@ pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 impl Llm {
     pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
-        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, requests_per_minute: None, http }
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, requests_per_minute: None, thinking_budget: None, http }
     }
 
     pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
@@ -152,6 +160,7 @@ impl Llm {
         llm.max_tokens = p.max_tokens;
         llm.dump_dir = env.get("BOTNESS_LLM_DUMP").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
         llm.requests_per_minute = p.requests_per_minute.filter(|n| *n > 0);
+        llm.thinking_budget = p.thinking_budget.filter(|n| *n >= 1024);
         llm
     }
 
@@ -165,9 +174,17 @@ impl Llm {
                 (format!("{}/chat/completions", self.base_url), b)
             }
             Kind::Anthropic => {
-                let mut b = anthropic_body(req);
+                // tool_choice で必ず呼ばせる要求は拡張思考と併用できないので、そのときだけ思考を切る
+                let budget = self.thinking_budget.filter(|_| !req.require_tool);
+                let mut b = anthropic_body(req, budget.is_some());
                 if let Some(m) = self.max_tokens {
                     b["max_tokens"] = json!(m);
+                }
+                if let Some(n) = budget {
+                    b["thinking"] = json!({"type": "enabled", "budget_tokens": n});
+                    // 出力の上限は思考の予算より大きくなければならない
+                    let max = b["max_tokens"].as_u64().unwrap_or(16000).max(n as u64 + 4096);
+                    b["max_tokens"] = json!(max);
                 }
                 (format!("{}/messages", self.base_url), b)
             }
@@ -447,6 +464,7 @@ struct PartialCall {
 struct Acc {
     text: String,
     thinking: String,
+    signature: String,
     calls: Vec<PartialCall>,
     /// OpenAI の tool_calls[].index / Anthropic の content block index → calls の位置
     index: HashMap<u64, usize>,
@@ -477,7 +495,7 @@ impl Acc {
         // 思考と同じ文を本文にも入れて返すプロバイダがある。同じなら本文は空にする
         let text = if !self.thinking.is_empty() && self.text.trim() == self.thinking.trim() { String::new() } else { self.text };
         let truncated = matches!(self.finish_reason.as_deref(), Some("length" | "max_tokens" | "MAX_TOKENS"));
-        LlmResponse { text, thinking: self.thinking, calls, usage: self.usage, ttft_ms: None, latency_ms: 0, truncated, finish_reason: self.finish_reason }
+        LlmResponse { text, thinking: self.thinking, signature: self.signature, calls, usage: self.usage, ttft_ms: None, latency_ms: 0, truncated, finish_reason: self.finish_reason }
     }
 
     fn openai(&mut self, v: &Value, emit: &mut dyn FnMut(DeltaKind, &str)) -> Result<()> {
@@ -560,6 +578,7 @@ impl Acc {
                         self.thinking.push_str(t);
                         emit(DeltaKind::Thinking, t);
                     }
+                    "signature_delta" => self.signature.push_str(d["signature"].as_str().unwrap_or("")),
                     "input_json_delta" => {
                         let t = d["partial_json"].as_str().unwrap_or("");
                         if let Some(&pos) = self.index.get(&v["index"].as_u64().unwrap_or(0)) {
@@ -647,6 +666,8 @@ fn openai_body(req: &LlmRequest, as_text: bool) -> Value {
     let mut args_of: HashMap<&str, String> = HashMap::new();
     for m in req.messages {
         msgs.push(match m {
+            Msg::Thinking { .. } => continue,
+            Msg::Image { mime, data } => json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": format!("data:{mime};base64,{data}")}}]}),
             Msg::User(t) => json!({"role": "user", "content": t}),
             Msg::Tool { call_id, name, content } if as_text => {
                 let args = args_of.get(call_id.as_str()).cloned().unwrap_or_default();
@@ -687,13 +708,18 @@ fn push_merged(out: &mut Vec<(String, Vec<Value>)>, role: &str, blocks: Vec<Valu
     }
 }
 
-fn anthropic_body(req: &LlmRequest) -> Value {
+fn anthropic_body(req: &LlmRequest, thinking: bool) -> Value {
     let mut msgs: Vec<(String, Vec<Value>)> = Vec::new();
     // Prefix Zone の末尾にあたる結合後メッセージの位置
     let mut prefix_end: Option<(usize, usize)> = None;
     for (i, m) in req.messages.iter().enumerate() {
         match m {
             Msg::User(t) => push_merged(&mut msgs, "user", vec![json!({"type": "text", "text": t})]),
+            Msg::Thinking { text, signature } if thinking => {
+                push_merged(&mut msgs, "assistant", vec![json!({"type": "thinking", "thinking": text, "signature": signature})])
+            }
+            Msg::Thinking { .. } => {}
+            Msg::Image { mime, data } => push_merged(&mut msgs, "user", vec![json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})]),
             Msg::Assistant { text, calls } => {
                 let mut b = Vec::new();
                 if !text.is_empty() || calls.is_empty() {
@@ -709,8 +735,9 @@ fn anthropic_body(req: &LlmRequest) -> Value {
             }
         }
         if i + 1 == req.prefix_cache_until {
-            let (_, b) = msgs.last().unwrap();
-            prefix_end = Some((msgs.len() - 1, b.len() - 1));
+            if let Some((_, b)) = msgs.last() {
+                prefix_end = Some((msgs.len() - 1, b.len() - 1));
+            }
         }
     }
     let mark = |msgs: &mut Vec<(String, Vec<Value>)>, i: usize, j: Option<usize>| {
@@ -750,6 +777,8 @@ fn gemini_body(req: &LlmRequest) -> Value {
     for m in req.messages {
         match m {
             Msg::User(t) => push_merged(&mut msgs, "user", vec![json!({"text": t})]),
+            Msg::Thinking { .. } => {}
+            Msg::Image { mime, data } => push_merged(&mut msgs, "user", vec![json!({"inlineData": {"mimeType": mime, "data": data}})]),
             Msg::Assistant { text, calls } => {
                 let mut b = Vec::new();
                 if !text.is_empty() || calls.is_empty() {
@@ -829,7 +858,7 @@ mod tests {
         let tools = [ToolDef { name: "bash".into(), description: "d".into(), schema: json!({"type": "object"}) }];
         let mut req = LlmRequest { model: "m", system: "s", messages: &[], tools: &tools, prefix_cache_until: 0, require_tool: true };
         assert_eq!(openai_body(&req, false)["tool_choice"], "required");
-        assert_eq!(anthropic_body(&req)["tool_choice"]["type"], "any");
+        assert_eq!(anthropic_body(&req, false)["tool_choice"]["type"], "any");
         assert_eq!(gemini_body(&req)["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
         req.require_tool = false;
         assert!(openai_body(&req, false).get("tool_choice").is_none());
@@ -908,6 +937,29 @@ mod tests {
     }
 
     #[test]
+    fn thinking_is_replayed_with_its_signature_and_images_follow_tool_results() {
+        let call = ToolCall { id: "a".into(), name: "view_image".into(), arguments: json!({"path": "/workspace/x.png"}), extra: None };
+        let msgs = [
+            Msg::User("look".into()),
+            Msg::Thinking { text: "hmm".into(), signature: "sig".into() },
+            Msg::Assistant { text: String::new(), calls: vec![call] },
+            Msg::Tool { call_id: "a".into(), name: "view_image".into(), content: "shown".into() },
+            Msg::Image { mime: "image/png".into(), data: "AAAA".into() },
+        ];
+        let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false };
+        let b = anthropic_body(&req, true);
+        assert_eq!(b["messages"][1]["content"][0], json!({"type": "thinking", "thinking": "hmm", "signature": "sig"}));
+        assert_eq!(b["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(b["messages"][2]["content"][1]["type"], "image");
+        // 思考を使わない要求には送らない。OpenAI 互換では画像を data URL で送る
+        assert_eq!(anthropic_body(&req, false)["messages"][1]["content"][0]["type"], "tool_use");
+        assert!(openai_body(&req, false)["messages"].to_string().contains("data:image/png;base64,AAAA"));
+        let sse = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"t\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n";
+        let r = run(Kind::Anthropic, sse);
+        assert_eq!((r.thinking.as_str(), r.signature.as_str()), ("t", "SIG"));
+    }
+
+    #[test]
     fn anthropic_stream() {
         let s = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":100,\"output_tokens\":1}}}\n\n\
                  event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
@@ -943,7 +995,7 @@ mod tests {
             Msg::Tool { call_id: "a".into(), name: "bash".into(), content: "1".into() },
             Msg::Tool { call_id: "b".into(), name: "bash".into(), content: "2".into() },
         ];
-        let b = anthropic_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 1, require_tool: false });
+        let b = anthropic_body(&LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 1, require_tool: false }, false);
         let m = b["messages"].as_array().unwrap();
         assert_eq!(m.len(), 3);
         assert_eq!(m[2]["content"].as_array().unwrap().len(), 2);

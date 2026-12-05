@@ -1240,6 +1240,7 @@ impl Daemon {
                     tool_history_as_text: false,
                     max_tokens: None,
                     requests_per_minute: None,
+                    thinking_budget: None,
                 };
                 let llm = Llm::from_provider(&p, &HashMap::from([(key_env.to_string(), api_key.trim().to_string())]));
                 // 返事に数秒かかるので、ほかの要求を待たせない

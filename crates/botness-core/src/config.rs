@@ -177,6 +177,8 @@ pub struct Provider {
     pub max_tokens: Option<u64>,
     /// 1 分あたりのリクエスト上限。この daemon でこのプロバイダを使う全 Bot で分け合う（無料枠などの上限に合わせる）
     pub requests_per_minute: Option<u32>,
+    /// anthropic で拡張思考（thinking）を使うときのトークン数（1024 以上）。省略すると使わない
+    pub thinking_budget: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -318,7 +320,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     let provider_name = bot.model_provider;
     let provider = match &provider_name {
         Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
-        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, max_tokens: None, requests_per_minute: None },
+        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, thinking_budget: None, max_tokens: None, requests_per_minute: None },
     };
     if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
         return Err(format!("unknown provider kind `{}`", provider.kind));

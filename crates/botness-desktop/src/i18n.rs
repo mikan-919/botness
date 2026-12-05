@@ -281,6 +281,8 @@ const JA: &[(&str, &str)] = &[
     ("Refresh", "更新"),
     ("Copy path", "場所を写す"),
     ("Events", "出来事"),
+    ("Looking at an image", "画像を見ています"),
+    ("Viewed image", "画像を見た"),
     ("Edit settings", "Bot の設定"),
     ("Type a command or a bot name", "コマンドか Bot の名前"),
     ("Find in conversation", "会話の中を探す"),

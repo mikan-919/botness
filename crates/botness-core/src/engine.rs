@@ -531,7 +531,11 @@ impl Engine {
         stats: &mut Option<TurnStats>,
     ) -> Result<()> {
         let id = bot.cfg.bot_id.as_str();
-        let mut e = NewEntry::new(a.turn, "tool_result", json!({"tool_call_id": call.id, "name": call.name, "content": out.content, "is_error": out.is_error}));
+        let mut payload = json!({"tool_call_id": call.id, "name": call.name, "content": out.content, "is_error": out.is_error});
+        if let Some((mime, data)) = &out.image {
+            payload["image"] = json!({"mime": mime, "data": data});
+        }
+        let mut e = NewEntry::new(a.turn, "tool_result", payload);
         e.resource_key = out.resource_key.clone();
         e.sha256 = out.sha256.clone();
         e.ttl_turns = out.ttl_turns;
@@ -583,7 +587,10 @@ impl Engine {
             }
         };
         // finish_reason は表示には使わない。Bot がなぜそこで止まったかを後から調べるために残す
-        let payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls, "finish_reason": r.finish_reason, "truncated": r.truncated});
+        let mut payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls, "finish_reason": r.finish_reason, "truncated": r.truncated});
+        if !r.signature.is_empty() {
+            payload["thinking_signature"] = json!(r.signature);
+        }
         let seq = self.store.tx(|db| {
             let seq = db.insert_entry(id, &NewEntry::new(turn, "assistant", payload))?.unwrap_or(0);
             db.record_usage(id, &key, &bot.cfg.model_id, &r.usage)?;
