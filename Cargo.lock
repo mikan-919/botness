@@ -849,6 +849,8 @@ dependencies = [
  "botness-relay",
  "chrono",
  "libc",
+ "reqwest",
+ "ring",
  "serde_json",
  "tokio",
  "tokio-util",

@@ -295,7 +295,17 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 
 ペアリングが済むと、daemon はログに端末の名前を出し、接続中のクライアントにも知らせます。`botness devices` で一覧を見て、`botness devices rm <公開鍵>` で外せます。外した端末の、すでにつながっている接続は、切れるまで残ります。
 
-リレーを手元で動かすには `cd relay && bun install && bunx wrangler dev` を使い、`relay_url = "http://localhost:8787"` を指定します。`relay/test/relay.test.ts` と、`BOTNESS_TEST_RELAY=http://localhost:8787 cargo test -p botness-relay` で中継と鍵交換を確認できます。
+リレーを手元で動かすには `cd relay && bun install && bunx wrangler dev` を使い、`relay_url = "http://localhost:8787"` を指定します。`relay/test/relay.test.ts` と、`BOTNESS_TEST_RELAY=http://localhost:8787 cargo test -p botness-relay` で中継と鍵交換を確認できます。後者は bun でブラウザ側の Noise の実装（`relay/mobile/noise.ts`）も動かし、Rust の daemon 側と鍵交換できるかを確かめます。
+
+### スマートフォンからの応答
+
+リレーは `/m/` でスマートフォン向けのクライアント（PWA、ホーム画面に追加できる Web アプリ）を配ります。ブラウザの中で Noise の鍵交換をして daemon に接続するので、リレーには暗号文しか届きません。判断待ちの一覧（承認・却下・返信、`ask_user` の選択肢と自由回答）と、Bot へのメッセージの送信ができます。
+
+- ペアリング: スマートフォンでペアリングのリンクを開き、「このブラウザで使う」を押します。または `/m/` の入力欄にリンクを貼ります。鍵とペアリングの情報はブラウザの localStorage に置き、端末は `botness devices` に `<機種> (web)` の名前で出ます。
+- 通知: 「通知を受け取る」を押すと Web Push（ブラウザのプッシュ通知）を購読し、その購読を E2EE の通信路で daemon に送ります。daemon は新しい判断待ちが出るたびに、Bot の名前と項目の題名だけを RFC 8291 で端末の鍵に向けて暗号化して送ります。送り手を示す VAPID の鍵は `vapid.key`、購読は `push.json` に置きます（どちらも BOTNESS_HOME、0600）。`botness devices rm` で外した端末には送りません。
+- iOS では、ホーム画面に追加した PWA でしか通知を受け取れません。ホーム画面の PWA は Safari と保存場所が別なので、先に `/m/` をホーム画面に追加し、その PWA にペアリングのリンクを貼ります。
+
+`/m/` のスクリプトは `relay/mobile/` にあり、`wrangler dev` と `wrangler deploy` の前に `bun build` で `relay/public/m/app.js` にまとめます。
 
 ## botness ctl
 
@@ -329,6 +339,8 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 ├── relay.key              relay_url を使うときの daemon の鍵（0600）
 ├── relay.secret           リレー上の部屋の秘密（0600）
 ├── devices.json           ペアリング済みの端末（0600）
+├── vapid.key              Web Push の VAPID の鍵（0600）
+├── push.json              端末ごとの Web Push の購読（0600）
 ├── botness.db             SQLite（WAL、FTS5）
 ├── traces/botnessd.jsonl  daemon 実行時の計測
 ├── run/<bot_id>/          runner のソケット

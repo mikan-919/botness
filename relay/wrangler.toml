@@ -9,3 +9,12 @@ class_name = "Room"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
+
+# スマートフォン向けのクライアント（/m/）。public/ は静的なファイルとして配り、合わないパスだけ Worker に届く。
+# app.js は mobile/ から作る（wrangler dev / deploy の前に動く）
+[build]
+command = "bun build mobile/app.ts --outfile public/m/app.js --minify"
+watch_dir = "mobile"
+
+[assets]
+directory = "public"

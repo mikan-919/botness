@@ -373,6 +373,10 @@ pub enum TuiToDaemon {
     Setup { provider: String, base_url: Option<String>, model_id: String, api_key: String, bot_id: String, name: String },
     /// プロバイダのモデル一覧 API を呼び、Models で返す（provider は Setup と同じ）。request_id は Models にそのまま返す
     ListModels { request_id: String, provider: String, base_url: Option<String>, api_key: String },
+    /// Web Push の applicationServerKey（VAPID の公開鍵）を PushKey で返す
+    GetPushKey,
+    /// この端末（リレー経由でペアリングしたもの）の Web Push の購読を登録する。新しい判断待ちが出ると知らせる
+    SubscribePush { endpoint: String, p256dh: String, auth: String },
 }
 
 pub const PAIR_LINK_TTL_SECS: u64 = 600;
@@ -445,6 +449,8 @@ pub enum DaemonToTui {
     /// 送信待ち（Bot が次に読む）のメッセージ。古い順
     Queue { bot_id: String, messages: Vec<QueuedMessage> },
     Error { code: String, message: String },
+    /// GetPushKey の結果（非圧縮の P-256 公開鍵、base64url）
+    PushKey { public_key: String },
 }
 
 impl DaemonToTui {

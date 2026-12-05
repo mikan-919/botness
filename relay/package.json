@@ -7,6 +7,9 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "4.20251109.0",
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
     "typescript": "5.9.3",
     "wrangler": "4.45.0"
   }
