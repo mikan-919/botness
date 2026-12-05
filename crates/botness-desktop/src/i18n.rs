@@ -281,6 +281,8 @@ const JA: &[(&str, &str)] = &[
     ("Refresh", "更新"),
     ("Copy path", "場所を写す"),
     ("Events", "出来事"),
+    ("{who}'s workflow is waiting for your approval", "{who} の手順があなたの承認を待っています"),
+    ("Approval step", "承認の段"),
     ("Guest {guest} wants to send this to {who}", "ゲストの {guest} が {who} に送ろうとしています"),
     ("Pass to the bot", "Bot に渡す"),
     ("Guest message", "ゲストのメッセージ"),

@@ -542,7 +542,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `code_agent` | 同じコンテナ | 不要 | Claude Code（`claude -p`）か Codex（`codex exec`）に仕事を任せ、最後の出力を返す。人が契約しているサブスクリプションをそのまま使う。CLI はコンテナに入れておき（`npm install -g @anthropic-ai/claude-code` など）、人がアプリの端末から一度ログインする（`claude` で /login、`codex login --device-auth`）。ログインの情報は Bot のホーム（`/workspace/.botness-home`）に残り、ホストのログインには触らない。コンテナの中で権限の確認なしに動く。`worktree` を渡すと、サブエージェントと同じく新しいブランチの worktree の中で動かす |
 | `preview_port` | ホスト | 不要 | Bot がコンテナの中で動かしたサーバー（開発中の画面など）を、人が自分のブラウザで開けるようにする。botnessd がホストの `127.0.0.1` の空いたポートで待ち受けてコンテナの `port` へ中継し、その URL を返す。サーバーは `0.0.0.0` で待ち受ける必要がある。中継は botnessd を止めるまで続く |
 | `publish_fact` / `publish_correction` | ホスト | 不要 | shared context への投稿 |
-| `create_shared_task` | ホスト | 不要 | 他の Bot へのタスク登録 |
+| `create_shared_task` | ホスト | 不要 | 他の Bot へのタスク登録（`depends_on` で前の段が終わってから始める）。`target_bot` を `human` にすると人の承認の段になる。前の段がすべて終わると、作った Bot の判断待ち（承認の段）に `prompt` を問いとして出し、通すと done になって後ろの段が始まり、止めると failed になって後ろの段は保留になる。段と承認の段を `depends_on` でつなぐと、Bot をまたぐ多段の手順になる |
 | `expand` / `apply` | ホスト＋コンテナ | 不要 | `/artifacts/<task_id>/` の読込、`/workspace` への複製 |
 | `suggest` | ホスト | 待たない | `look_around` のルーチンでだけ使える提案の登録 |
 | `mcp__*` | ホスト | `mcp_default` | MCP ツール |

@@ -740,6 +740,14 @@ impl Engine {
                     db.reopen_shared_task(failed_task.as_deref().unwrap())?;
                 }
                 // 成果物と提案は Bot を待たせていないので、承認したことを知らせる
+                // 手順の中の人の承認の段: 通せば done（後ろの段が動く）、止めれば failed（後ろの段は保留になる）
+                ItemDecision::Approve | ItemDecision::Deny { .. } if item.kind == "gate" => {
+                    let (task, attempt) = (item.payload["gate_task"].as_str().unwrap_or(""), item.payload["attempt"].as_i64().unwrap_or(0));
+                    let ok = matches!(decision, ItemDecision::Approve);
+                    db.finish_shared_task(task, attempt, if ok { "done" } else { "failed" })?;
+                    let msg = format!("The human {} the approval step \"{}\" ({task}) in your workflow.", if ok { "approved" } else { "stopped" }, item.title);
+                    db.push_pending(&bot_id, &format!("gate:{item_id}"), "item_decision", &msg)?;
+                }
                 // ゲストのメッセージを持ち主が通した: 外の人の言葉として Bot に届ける
                 ItemDecision::Approve if item.kind == "guest" => {
                     let msg = format!(

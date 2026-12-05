@@ -152,6 +152,9 @@ pub fn task_message(t: &SharedTask) -> String {
 
 /// 1 回のディスパッチ。リース切れを open に戻し、依存が揃って宛先が idle のタスクを claim して
 /// pending_messages に積む。戻り値は (bot_id, task_id, attempt_id)
+/// 人の承認の段は人が答えるまで待つので、リースで取り返さない（1 年）
+const HUMAN_GATE_LEASE_MS: i64 = 365 * 24 * 3600 * 1000;
+
 pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) -> Result<Vec<(String, String, i64)>> {
     let now = now_ms();
     store.with(|db| db.expire_leases(now))?;
@@ -168,7 +171,8 @@ pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) 
                 let waiting = all.iter().filter(|x| x.status == "open" && x.depends_on.contains(&failed.task_id)).count();
                 let item = store.with(|db| {
                     db.create_item(
-                        &failed.target_bot,
+                        // 人の承認の段が止められたときは、その手順を作った Bot に知らせる
+                        failed.target_bot.strip_prefix("human:").unwrap_or(&failed.target_bot),
                         "ask",
                         false,
                         &format!("{} failed", failed.scope),
@@ -190,6 +194,18 @@ pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) 
             }
         }
         if !failed_deps.is_empty() {
+            continue;
+        }
+        // 人の承認の段（宛先 human:<作った Bot>）: 前の段がすべて終わったら、作った Bot の判断待ちにする。通すと done、止めると failed
+        if let Some(owner) = t.target_bot.strip_prefix("human:") {
+            if t.depends_on.iter().all(|d| status(d) == Some("done")) {
+                if let Some(attempt) = store.with(|db| db.claim_shared_task(&t.task_id, "human", HUMAN_GATE_LEASE_MS))? {
+                    let item = store.with(|db| {
+                        db.create_item(owner, "gate", false, &t.scope, &json!({"question": t.prompt, "gate_task": t.task_id, "attempt": attempt}), None, None, Some(&t.task_id))
+                    })?;
+                    host.event(DaemonToTui::ItemCreated { item: item.summary() });
+                }
+            }
             continue;
         }
         if !t.depends_on.iter().all(|d| status(d) == Some("done")) || busy.contains(&t.target_bot) || !is_idle(&t.target_bot) {
@@ -225,6 +241,36 @@ mod tests {
     fn mentions_skip_code_and_emails() {
         let t = "@coder please look.\n```\n@ignored in fence\n```\nalso `@inline` and mail a@b.com and (@rev-1).";
         assert_eq!(parse_mentions(t), vec!["coder", "rev-1"]);
+    }
+
+    #[test]
+    fn human_gate_waits_for_its_dependencies_and_asks_once() {
+        use crate::channel::ChannelHost;
+        let s = Store::open_in_memory().unwrap();
+        let host = ChannelHost { channels: vec![] };
+        let (dep, gate) = s
+            .with(|db| {
+                db.upsert_bot("a", "a", "p", "m", 1)?;
+                let dep = db.create_shared_task("a", "build", "p", &[])?;
+                let gate = db.create_shared_task("human:a", "ship it?", "Deploy to production?", &[dep.clone()])?;
+                Ok((dep, gate))
+            })
+            .unwrap();
+        // 前の段が終わるまでは聞かない
+        dispatch(&s, &host, &|_| false).unwrap();
+        assert!(s.with(|db| db.open_items(None)).unwrap().is_empty());
+        s.with(|db| {
+            let at = db.claim_shared_task(&dep, "a", 1000)?.unwrap();
+            db.finish_shared_task(&dep, at, "done")
+        })
+        .unwrap();
+        for _ in 0..3 {
+            dispatch(&s, &host, &|_| true).unwrap();
+        }
+        let items = s.with(|db| db.open_items(None)).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!((items[0].bot_id.as_str(), items[0].kind.as_str(), items[0].payload["gate_task"].as_str()), ("a", "gate", Some(gate.as_str())));
+        assert_eq!(s.with(|db| db.shared_task(&gate)).unwrap().unwrap().status, "claimed");
     }
 
     #[test]

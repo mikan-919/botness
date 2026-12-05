@@ -176,7 +176,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "publish_correction" => def("publish_correction", "Post a correction of an earlier shared fact.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
         "create_shared_task" => def(
             "create_shared_task",
-            "Queue a task for another bot. It starts when all depends_on tasks are done and the target bot is idle. Put hand-off files in /artifacts/<task_id>/.",
+            "Queue a task for another bot. It starts when all depends_on tasks are done and the target bot is idle. Put hand-off files in /artifacts/<task_id>/. target_bot human makes an approval step: when its depends_on tasks are done, the human is asked (prompt is the question); approving marks it done so the tasks that depend on it start, stopping marks it failed so they stay on hold. Chain tasks and approval steps with depends_on to build a multi-stage workflow.",
             obj(json!({"target_bot": s, "scope": s, "prompt": s, "depends_on": {"type": "array", "items": s}}), &["target_bot", "scope", "prompt"]),
         ),
         "expand" => def("expand", "Load files from /artifacts/<task_id>/ (all small files, or one rel_path) into your context.", obj(json!({"task_id": s, "rel_path": s}), &["task_id"])),
@@ -871,10 +871,15 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             Ok(ToolOutput::text(format!("published shared_context #{id}")))
         }
         "create_shared_task" => {
-            let target = str_arg(a, "target_bot")?;
+            // human は人の承認の段（作った Bot の判断待ちになる）
+            let target = match str_arg(a, "target_bot")? {
+                "human" => format!("human:{bot_id}"),
+                t => t.to_string(),
+            };
+            let target = target.as_str();
             let deps: Vec<String> = a["depends_on"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
             let id = ctx.store.tx(|db| {
-                if db.bot(target)?.is_none() {
+                if !target.starts_with("human:") && db.bot(target)?.is_none() {
                     bail!("unknown target_bot `{target}`");
                 }
                 for d in &deps {

@@ -542,6 +542,7 @@ fn item_label(kind: &str) -> &'static str {
         "deliverable" => t("Deliverable"),
         "suggestion" => t("Suggestion"),
         "secret" => t("Secret"),
+        "gate" => t("Approval step"),
         "guest" => t("Guest message"),
         _ => t("Waiting on you"),
     }
@@ -3518,6 +3519,7 @@ impl BotnessApp {
             "ask" if i.blocks_bot => (tf("{who} asks and waits", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "ask" => (tf("{who} asks", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "deliverable" => (tf("{who} submitted work for review", &[("who", &who)]), i.title.clone()),
+            "gate" => (tf("{who}'s workflow is waiting for your approval", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "secret" => (tf("{who} asks for a secret", &[("who", &who)]), p["name"].as_str().unwrap_or("").to_string()),
             "guest" => (tf("Guest {guest} wants to send this to {who}", &[("guest", &p["guest"].as_str().unwrap_or("")), ("who", &who)]), p["text"].as_str().unwrap_or("").to_string()),
             _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
@@ -3622,6 +3624,11 @@ impl BotnessApp {
             "ask" => {}
             // 秘密は伏せ字の欄にだけ入れる（返信の欄を下に出す）
             "secret" => {}
+            "gate" => {
+                actions = actions
+                    .child(button(k("pass"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("stop"), t("Stop here"), Kind::Danger).on_click(decide(ItemDecision::Deny { reason: None })));
+            }
             "guest" => actions = actions.child(button(k("pass"), t("Pass to the bot"), Kind::Primary).on_click(decide(ItemDecision::Approve))),
             "deliverable" => {
                 actions = actions.child(button(k("accept"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)));
