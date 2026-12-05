@@ -147,6 +147,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             "Post a Markdown comment on a GitHub issue or pull request, e.g. to report a result back where a webhook request came from. repo is owner/name, number the issue or pull request number. The human approves each comment unless allowed in the bot's approval settings. Returns the comment URL.",
             obj(json!({"repo": s, "number": i, "body": s}), &["repo", "number", "body"]),
         ),
+        "preview_port" => def(
+            "preview_port",
+            "Let the human open a server you run in your container (a dev server, a report site) in their own browser: botness relays a free port on the human's machine (127.0.0.1) to `port` in your container and returns the URL to give them. Start the server first and make it listen on 0.0.0.0, not only 127.0.0.1.",
+            obj(json!({"port": i}), &["port"]),
+        ),
         "code_agent" => def(
             "code_agent",
             "Hand a coding task to a coding agent CLI in your container, using the human's own subscription: agent claude (Claude Code, `claude -p`) or codex (Codex, `codex exec`). The CLI must be installed in the container and logged in once by the human from the app's terminal (`claude` then /login, or `codex login --device-auth`); its login stays in your home. It runs with full permissions inside the container. worktree (a git repository path) runs it in its own git worktree on a new branch, as for subagent. Returns the agent's final output; long output is cut.",
@@ -213,6 +218,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "github_comment",
             "subagent",
             "code_agent",
+            "preview_port",
             "mention",
             "publish_fact",
             "publish_correction",
@@ -794,6 +800,11 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             Ok(ToolOutput::text(clip(&search_results(&v), 48 * 1024, 4 * 1024)))
         }
         "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
+        "preview_port" => {
+            let port = a["port"].as_u64().filter(|p| (1..=65535).contains(p)).ok_or_else(|| anyhow!("port must be 1 to 65535"))? as u16;
+            let host = preview_port(ctx.home, &ctx.bot.cfg, port).await?;
+            Ok(ToolOutput::text(format!("The human can open http://127.0.0.1:{host}/ (relayed to port {port} in your container) on the machine where botnessd runs. Give them this URL.")))
+        }
         "code_agent" => {
             let prompt = str_arg(a, "prompt")?;
             let (cwd, note) = match a["worktree"].as_str().filter(|s| !s.is_empty()) {
@@ -1171,4 +1182,33 @@ mod redact_tests {
         let s = vec![("TOKEN".to_string(), "ghp_abcdef".to_string()), ("PIN".to_string(), "12".to_string())];
         assert_eq!(super::redact("auth ghp_abcdef ok 12", &s), "auth [secret TOKEN] ok 12");
     }
+}
+
+/// preview_port: ホストの 127.0.0.1 の空いたポートで待ち受け、Bot のコンテナの port へ中継する。
+/// 同じ Bot・同じポートは 1 つだけ作り、daemon を止めるまで続ける。ponytail: 閉じる操作は無い。要れば daemon の再起動で消える
+pub async fn preview_port(home: &Home, cfg: &crate::config::BotConfig, port: u16) -> Result<u16> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static OPEN: Mutex<Option<HashMap<(String, u16), u16>>> = Mutex::new(None);
+    let name = home.container_name(cfg.container.as_deref().unwrap_or(&cfg.bot_id));
+    if let Some(p) = OPEN.lock().unwrap().get_or_insert_with(HashMap::new).get(&(name.clone(), port)) {
+        return Ok(*p);
+    }
+    let out = tokio::process::Command::new("docker").args(["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", &name]).output().await?;
+    let ip = String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(String::from).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("the container {name} has no network address"))?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let host_port = listener.local_addr()?.port();
+    let target = format!("{ip}:{port}");
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let target = target.clone();
+            tokio::spawn(async move {
+                if let Ok(mut out) = tokio::net::TcpStream::connect(&target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                }
+            });
+        }
+    });
+    OPEN.lock().unwrap().get_or_insert_with(HashMap::new).insert((name, port), host_port);
+    Ok(host_port)
 }
