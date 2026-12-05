@@ -147,6 +147,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             "Post a Markdown comment on a GitHub issue or pull request, e.g. to report a result back where a webhook request came from. repo is owner/name, number the issue or pull request number. The human approves each comment unless allowed in the bot's approval settings. Returns the comment URL.",
             obj(json!({"repo": s, "number": i, "body": s}), &["repo", "number", "body"]),
         ),
+        "code_agent" => def(
+            "code_agent",
+            "Hand a coding task to a coding agent CLI in your container, using the human's own subscription: agent claude (Claude Code, `claude -p`) or codex (Codex, `codex exec`). The CLI must be installed in the container and logged in once by the human from the app's terminal (`claude` then /login, or `codex login --device-auth`); its login stays in your home. It runs with full permissions inside the container. worktree (a git repository path) runs it in its own git worktree on a new branch, as for subagent. Returns the agent's final output; long output is cut.",
+            obj(json!({"agent": {"type": "string", "enum": ["claude", "codex"]}, "prompt": s, "worktree": s, "timeout_ms": i}), &["agent", "prompt"]),
+        ),
         "subagent" => def(
             "subagent",
             "Run a disposable subagent in your container for a focused sub-task; only its final summary comes back. mode read_only (default) or full. worktree (a git repository path) gives it its own git worktree on a new branch botness/<id> under /workspace/.worktrees/, so it can change code without touching your checkout; it works there with full access and its summary names the branch. continue_run (a run id such as sub-<bot>-<id> from an earlier result or the human) continues that run with its whole history and prompt as the next request; pass the same worktree again to keep working in it.",
@@ -207,6 +212,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "web_search",
             "github_comment",
             "subagent",
+            "code_agent",
             "mention",
             "publish_fact",
             "publish_correction",
@@ -788,6 +794,40 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             Ok(ToolOutput::text(clip(&search_results(&v), 48 * 1024, 4 * 1024)))
         }
         "subagent" => Box::pin(crate::subagent::run(ctx, a)).await,
+        "code_agent" => {
+            let prompt = str_arg(a, "prompt")?;
+            let (cwd, note) = match a["worktree"].as_str().filter(|s| !s.is_empty()) {
+                Some(repo) => {
+                    let w = crate::subagent::worktree(ctx, repo).await?;
+                    (w.dir.clone(), format!("\n(worked in {} on branch {})", w.dir, w.branch))
+                }
+                None => (ctx.base(), String::new()),
+            };
+            let cmd = match a["agent"].as_str() {
+                Some("claude") => format!("claude -p {} --output-format text --permission-mode bypassPermissions", sh_quote(prompt)),
+                Some("codex") => format!("codex exec --skip-git-repo-check --dangerously-bypass-approvals-and-sandbox {}", sh_quote(prompt)),
+                _ => anyhow::bail!("agent must be claude or codex"),
+            };
+            let timeout = a["timeout_ms"].as_u64().unwrap_or(1_800_000).clamp(60_000, 3_600_000);
+            let secrets = ctx.home.secrets(bot_id);
+            let (host, nested) = (ctx.host, ctx.nested);
+            let r = ctx
+                .bot
+                .runner
+                .exec(ctx.exec_id, &cmd, Some(&cwd), timeout, false, secrets.clone(), |_, chunk| {
+                    if !nested {
+                        host.event(DaemonToTui::StreamDelta { bot_id: bot_id.into(), kind: DeltaKind::ToolOutput, chunk: redact(chunk, &secrets) })
+                    }
+                }, ctx.cancel)
+                .await?;
+            let missing = r.exit_code == Some(127) || r.stderr.contains("command not found");
+            let mut o = bash_output(&r, false, ctx.cancel.is_cancelled());
+            if missing {
+                o.content += "\nThe CLI is not installed in this container. Install it (claude: `npm install -g @anthropic-ai/claude-code`; codex: `npm install -g @openai/codex`) and ask the human to log in once from the app's terminal.";
+            }
+            o.content += &note;
+            Ok(o)
+        }
         "github_comment" => {
             let token = ctx.bot.github.as_deref().ok_or_else(|| anyhow!("GITHUB_TOKEN is not set in ~/.botness/.env"))?;
             let n = a["number"].as_u64().ok_or_else(|| anyhow!("missing integer argument `number`"))?;

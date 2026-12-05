@@ -529,6 +529,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `ask_user` | ホスト | 返答待ち | 人間への質問 |
 | `submit_deliverable` | ホスト | 待たない | ブランチ名、diff、成果物のパスを受信箱に載せる（マージはしない） |
 | `subagent` | ホスト＋同じコンテナ | 不要 | 使い捨てのサブエージェント。既定は読取専用、入れ子は不可。`worktree`（git リポジトリの場所）を渡すと、`/workspace/.worktrees/<id>` に新しいブランチ `botness/<id>` の worktree を作り、その中で書き込める状態で作業させる（元の作業コピーには触らない。報告にブランチを書く）。`continue_run`（前の実行の ID、`sub-<bot>-<id>`）を渡すと、その実行の記録を引き継いで続きを頼む。同じ worktree を渡せば同じ場所で続ける。リポジトリに実行できる `.botness/worktree-setup` があれば、新しい worktree を作った直後にその中で走らせ（依存の導入など）、出力の末尾 20 行をサブエージェントに渡す |
+| `code_agent` | 同じコンテナ | 不要 | Claude Code（`claude -p`）か Codex（`codex exec`）に仕事を任せ、最後の出力を返す。人が契約しているサブスクリプションをそのまま使う。CLI はコンテナに入れておき（`npm install -g @anthropic-ai/claude-code` など）、人がアプリの端末から一度ログインする（`claude` で /login、`codex login --device-auth`）。ログインの情報は Bot のホーム（`/workspace/.botness-home`）に残り、ホストのログインには触らない。コンテナの中で権限の確認なしに動く。`worktree` を渡すと、サブエージェントと同じく新しいブランチの worktree の中で動かす |
 | `publish_fact` / `publish_correction` | ホスト | 不要 | shared context への投稿 |
 | `create_shared_task` | ホスト | 不要 | 他の Bot へのタスク登録 |
 | `expand` / `apply` | ホスト＋コンテナ | 不要 | `/artifacts/<task_id>/` の読込、`/workspace` への複製 |
