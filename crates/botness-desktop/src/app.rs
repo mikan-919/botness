@@ -1752,7 +1752,7 @@ impl BotnessApp {
                 v_flex()
                     .px_8()
                     .gap_2()
-                    .child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).children(rows))
+                    .child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
                     .when(self.model.bots.is_empty(), |d| d.child(div().text_sm().text_color(c(pal::MUTED)).child(t("No bots.")))),
             )
             .into_any_element()
@@ -1792,7 +1792,7 @@ impl BotnessApp {
                 .max_w(px(560. + 32. + GUTTER))
                 .child(div().text_color(c(pal::TEXT)).child(t("Which WSL distribution should run botnessd?")))
                 .child(div().text_sm().text_color(c(pal::MUTED)).child("botness installs botnessd into ~/.botness/bin of the distribution you pick and starts it there. Docker must work inside it."))
-                .child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).children(rows))
+                .child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
                 .into_any_element(),
         )
     }
@@ -3589,7 +3589,7 @@ impl BotnessApp {
                     }))),
             )
             .child(div().flex_1().min_h_0().child(
-                v_flex().px_8().pb_4().child(v_flex().rounded(px(8.)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
+                v_flex().px_8().pb_4().child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
             ))
             .child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
                 button("request-changes", t("Request changes"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
