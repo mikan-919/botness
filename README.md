@@ -311,6 +311,10 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 
 `/m/` のスクリプトは `relay/mobile/` にあり、`wrangler dev` と `wrangler deploy` の前に `bun build` で `relay/public/m/app.js` にまとめます。
 
+## botness doctor
+
+`botness doctor` は、動かすのに要るものを順に確かめ、1 行ずつ `ok` か `NG` と直し方を出します。確かめるのは、config.toml の読み込み、`.env` にある任意の鍵の名前（値は出しません）、Docker、`botness-runner`、`botnessd`、リレー（`relay_url` があるとき）、Bot ごとのモデルへの接続（プロバイダのモデル一覧を取れるか）です。問題があれば終了コード 1 で終わります。
+
 ## botness ctl
 
 スクリプトから daemon を操作するための CLI です。

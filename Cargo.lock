@@ -824,6 +824,7 @@ name = "botness-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "botness-protocol",
  "chrono",
  "chrono-tz",
@@ -929,6 +930,7 @@ dependencies = [
  "crossterm",
  "libc",
  "ratatui",
+ "reqwest",
  "serde_json",
  "tokio",
  "tokio-util",
