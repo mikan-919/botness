@@ -19,7 +19,7 @@ impl Gate for G {
             _ => None,
         }
     }
-    fn paired(&self, c: &[u8; 32], name: &str) {
+    fn paired(&self, c: &[u8; 32], name: &str, _pair_id: &[u8; 8]) {
         self.known.lock().unwrap().push((*c, name.into()));
     }
 }

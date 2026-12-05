@@ -20,7 +20,10 @@ pub struct Relay {
     pub key: Keypair,
     pub secret: String,
     home: Home,
-    pairings: Mutex<HashMap<[u8; 8], ([u8; 32], Instant)>>,
+    /// ペアリングのリンクの ID → (PSK, 作った時刻, ゲストなら見てよい Bot)
+    pairings: Mutex<HashMap<[u8; 8], ([u8; 32], Instant, Option<String>)>>,
+    /// 鍵交換の途中のゲストの範囲（take_pairing で取り出し、paired で端末に移す）
+    scopes: Mutex<HashMap<[u8; 8], Option<String>>>,
     events: broadcast::Sender<DaemonToTui>,
     /// 受けた Webhook を daemon に渡す
     ctl: tokio::sync::mpsc::UnboundedSender<crate::Ctl>,
@@ -50,14 +53,15 @@ impl Relay {
     pub fn open(home: &Home, url: &str, events: broadcast::Sender<DaemonToTui>, ctl: tokio::sync::mpsc::UnboundedSender<crate::Ctl>) -> Result<Relay> {
         let key = Keypair::from_text(&load_or(&home.root.join("relay.key"), || Keypair::generate().to_text())?).context("relay.key")?;
         let secret = load_or(&home.root.join("relay.secret"), botness_relay::random_secret)?;
-        Ok(Relay { url: url.trim_end_matches('/').to_string(), key, secret, home: home.clone(), pairings: Mutex::default(), events, ctl })
+        Ok(Relay { url: url.trim_end_matches('/').to_string(), key, secret, home: home.clone(), pairings: Mutex::default(), scopes: Mutex::default(), events, ctl })
     }
 
-    pub fn pair_link(&self) -> String {
+    /// ペアリングのリンク。guest に Bot の ID を渡すと、その Bot だけを見られるゲスト用のリンクになる
+    pub fn pair_link(&self, guest: Option<String>) -> String {
         let (id, psk) = (random_bytes::<8>(), random_bytes::<32>());
         let mut p = self.pairings.lock().unwrap();
-        p.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(PAIR_LINK_TTL_SECS));
-        p.insert(id, (psk, Instant::now()));
+        p.retain(|_, (_, t, _)| t.elapsed() < Duration::from_secs(PAIR_LINK_TTL_SECS));
+        p.insert(id, (psk, Instant::now(), guest));
         botness_relay::pair_link(&self.url, &PairCode { room: botness_relay::room_of(&self.secret), daemon: self.key.public, id, psk })
     }
 
@@ -71,6 +75,12 @@ impl Relay {
 
     fn save(&self, d: &[Device]) -> Result<()> {
         write_private(&self.devices_path(), &serde_json::to_string_pretty(d)?)
+    }
+
+    /// ゲストの端末なら、見てよい Bot
+    pub fn guest_of(&self, client: &[u8; 32]) -> Option<String> {
+        let k = b64(client);
+        self.devices().into_iter().find(|d| d.public_key == k).and_then(|d| d.guest)
     }
 
     /// 消したら true
@@ -90,14 +100,19 @@ impl Gate for Relay {
     }
 
     fn take_pairing(&self, id: &[u8; 8]) -> Option<[u8; 32]> {
-        let (psk, t) = self.pairings.lock().unwrap().remove(id)?;
-        (t.elapsed() < Duration::from_secs(PAIR_LINK_TTL_SECS)).then_some(psk)
+        let (psk, t, guest) = self.pairings.lock().unwrap().remove(id)?;
+        if t.elapsed() >= Duration::from_secs(PAIR_LINK_TTL_SECS) {
+            return None;
+        }
+        self.scopes.lock().unwrap().insert(*id, guest);
+        Some(psk)
     }
 
-    fn paired(&self, client: &[u8; 32], name: &str) {
+    fn paired(&self, client: &[u8; 32], name: &str, pair_id: &[u8; 8]) {
+        let guest = self.scopes.lock().unwrap().remove(pair_id).flatten();
         let name: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
         let device =
-            Device { public_key: b64(client), name: if name.is_empty() { "unnamed".into() } else { name }, paired_at: chrono::Utc::now().to_rfc3339() };
+            Device { public_key: b64(client), name: if name.is_empty() { "unnamed".into() } else { name }, paired_at: chrono::Utc::now().to_rfc3339(), guest };
         let mut d = self.devices();
         d.retain(|x| x.public_key != device.public_key);
         d.push(device.clone());

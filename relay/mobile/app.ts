@@ -134,11 +134,30 @@ function setBots(b: Bot[]) {
   if (bots.some((x) => x.bot_id === cur)) sel.value = cur;
 }
 
+// 選んでいる Bot の会話（人の発言と Bot の返答だけ。ツールの記録は出さない）
+function fetchLog() {
+  const bot_id = ($("bot") as HTMLSelectElement).value;
+  if (bot_id) send({ type: "get_bot_timeline", bot_id, before_seq: null, limit: 80, include_superseded: false });
+}
+
+function showLog(entries: any[]) {
+  const rows = entries
+    .filter((e) => (e.role === "user" && !e.payload?.after_seq) || (e.role === "assistant" && e.payload?.text))
+    .slice(-40)
+    .map((e) => {
+      const you = e.role === "user" && (e.payload?.source ?? "user") === "user";
+      const src = e.role === "user" && !you ? el("span", { className: "src", textContent: e.payload?.source ?? "" }) : "";
+      return el("div", { className: `msg ${you ? "you" : "bot"}` }, src, String(e.payload?.text ?? ""));
+    });
+  $("log").replaceChildren(...rows);
+}
+
 function on(m: any) {
   switch (m.type) {
     case "snapshot":
       setBots(m.bots);
       setItems(m.open_items);
+      fetchLog();
       break;
     case "item_created":
       addItem(m.item);
@@ -148,11 +167,17 @@ function on(m: any) {
       cards.delete(m.item_id);
       count();
       break;
+    case "bot_timeline":
+      if (m.bot_id === ($("bot") as HTMLSelectElement).value) showLog(m.entries);
+      break;
+    case "bot_status_changed":
+      if (m.status !== "running" && m.bot_id === ($("bot") as HTMLSelectElement).value) fetchLog();
+      break;
     case "push_key":
       pushKey = m.public_key;
       break;
     case "error":
-      status(m.message);
+      status(m.code === "pending_approval" ? "持ち主の承認を待っています" : m.message);
       document.querySelectorAll(".busy").forEach((c) => c.classList.remove("busy"));
       break;
   }
@@ -236,6 +261,7 @@ async function enablePush() {
 // ---------------------------------------------------------------------------------------------
 
 $("push").onclick = enablePush;
+$("bot").onchange = fetchLog;
 $("pairform").onsubmit = (e) => {
   e.preventDefault();
   pair(($("link") as HTMLInputElement).value).catch((e) => status(`ペアリングできません: ${e.message}`));

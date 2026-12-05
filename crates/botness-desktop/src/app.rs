@@ -542,6 +542,7 @@ fn item_label(kind: &str) -> &'static str {
         "deliverable" => t("Deliverable"),
         "suggestion" => t("Suggestion"),
         "secret" => t("Secret"),
+        "guest" => t("Guest message"),
         _ => t("Waiting on you"),
     }
 }
@@ -562,6 +563,7 @@ fn source_label(source: &str) -> &'static str {
         "answer" => t("Answer"),
         "background" => t("Background task"),
         "webhook" => "Webhook",
+        "guest" => t("Guest message"),
         "system" => "botness",
         _ => t("You"),
     }
@@ -914,6 +916,11 @@ impl BotnessApp {
                 if self.model.selected.as_ref() == Some(&bot_id) {
                     self.insert_attachment(&path, window, cx);
                 }
+            }
+            // ゲスト用のリンク（コマンドパレットの「共有する」）を写す
+            Incoming::Event(DaemonToTui::PairLink { url }) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(url));
+                self.model.set_status(t("Copied a guest link (valid 10 minutes, once)").into());
             }
             Incoming::Event(DaemonToTui::Activity { events }) => {
                 self.activity = events;
@@ -1398,6 +1405,7 @@ impl BotnessApp {
                 v.push((t("Stop container").into(), String::new(), Cmd::Stop));
             }
             v.push((t("Reload settings").into(), String::new(), Cmd::Reload));
+            v.push((t("Share this bot (guest link)").into(), String::new(), Cmd::Share));
         }
         let q = self.palette_input.read(cx).value().to_string();
         v.into_iter().filter(|(l, _, _)| crate::keys::matches(l, &q)).collect()
@@ -1446,6 +1454,7 @@ impl BotnessApp {
             Cmd::Start => self.send(TuiToDaemon::StartBot { bot_id: bot }),
             Cmd::Stop => self.send(TuiToDaemon::StopBot { bot_id: bot }),
             Cmd::Reload => self.send(TuiToDaemon::ReloadBot { bot_id: bot }),
+            Cmd::Share => self.send(TuiToDaemon::CreateGuestLink { bot_id: bot }),
         }
         cx.notify();
     }
@@ -3510,6 +3519,7 @@ impl BotnessApp {
             "ask" => (tf("{who} asks", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "deliverable" => (tf("{who} submitted work for review", &[("who", &who)]), i.title.clone()),
             "secret" => (tf("{who} asks for a secret", &[("who", &who)]), p["name"].as_str().unwrap_or("").to_string()),
+            "guest" => (tf("Guest {guest} wants to send this to {who}", &[("guest", &p["guest"].as_str().unwrap_or("")), ("who", &who)]), p["text"].as_str().unwrap_or("").to_string()),
             _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
         };
         let detail: Option<String> = match i.kind.as_str() {
@@ -3612,6 +3622,7 @@ impl BotnessApp {
             "ask" => {}
             // 秘密は伏せ字の欄にだけ入れる（返信の欄を下に出す）
             "secret" => {}
+            "guest" => actions = actions.child(button(k("pass"), t("Pass to the bot"), Kind::Primary).on_click(decide(ItemDecision::Approve))),
             "deliverable" => {
                 actions = actions.child(button(k("accept"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)));
                 if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {

@@ -128,6 +128,18 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             }
             wait_ack(&mut c, Duration::from_secs(120)).await
         }
+        ["share", bot] => {
+            c.send(&TuiToDaemon::CreateGuestLink { bot_id: bot.to_string() }).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::PairLink { url }) => {
+                    println!("{url}");
+                    eprintln!("Send this link to the guest. It shows only {bot}'s conversation; their messages wait for your approval. It works once and expires in {} minutes.", botness_protocol::PAIR_LINK_TTL_SECS / 60);
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
         ["pair"] => {
             c.send(&TuiToDaemon::CreatePairLink).await?;
             match c.recv().await? {

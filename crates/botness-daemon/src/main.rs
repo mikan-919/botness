@@ -903,6 +903,9 @@ impl Daemon {
                 return;
             }
         }
+        // ゲストの端末なら、見てよい Bot と端末の名前
+        let guest = device.and_then(|d| self.relay.as_ref().and_then(|r| r.guest_of(&d)));
+        let guest_name = device.and_then(|d| self.relay.as_ref().and_then(|r| r.devices().into_iter().find(|x| x.public_key == botness_relay::b64(&d)))).map(|d| d.name).unwrap_or_default();
         let mut forward: Option<tokio::task::JoinHandle<()>> = None;
         while let Ok(Some(line)) = lines.next_line().await {
             let msg: TuiToDaemon = match serde_json::from_str(&line) {
@@ -922,21 +925,54 @@ impl Daemon {
                 }
                 continue;
             }
+            // ゲストの端末は、決まった 1 体の Bot の会話を読み、メッセージを持ち主の承認に回すことだけができる
+            if let Some(bot) = &guest {
+                match &msg {
+                    TuiToDaemon::Subscribe { .. } => {}
+                    TuiToDaemon::GetBotTimeline { bot_id, .. } if bot_id == bot => {}
+                    TuiToDaemon::SendPrompt { bot_id, content, .. } if bot_id == bot => {
+                        let payload = serde_json::json!({"text": content, "guest": guest_name});
+                        match self.store.with(|db| db.create_item(bot, "guest", false, &format!("Guest {guest_name}"), &payload, None, None, None)) {
+                            Ok(item) => {
+                                self.emit(DaemonToTui::ItemCreated { item: item.summary() });
+                                let _ = tx.send(DaemonToTui::Error { code: "pending_approval".into(), message: "sent to the owner for approval".into() });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(DaemonToTui::Error { code: "error".into(), message: format!("{e:#}") });
+                            }
+                        }
+                        continue;
+                    }
+                    _ => {
+                        let _ = tx.send(DaemonToTui::Error { code: "forbidden".into(), message: "a guest can only read this bot and send it messages".into() });
+                        continue;
+                    }
+                }
+            }
             if let TuiToDaemon::Subscribe { bot_id } = &msg {
-                let _ = tx.send(self.snapshot());
+                // ゲストには、その Bot のことだけを見せる（ほかの Bot、判断待ち、共有タスクは出さない）
+                let bot_id = if guest.is_some() { guest.clone() } else { bot_id.clone() };
+                let snap = match (&guest, self.snapshot()) {
+                    (Some(g), DaemonToTui::Snapshot { bots, .. }) => {
+                        DaemonToTui::Snapshot { bots: bots.into_iter().filter(|b| &b.bot_id == g).collect(), open_items: vec![], shared_tasks: vec![] }
+                    }
+                    (_, s) => s,
+                };
+                let _ = tx.send(snap);
                 let _ = tx.send(DaemonToTui::DaemonInfo { host_name: host_name() });
                 if let Some(f) = forward.take() {
                     f.abort();
                 }
                 let mut sub = self.events.subscribe();
-                let (tx, filter) = (tx.clone(), bot_id.clone());
+                let (tx, filter, strict) = (tx.clone(), bot_id.clone(), guest.is_some());
                 forward = Some(tokio::spawn(async move {
                     loop {
                         match sub.recv().await {
                             Ok(ev) => {
                                 let pass = match (&filter, ev.bot_id()) {
                                     (Some(f), Some(b)) => f == b,
-                                    _ => true,
+                                    // ゲストには、Bot の決まらない知らせ（全体の状態、判断待ちなど）を渡さない
+                                    _ => !strict,
                                 };
                                 if pass && tx.send(ev).is_err() {
                                     break;
@@ -1182,9 +1218,14 @@ impl Daemon {
                 let focus = self.home.focus(&bot_id);
                 let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, focus, subagents });
             }
+            TuiToDaemon::CreateGuestLink { bot_id } => {
+                known(&bot_id)?;
+                let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
+                let _ = tx.send(DaemonToTui::PairLink { url: r.pair_link(Some(bot_id)) });
+            }
             TuiToDaemon::CreatePairLink => {
                 let r = self.relay.as_ref().context("relay_url is not set in config.toml")?;
-                let _ = tx.send(DaemonToTui::PairLink { url: r.pair_link() });
+                let _ = tx.send(DaemonToTui::PairLink { url: r.pair_link(None) });
             }
             TuiToDaemon::GetPushKey => {
                 let p = self.push.as_ref().context("relay_url is not set in config.toml")?;

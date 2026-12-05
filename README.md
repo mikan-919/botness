@@ -309,7 +309,15 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 - 通知: 「通知を受け取る」を押すと Web Push（ブラウザのプッシュ通知）を購読し、その購読を E2EE の通信路で daemon に送ります。daemon は新しい判断待ちが出るたびに、Bot の名前と項目の題名だけを RFC 8291 で端末の鍵に向けて暗号化して送ります。送り手を示す VAPID の鍵は `vapid.key`、購読は `push.json` に置きます（どちらも BOTNESS_HOME、0600）。`botness devices rm` で外した端末には送りません。
 - iOS では、ホーム画面に追加した PWA でしか通知を受け取れません。ホーム画面の PWA は Safari と保存場所が別なので、先に `/m/` をホーム画面に追加し、その PWA にペアリングのリンクを貼ります。
 
-`/m/` のスクリプトは `relay/mobile/` にあり、`wrangler dev` と `wrangler deploy` の前に `bun build` で `relay/public/m/app.js` にまとめます。
+`/m/` のスクリプトは `relay/mobile/` にあり、`wrangler dev` と `wrangler deploy` の前に `bun build` で `relay/public/m/app.js` にまとめます。`/m/` は、選んだ Bot の会話（人の発言と Bot の返答）も出します。
+
+### ゲスト用のリンク
+
+1 体の Bot の会話を、ほかの人に見せられます。`botness share <bot>`（デスクトップアプリではコマンドパレットの「この Bot を共有する」）でリンクを作って渡すと、受けた人はブラウザの `/m/` でその Bot の会話を読めます。リンクは 1 回だけ使え、10 分で期限が切れます。
+
+- ゲストの端末は、その Bot の会話を読むことと、メッセージを送ることだけができます。ほかの Bot、判断待ち、共有タスク、設定は見えず、それ以外の要求は断ります。
+- ゲストが送ったメッセージはすぐには届かず、持ち主の判断待ち（ゲストのメッセージ）になります。「Bot に渡す」を押すと、人以外からの依頼として Bot に届きます。
+- 通信は持ち主の端末と同じく E2EE です。`botness devices` に出て、`botness devices rm` で外せます。
 
 ## botness doctor
 

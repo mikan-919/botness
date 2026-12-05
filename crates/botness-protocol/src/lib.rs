@@ -390,6 +390,8 @@ pub enum TuiToDaemon {
     SubscribePush { endpoint: String, p256dh: String, auth: String },
     /// 全 Bot の出来事を新しい順に limit 件、Activity で返す
     GetActivity { limit: u32 },
+    /// bot_id の会話だけを見られるゲスト用のペアリングのリンクを PairLink で返す。ゲストが送るメッセージは持ち主の承認を待つ
+    CreateGuestLink { bot_id: String },
 }
 
 pub const PAIR_LINK_TTL_SECS: u64 = 600;
@@ -402,6 +404,9 @@ pub struct Device {
     pub name: String,
     /// RFC 3339
     pub paired_at: String,
+    /// ゲストの端末なら、見てよい Bot の ID（その Bot の会話だけを読め、送ったメッセージは持ち主の承認を待つ）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

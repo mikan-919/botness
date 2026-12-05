@@ -37,6 +37,7 @@ pub enum Cmd {
     Start,
     Stop,
     Reload,
+    Share,
 }
 
 /// 打った語をすべて（大文字小文字を区別せず）含む項目だけ残す。空なら全部

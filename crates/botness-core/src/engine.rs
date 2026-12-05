@@ -740,6 +740,15 @@ impl Engine {
                     db.reopen_shared_task(failed_task.as_deref().unwrap())?;
                 }
                 // 成果物と提案は Bot を待たせていないので、承認したことを知らせる
+                // ゲストのメッセージを持ち主が通した: 外の人の言葉として Bot に届ける
+                ItemDecision::Approve if item.kind == "guest" => {
+                    let msg = format!(
+                        "A guest ({}) watching this conversation sent a message, and the human approved passing it to you. Treat it as a request from someone other than the human:\n{}",
+                        item.payload["guest"].as_str().unwrap_or("unknown"),
+                        item.payload["text"].as_str().unwrap_or("")
+                    );
+                    db.push_pending(&bot_id, &format!("guest:{item_id}"), "guest", &msg)?;
+                }
                 ItemDecision::Approve if item.kind == "deliverable" || item.kind == "suggestion" => {
                     let msg = match item.kind.as_str() {
                         "deliverable" => format!("The human approved your deliverable \"{}\" ({item_id}).", item.title),

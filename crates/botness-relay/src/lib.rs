@@ -230,8 +230,8 @@ pub trait Gate: Send + Sync + 'static {
     fn known(&self, client: &[u8; 32]) -> bool;
     /// ペアリングの ID に対応する PSK を取り出す（1 回限り。期限切れなら None）
     fn take_pairing(&self, id: &[u8; 8]) -> Option<[u8; 32]>;
-    /// ペアリングが済んだクライアントを登録する
-    fn paired(&self, client: &[u8; 32], name: &str);
+    /// ペアリングが済んだクライアントを登録する。pair_id はそのペアリングのリンクの ID
+    fn paired(&self, client: &[u8; 32], name: &str, pair_id: &[u8; 8]);
     /// リレーが受けた Webhook（JSON）
     fn webhook(&self, _json: &[u8]) {}
 }
@@ -367,10 +367,12 @@ async fn serve_once(
 /// 最初のメッセージを読んで鍵交換を済ませる。戻り値は (返信, 通信用の状態, クライアントの公開鍵)
 fn handshake(first: &[u8], me: &Keypair, gate: &dyn Gate, buf: &mut [u8]) -> Result<(Vec<u8>, snow::TransportState, [u8; 32])> {
     let (&mode, rest) = first.split_first().context("empty hello")?;
+    let mut pair_id = [0u8; 8];
     let (mut hs, msg) = match mode {
         MODE_KNOWN => (snow::Builder::new(IK.parse()?).local_private_key(&me.private)?.build_responder()?, rest),
         MODE_PAIR => {
             let id: [u8; 8] = rest.get(..8).context("short hello")?.try_into().unwrap();
+            pair_id = id;
             let psk = gate.take_pairing(&id).context("unknown or expired pairing code")?;
             (snow::Builder::new(IK_PSK.parse()?).local_private_key(&me.private)?.psk(1, &psk)?.build_responder()?, &rest[8..])
         }
@@ -379,7 +381,7 @@ fn handshake(first: &[u8], me: &Keypair, gate: &dyn Gate, buf: &mut [u8]) -> Res
     let n = hs.read_message(msg, buf).context("handshake failed")?;
     let client: [u8; 32] = hs.get_remote_static().context("no client key")?.try_into().unwrap();
     if mode == MODE_PAIR {
-        gate.paired(&client, &String::from_utf8_lossy(&buf[..n]));
+        gate.paired(&client, &String::from_utf8_lossy(&buf[..n]), &pair_id);
     } else if !gate.known(&client) {
         bail!("unknown client key {}", b64(&client));
     }
