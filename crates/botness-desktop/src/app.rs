@@ -22,6 +22,17 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
+
+mod diff;
+mod helpers;
+mod overlays;
+mod pages;
+mod slash;
+mod theme;
+mod timeline;
+mod workspace;
+use helpers::*;
+pub use helpers::bot_color;
 /// 色。地はグラファイト、文字は陶器色、琥珀は判断待ちだけ
 pub mod pal {
     pub const BG: u32 = 0x000000;
@@ -37,12 +48,16 @@ pub mod pal {
     pub const ROSE: u32 = 0xD7727C;
     pub const ADD_BG: u32 = 0x0F1D13;
     pub const DEL_BG: u32 = 0x221316;
+    /// Zed 風の行内差分ハイライトとハンク見出しの背景
+    pub const ADD_WORD_BG: u32 = 0x1E4229;
+    pub const DEL_WORD_BG: u32 = 0x4A1E26;
+    pub const HUNK_BG: u32 = 0x14171D;
     /// 差分の追加行数（削除は ROSE）
     pub const GREEN: u32 = 0x8FBF8A;
 }
 
 pub fn c(hex: u32) -> Hsla {
-    rgb(hex).into()
+    theme::color(hex)
 }
 
 /// 本文の列の最大幅（1 行が長くなりすぎないように）
@@ -195,6 +210,21 @@ pub struct BotnessApp {
     ws: Option<WsView>,
     /// ワークスペース欄の Changes から開いた差分（開いている間はワークスペース欄の代わりに右に出す）
     diff_pane: Option<DiffPane>,
+    /// Zed 風の差分表示: true で Split（左右 2 列）、false で Unified
+    diff_split: bool,
+    /// Orca 風の差分インライン行コメント: 編集中 (path, line) と入力欄、送信待ちコメント群
+    diff_comment_target: Option<(String, usize)>,
+    diff_comment_input: Entity<InputState>,
+    diff_draft_comments: Vec<(String, usize, String)>,
+    /// T3 Code 風のインライン・モデル切替ピッカー
+    model_picker_open: bool,
+    model_picker_input: Entity<InputState>,
+    model_picker_toml: Option<(String, String)>,
+    /// Orca 風の 2 Bot 同時表示スプリットペイン
+    split_bot: Option<String>,
+    /// `/` スラッシュコマンド補完候補と選択位置
+    slash: Vec<slash::SlashCmd>,
+    slash_sel: usize,
     /// サイドバーで開いた共有タスクのプレビュー（task_id と、受け取った中身）
     task_preview: Option<String>,
     task_detail: Option<botness_protocol::SharedTaskDetail>,
@@ -287,355 +317,6 @@ struct Setup {
     busy: bool,
 }
 
-/// 12.3k / 1.23M
-fn fmt_tokens(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
-        _ => format!("{:.2}M", n as f64 / 1e6),
-    }
-}
-
-fn fmt_cost(c: Option<f64>) -> String {
-    c.map(|c| format!("${c:.2}")).unwrap_or_default()
-}
-
-/// サイドバーに出す一言。値段が分かれば費用、無ければトークン数（入力 + 出力）
-fn usage_short(s: &UsageSum) -> String {
-    match s.cost {
-        Some(_) => fmt_cost(s.cost),
-        None => fmt_tokens(s.input + s.output),
-    }
-}
-
-/// 使用量の表。1 列目は head、残りは呼び出し数・トークン数・費用
-fn usage_table(head: &'static str, rows: Vec<(String, UsageSum)>) -> Div {
-    let line = |cells: [String; 6], strong: bool| {
-        let [name, rest @ ..] = cells;
-        h_flex()
-            .mx_3()
-            .py_1()
-            .gap_3()
-            .text_sm()
-            .border_b_1()
-            .border_color(c(pal::LINE))
-            .text_color(if strong { c(pal::TEXT) } else { c(pal::MUTED) })
-            .child(div().flex_1().min_w_0().truncate().child(name))
-            .children(rest.into_iter().map(|v| div().w(px(84.)).flex_none().text_right().child(v)))
-    };
-    v_flex()
-        .child(line([head.into(), t("Calls").into(), t("Input").into(), t("Output").into(), t("Cache read").into(), t("Cost").into()], false).text_xs())
-        .children(rows.into_iter().map(|(k, s)| {
-            line([k, s.calls.to_string(), fmt_tokens(s.input), fmt_tokens(s.output), fmt_tokens(s.cache_read), fmt_cost(s.cost)], true)
-        }))
-}
-
-/// 文字だけの控えめなボタン。主操作だけ琥珀で塗る
-fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
-    let base = div().id(id).px_3().py_1().rounded(px(6.)).text_sm().cursor_pointer().whitespace_nowrap();
-    match kind {
-        Kind::Primary => base.bg(c(pal::AMBER)).text_color(c(pal::BG)).font_weight(FontWeight::MEDIUM).hover(|s| s.opacity(0.88)),
-        Kind::Quiet => base.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))),
-        Kind::Danger => base.text_color(c(pal::ROSE)).hover(|s| s.bg(c(pal::DEL_BG))),
-    }
-    .child(label.into())
-}
-
-/// 状態の印。処理中は回るアイコン、判断待ちは挙手、エラーは警告。待機中と停止中は何も出さない（幅だけ取る）
-fn status_dot(id: impl Into<ElementId>, s: BotStatus) -> AnyElement {
-    let slot = div().w(px(16.)).flex_none().flex().justify_center();
-    match s {
-        BotStatus::Running => slot
-            .child(Icon::new(IconName::LoaderCircle).size_3p5().text_color(c(pal::MUTED)).with_animation(
-                id,
-                Animation::new(Duration::from_millis(900)).repeat(),
-                |i, t| i.transform(Transformation::rotate(percentage(t))),
-            ))
-            .into_any_element(),
-        BotStatus::WaitingItem => slot.child(ico(Ico::Hand, c(pal::AMBER))).into_any_element(),
-        BotStatus::Error => slot.child(ico(IconName::TriangleAlert, c(pal::ROSE))).into_any_element(),
-        BotStatus::Idle | BotStatus::Stopped => slot.into_any_element(),
-    }
-}
-
-fn status_word(s: BotStatus) -> &'static str {
-    match s {
-        BotStatus::Running => t("Working"),
-        BotStatus::WaitingItem => t("Waiting on you"),
-        BotStatus::Error => t("Stopped on an error"),
-        BotStatus::Idle => t("Idle"),
-        BotStatus::Stopped => t("Container stopped"),
-    }
-}
-
-/// Supersede の理由を人の言葉に
-fn cleared_reason(r: &str) -> &'static str {
-    match r {
-        "re_read" => t("Output cleared from context: the file was read again later"),
-        "mutated" => t("Output cleared from context: the file changed afterwards"),
-        "ttl_expired" => t("Output trimmed from context after a few turns"),
-        "task_completed" => t("Unloaded from context when the task finished"),
-        _ => t("Cleared from context"),
-    }
-}
-
-/// Markdown として描く文（Bot の発言や人の発言）。選択してコピーできる
-fn md(id: String, text: &str, window: &mut Window, cx: &mut App) -> TextView {
-    let style = TextViewStyle { is_dark: true, highlight_theme: cx.theme().highlight_theme.clone(), ..Default::default() }.paragraph_gap(rems(0.6));
-    TextView::markdown(SharedString::from(id), text.to_string(), window, cx).style(style).selectable(true)
-}
-
-/// Bot に渡した文を、botness が前に付けた共有コンテキストの更新と、依頼の本文に分ける。
-/// context_len は daemon が記録した前置きの長さ。無い古い記録は最後の空行で分ける
-/// （更新の中身にも空行があるので、最初の空行では分けられない）
-fn split_context(text: &str, context_len: Option<u64>) -> (Option<String>, String) {
-    let Some(rest) = text.strip_prefix("[shared_context updates]\n") else { return (None, text.to_string()) };
-    let at = match context_len.map(|n| n as usize).filter(|&n| text.is_char_boundary(n)) {
-        Some(n) => n,
-        None => match rest.rfind("\n\n") {
-            Some(i) => text.len() - rest.len() + i + 2,
-            None => text.len(),
-        },
-    };
-    let ctx = text[..at].trim_start_matches("[shared_context updates]\n").trim_end().to_string();
-    (Some(ctx), text[at..].to_string())
-}
-
-/// bot.toml に color が無い Bot の色。bot_id から決め、同じ Bot はいつも同じ色になる
-const BOT_COLORS: [u32; 8] = [0x6CA0DC, 0x8FBF8A, 0xB48EDB, 0x5FB8B0, 0xD7727C, 0xD99A62, 0xD9C26C, 0x9AA7B8];
-
-/// Bot の色: bot.toml の "#rrggbb"、無ければ bot_id のハッシュで BOT_COLORS から選ぶ
-pub fn bot_color(id: &str, color: Option<&str>) -> Hsla {
-    if let Some(hex) = color.map(|s| s.trim().trim_start_matches('#')).filter(|s| s.len() == 6).and_then(|s| u32::from_str_radix(s, 16).ok()) {
-        return c(hex);
-    }
-    // FNV-1a（Rust のバージョンをまたいでも値が変わらない）
-    let h = id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    c(BOT_COLORS[(h % BOT_COLORS.len() as u64) as usize])
-}
-
-/// アイコンが無いときの 2 文字。単語に分かれる名前（空白・- ・_）は最初の 2 語の頭文字、1 語なら最初の 2 文字
-fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.split([' ', '-', '_']).filter(|w| !w.is_empty()).collect();
-    let s: String = match words.as_slice() {
-        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
-        [a] => a.chars().take(2).collect(),
-        [] => String::new(),
-    };
-    s.to_uppercase()
-}
-
-/// Bot のアバター。その Bot の色で塗った角の丸い四角に、アイコン（絵文字など）か名前の 2 文字を置く
-fn avatar(color: Hsla, icon: Option<&str>, name: &str, size: f32) -> Div {
-    let mark = match icon.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(i) => i.to_string(),
-        None => initials(name),
-    };
-    // 2 文字なら少し小さくする
-    let scale = if mark.chars().count() >= 2 { 0.42 } else { 0.56 };
-    div()
-        .size(px(size))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(size * 0.24))
-        .bg(color)
-        .text_color(c(pal::BG))
-        .text_size(px(size * scale))
-        .font_weight(FontWeight::BOLD)
-        .child(mark)
-}
-
-/// 行の頭に置く小さいアイコン（Lucide、文字と同じ高さ）
-fn ico(i: impl Into<Icon>, color: Hsla) -> Icon {
-    Icon::new(i).size_3p5().text_color(color)
-}
-
-/// ツールの種類ごとのアイコン
-fn tool_icon(name: &str) -> Icon {
-    match name {
-        "bash" => IconName::SquareTerminal.into(),
-        "fs_read" | "expand" => Ico::FileText.into(),
-        "fs_write" | "fs_edit" | "apply" => Ico::FilePen.into(),
-        "load_skill" => IconName::BookOpen.into(),
-        "search_history" | "read_history" | "condense" | "web_search" => IconName::Search.into(),
-        "read_memory" | "update_memory" => Ico::Brain.into(),
-        "mention" => Ico::AtSign.into(),
-        "create_shared_task" => Ico::Package.into(),
-        "finish_task" => IconName::CircleCheck.into(),
-        "ask_user" | "suggest" => IconName::Inbox.into(),
-        "publish_fact" | "publish_correction" => IconName::Globe.into(),
-        "submit_deliverable" => IconName::Star.into(),
-        _ => Ico::Wrench.into(),
-    }
-}
-
-/// botness の注記を 1 行で言うと何か
-fn note_summary(text: &str) -> &str {
-    if text.contains("not called `finish_task`") || text.contains("You replied without calling a tool") {
-        t("Stopped without a tool call; asked to continue or call finish_task")
-    } else if text.contains("cut off by the output token limit") {
-        t("Reply was cut off by the output limit; asked to continue")
-    } else {
-        text.lines().map(|l| l.trim().trim_start_matches("[botness]").trim()).find(|l| !l.is_empty()).unwrap_or("")
-    }
-}
-
-/// 会話の左に出す時刻（ローカル時刻の分:秒）。created_at はミリ秒
-fn clock(ms: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%M:%S").to_string()).unwrap_or_default()
-}
-
-/// ツールの結果の画像（mime と base64）を描ける形にする。同じ画像は 1 回だけ読み解く
-fn decode_image(v: &Value) -> Option<std::sync::Arc<gpui::Image>> {
-    use base64::Engine as _;
-    thread_local! {
-        static CACHE: std::cell::RefCell<HashMap<u64, std::sync::Arc<gpui::Image>>> = Default::default();
-    }
-    let data = v["data"].as_str()?;
-    let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); data.len().hash(&mut h); data.get(..256).hash(&mut h); h.finish() };
-    if let Some(i) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
-        return Some(i);
-    }
-    let format = match v["mime"].as_str()? {
-        "image/png" => gpui::ImageFormat::Png,
-        "image/jpeg" => gpui::ImageFormat::Jpeg,
-        "image/gif" => gpui::ImageFormat::Gif,
-        "image/webp" => gpui::ImageFormat::Webp,
-        _ => return None,
-    };
-    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-    let image = std::sync::Arc::new(gpui::Image::from_bytes(format, bytes));
-    CACHE.with(|c| c.borrow_mut().insert(key, image.clone()));
-    Some(image)
-}
-
-/// 前に保存した画面の状態（設定の値）
-fn saved(name: &str) -> Option<String> {
-    botness_client::setting(name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
-
-/// 出来事の時刻。今日なら時:分、それより前なら月/日
-fn clock_hm(ms: i64) -> String {
-    use chrono::TimeZone;
-    let Some(t) = chrono::Local.timestamp_millis_opt(ms).single() else { return String::new() };
-    if t.date_naive() == chrono::Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%m/%d").to_string() }
-}
-
-/// 受信箱の項目の閉じ方
-fn status_word_item(status: &str) -> &'static str {
-    match status {
-        "approved" => t("approved"),
-        "denied" => t("denied"),
-        "commented" => t("commented"),
-        _ => t("dismissed"),
-    }
-}
-
-/// 受信箱の項目の種類
-fn item_label(kind: &str) -> &'static str {
-    match kind {
-        "approval" => t("Approval needed"),
-        "ask" => t("Question"),
-        "deliverable" => t("Deliverable"),
-        "suggestion" => t("Suggestion"),
-        "secret" => t("Secret"),
-        "gate" => t("Approval step"),
-        "guest" => t("Guest message"),
-        _ => t("Waiting on you"),
-    }
-}
-
-/// OS の通知を出す。通知の仕組みが応えるまで待つことがあるので、別のスレッドで出す
-fn notify(title: String, body: String) {
-    std::thread::spawn(move || {
-        let _ = notify_rust::Notification::new().appname("botness").summary(&title).body(&body).show();
-    });
-}
-
-fn source_label(source: &str) -> &'static str {
-    match source {
-        "mention" => t("Mention"),
-        "schedule" => t("Scheduled"),
-        "shared_task" => t("Shared task"),
-        "deliverable_changes" => t("Changes requested"),
-        "answer" => t("Answer"),
-        "background" => t("Background task"),
-        "webhook" => "Webhook",
-        "guest" => t("Guest message"),
-        "system" | "item_decision" => "botness",
-        _ => t("You"),
-    }
-}
-
-/// engine が書く `The human answered your question "{title}" ({item_id}): {answer}` を問いと答えに分ける
-fn split_answer(text: &str) -> (&str, &str) {
-    text.strip_prefix("The human answered your question \"")
-        .and_then(|r| r.split_once("\" (item-"))
-        .and_then(|(q, r)| r.split_once("): ").map(|(_, a)| (q, a)))
-        .unwrap_or(("", text))
-}
-
-/// ツール呼び出しで一番知りたい引数（パス、コマンド、名前など）
-/// 畳んだ行の動詞（`Ran ls -la` のように key_arg の前に付ける）
-/// 処理中の表示の動詞（今していること）
-fn active_verb(name: &str) -> String {
-    match name {
-        "bash" => t("Running").into(),
-        "fs_read" => t("Reading").into(),
-        "view_image" => t("Looking at an image").into(),
-        "fs_edit" => t("Editing").into(),
-        "fs_write" => t("Writing").into(),
-        "subagent" => t("Waiting for a subagent").into(),
-        "web_search" => t("Searching the web").into(),
-        "ask_user" => t("Asking you").into(),
-        _ => tf("Using {tool}", &[("tool", &name.strip_prefix("mcp__").map(|n| n.replacen("__", " · ", 1)).unwrap_or_else(|| name.to_string()))]),
-    }
-}
-
-fn call_verb(name: &str) -> String {
-    match name {
-        "bash" => t("Ran"),
-        "fs_read" => t("Read"),
-        "view_image" => t("Viewed image"),
-        "fs_edit" => t("Edited"),
-        "fs_write" => t("Wrote"),
-        "load_skill" => t("Loaded skill"),
-        "search_history" => t("Searched history for"),
-        "web_search" => t("Searched the web for"),
-        "read_history" => t("Read history"),
-        "read_memory" => t("Read memory"),
-        "update_memory" => t("Updated memory"),
-        "condense" => t("Condensed turns"),
-        "subagent" => t("Asked a subagent"),
-        "create_shared_task" => t("Queued a task for"),
-        "publish_fact" => t("Shared a fact"),
-        "publish_correction" => t("Posted a correction"),
-        "submit_deliverable" => t("Submitted"),
-        "ask_user" => t("Asked you"),
-        "mention" => t("Mentioned"),
-        "expand" => t("Opened artifacts of"),
-        "apply" => t("Applied artifact"),
-        _ => return name.strip_prefix("mcp__").map(|n| n.replacen("__", " · ", 1)).unwrap_or_else(|| name.to_string()),
-    }
-    .to_string()
-}
-
-fn key_arg(args: &Value) -> String {
-    for k in ["path", "cmd", "name", "query", "objective", "prompt", "task_id", "target_bot", "title", "content"] {
-        if let Some(v) = args[k].as_str() {
-            return short(v, 140);
-        }
-    }
-    match args {
-        Value::String(s) => short(s, 140),
-        Value::Object(m) if m.is_empty() => String::new(),
-        v => short(&v.to_string(), 140),
-    }
-}
-
 impl BotnessApp {
     pub fn new(
         cmd: UnboundedSender<TuiToDaemon>,
@@ -668,7 +349,23 @@ impl BotnessApp {
             models_sub: None,
             busy: false,
         };
+        theme::init();
+        let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this line… (Enter to add)"));
+        let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID (Enter to switch)…"));
         let subs = vec![
+            cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.commit_diff_comment(false, window, cx);
+                }
+            }),
+            cx.subscribe_in(&model_picker_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let m = this.model_picker_input.read(cx).value().trim().to_string();
+                    if !m.is_empty() {
+                        this.apply_inline_model(m, window, cx);
+                    }
+                }
+            }),
             // API キーや URL を打ち終えたら、モデルの一覧を取りに行く
             cx.subscribe_in(&setup.key, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&setup.url, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
@@ -783,6 +480,16 @@ impl BotnessApp {
             drag: None,
             ws: None,
             diff_pane: None,
+            diff_split: false,
+            diff_comment_target: None,
+            diff_comment_input,
+            diff_draft_comments: vec![],
+            model_picker_open: false,
+            model_picker_input,
+            model_picker_toml: None,
+            split_bot: None,
+            slash: vec![],
+            slash_sel: 0,
             task_preview: None,
             task_detail: None,
             task_closed: None,
@@ -830,6 +537,9 @@ impl BotnessApp {
     fn on_incoming(&mut self, msg: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         match msg {
             Incoming::Event(DaemonToTui::BotConfig { bot_id, toml }) => {
+                if self.model_picker_open && self.model.selected.as_deref() == Some(bot_id.as_str()) {
+                    self.model_picker_toml = Some((bot_id.clone(), toml.clone()));
+                }
                 if self.creating.as_ref() == Some(&bot_id) {
                     // 作ったばかりの Bot を選び、そのまま設定を開く
                     self.creating = None;
@@ -1083,18 +793,106 @@ impl BotnessApp {
             return;
         }
         self.last_sent = Some((text.clone(), std::time::Instant::now()));
-        // /focuson <場所> と /focusoff で Bot の作業場所を変える（大文字小文字は問わない）
+        // スラッシュコマンド（T3 Code / Orca 式）
         let (cmd, arg) = text.split_once(' ').map_or((text.as_str(), ""), |(c, a)| (c, a.trim()));
-        let focus = match cmd.to_ascii_lowercase().as_str() {
-            "/focuson" if !arg.is_empty() => Some(Some(arg.to_string())),
-            "/focusoff" => Some(None),
-            _ => None,
+        let cmd_lc = cmd.to_ascii_lowercase();
+        let handled = match cmd_lc.as_str() {
+            "/focuson" | "/focus" if !arg.is_empty() => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.send(TuiToDaemon::SetFocus { bot_id: bot.clone(), path: Some(arg.to_string()) });
+                    self.send(TuiToDaemon::GetWorkspace { bot_id: bot });
+                }
+                true
+            }
+            "/focusoff" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.send(TuiToDaemon::SetFocus { bot_id: bot.clone(), path: None });
+                    self.send(TuiToDaemon::GetWorkspace { bot_id: bot });
+                }
+                true
+            }
+            "/stop" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.send(TuiToDaemon::CancelBot { bot_id: bot });
+                }
+                true
+            }
+            "/diff" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    let repo = self.ws.as_ref().and_then(|w| w.repos.first().map(|r| r.path.clone())).unwrap_or_else(|| ".".into());
+                    self.send(TuiToDaemon::GetRepoDiff { bot_id: bot, repo });
+                }
+                true
+            }
+            "/term" => {
+                self.toggle_term(window, cx);
+                true
+            }
+            "/ws" => {
+                self.toggle_ws(cx);
+                true
+            }
+            "/model" => {
+                self.toggle_model_picker(window, cx);
+                true
+            }
+            "/split" => {
+                let next = if arg.is_empty() {
+                    self.model.bots.iter().find(|b| Some(&b.bot_id) != self.model.selected.as_ref()).map(|b| b.bot_id.clone())
+                } else {
+                    Some(arg.to_string())
+                };
+                if let Some(id) = next {
+                    self.toggle_split_bot(id, cx);
+                }
+                true
+            }
+            "/theme" => {
+                let th = if !arg.is_empty() && theme::set_by_id(arg) {
+                    theme::select(arg);
+                    theme::current()
+                } else {
+                    theme::cycle()
+                };
+                self.model.set_status(format!("Theme: {}", th.label));
+                true
+            }
+            "/settings" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.open_settings(bot, window, cx);
+                }
+                true
+            }
+            "/condense" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.send(TuiToDaemon::SendPrompt {
+                        bot_id: bot,
+                        request_id: request_id(),
+                        content: "Please use `condense` to summarize finished or stale turns in your context now.".into(),
+                    });
+                }
+                true
+            }
+            "/btw" if !arg.is_empty() => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.send(TuiToDaemon::SendPrompt {
+                        bot_id: bot,
+                        request_id: request_id(),
+                        content: format!("[btw — quick side question; answer briefly without editing files or changing the current plan]\n{arg}"),
+                    });
+                }
+                true
+            }
+            _ => false,
         };
-        if let Some(path) = focus {
-            let Some(bot) = self.model.selected.clone() else { return };
-            self.send(TuiToDaemon::SetFocus { bot_id: bot.clone(), path });
-            self.send(TuiToDaemon::GetWorkspace { bot_id: bot });
-        } else if let Some(rest) = text.strip_prefix("/group ") {
+        if handled {
+            self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
+            self.mention = None;
+            self.slash.clear();
+            cx.notify();
+            return;
+        }
+        if let Some(rest) = text.strip_prefix("/group ") {
             self.send(TuiToDaemon::PostGroupMessage { request_id: request_id(), content: rest.into() });
         } else if let Some(bot) = self.model.selected.clone() {
             self.send(TuiToDaemon::SendPrompt { bot_id: bot, request_id: request_id(), content: text });
@@ -1103,12 +901,17 @@ impl BotnessApp {
         }
         self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
         self.mention = None;
+        self.slash.clear();
         cx.notify();
     }
 
     fn update_mention(&mut self, cx: &mut Context<Self>) {
         let s = self.prompt.read(cx);
         let text = s.value();
+        self.slash = slash::matching(&text);
+        if self.slash_sel >= self.slash.len() {
+            self.slash_sel = 0;
+        }
         let prev = self.mention.as_ref().and_then(|m| m.candidates.get(m.selected).cloned());
         let sel = self.model.selected.clone();
         let found = crate::model::mention_at(&text, s.cursor()).map(|(at, q)| (at, q.to_string()));
@@ -1188,6 +991,119 @@ impl BotnessApp {
             m.selected = ((m.selected as isize + delta).rem_euclid(n)) as usize;
             cx.notify();
         }
+    }
+
+    fn move_slash(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !self.slash.is_empty() {
+            let n = self.slash.len() as isize;
+            self.slash_sel = ((self.slash_sel as isize + delta).rem_euclid(n)) as usize;
+            cx.notify();
+        }
+    }
+
+    fn accept_slash(&mut self, pick: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = pick.unwrap_or(self.slash_sel);
+        let Some(cmd) = self.slash.get(ix).copied() else { return };
+        self.slash.clear();
+        if cmd.takes_arg {
+            self.prompt.update(cx, |s, cx| {
+                s.set_value(format!("{} ", cmd.name), window, cx);
+                s.focus(window, cx);
+            });
+            cx.notify();
+        } else {
+            self.prompt.update(cx, |s, cx| s.set_value(cmd.name.to_string(), window, cx));
+            self.send_prompt(window, cx);
+        }
+    }
+
+    /// T3 Code 風のインライン・モデル切替ピッカーを開閉する
+    fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_picker_open = !self.model_picker_open;
+        if self.model_picker_open {
+            if let Some(b) = self.model.selected_bot() {
+                let id = b.bot_id.clone();
+                let cur_model = b.model_id.clone();
+                self.send(TuiToDaemon::GetBotConfig { bot_id: id });
+                self.model_picker_input.update(cx, |s, cx| {
+                    s.set_value(cur_model, window, cx);
+                    s.focus(window, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// 選択中 Bot の `model_id` をインラインで書き換えて保存・リロードする
+    fn apply_inline_model(&mut self, new_model: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot_id) = self.model.selected.clone() else { return };
+        let src = self
+            .model_picker_toml
+            .as_ref()
+            .filter(|(b, _)| b == &bot_id)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default();
+        let mut doc = src.parse::<toml_edit::DocumentMut>().unwrap_or_default();
+        doc["model_id"] = toml_edit::value(new_model.clone());
+        self.send(TuiToDaemon::SaveBotConfig { bot_id: bot_id.clone(), toml: doc.to_string() });
+        self.model_picker_open = false;
+        self.model.set_status(format!("Switched {bot_id} model → {new_model}"));
+        self.prompt.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Orca 風の 2 Bot 同時表示スプリットペインを切り替える
+    fn toggle_split_bot(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.split_bot.as_deref() == Some(id.as_str()) || self.model.selected.as_deref() == Some(id.as_str()) {
+            self.split_bot = None;
+        } else {
+            self.split_bot = Some(id.clone());
+            self.send(TuiToDaemon::GetBotTimeline { bot_id: id, before_seq: None, limit: 100, include_superseded: false });
+        }
+        cx.notify();
+    }
+
+    /// Orca 風の差分インライン行コメント入力を開く
+    fn open_diff_comment(&mut self, path: String, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diff_comment_target.as_ref() == Some(&(path.clone(), line)) {
+            self.diff_comment_target = None;
+        } else {
+            self.diff_comment_target = Some((path, line));
+            self.diff_comment_input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn commit_diff_comment(&mut self, send_now: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, line)) = self.diff_comment_target.take() else { return };
+        let body = self.diff_comment_input.read(cx).value().trim().to_string();
+        if !body.is_empty() {
+            self.diff_draft_comments.push((path, line, body));
+        }
+        self.diff_comment_input.update(cx, |s, cx| s.set_value("", window, cx));
+        if send_now {
+            self.send_diff_comments(cx);
+        }
+        cx.notify();
+    }
+
+    fn send_diff_comments(&mut self, cx: &mut Context<Self>) {
+        if self.diff_draft_comments.is_empty() {
+            return;
+        }
+        let Some(bot) = self.diff_pane.as_ref().map(|p| p.bot_id.clone()).or_else(|| self.model.selected.clone()) else {
+            return;
+        };
+        let mut msg = String::from("Please address these inline diff review comments:\n");
+        for (path, line, body) in self.diff_draft_comments.drain(..) {
+            msg.push_str(&format!("- `{path}:{line}`: {body}\n"));
+        }
+        self.send(TuiToDaemon::SendPrompt { bot_id: bot, request_id: request_id(), content: msg });
+        self.model.set_status("Sent diff review comments to bot.".into());
+        cx.notify();
     }
 
     /// `@` からカーソルまでを `@<bot_id> ` に置き換える
@@ -1663,2438 +1579,6 @@ impl BotnessApp {
         }
         cx.notify();
     }
-
-    /// サイドバーの下に張り付ける共有タスク。終わっていないものは「In progress」にカードで並べ、
-    /// 終わったものは「Done」の行に畳んでおく
-    fn render_task_dock(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.model.tasks.is_empty() {
-            return None;
-        }
-        let (done, active): (Vec<_>, Vec<_>) = self.model.tasks.iter().rev().partition(|t| t.status == "done");
-        let active_closed = self.expanded.contains("dock-active-closed");
-        let done_open = self.expanded.contains("dock-done-open");
-        let header = |id: &'static str, label: &'static str, count: usize, open: bool, key: &'static str| {
-            h_flex()
-                .id(id)
-                .h(px(30.))
-                .mx_2()
-                .px_2()
-                .gap_2()
-                .items_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_sm()
-                .text_color(c(pal::MUTED))
-                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                .child(div().flex_1().child(label))
-                .child(div().text_xs().text_color(c(pal::FAINT)).child(count.to_string()))
-                .child(self.chevron(key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.to_string(), cx)))
-        };
-        let mut list = v_flex().gap_1();
-        if !active.is_empty() {
-            list = list.child(header("dock-active", t("In progress"), active.len(), !active_closed, "dock-active-closed"));
-        }
-        if !active_closed {
-            for (ix, t) in active.iter().enumerate() {
-                let picked = self.task_preview.as_ref() == Some(&t.task_id);
-                let (icon, word, color): (AnyElement, &str, Hsla) = match t.status.as_str() {
-                    "claimed" => (
-                        Icon::new(IconName::LoaderCircle)
-                            .size_3p5()
-                            .text_color(c(pal::AMBER))
-                            .with_animation(SharedString::from(format!("dock-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
-                                i.transform(Transformation::rotate(percentage(t)))
-                            })
-                            .into_any_element(),
-                        crate::i18n::t("in progress"),
-                        c(pal::AMBER),
-                    ),
-                    "failed" => (ico(IconName::CircleX, c(pal::ROSE)).into_any_element(), crate::i18n::t("failed"), c(pal::ROSE)),
-                    _ => (ico(IconName::Ellipsis, c(pal::FAINT)).into_any_element(), crate::i18n::t("queued"), c(pal::FAINT)),
-                };
-                let id = t.task_id.clone();
-                list = list.child(
-                    v_flex()
-                        .id(("dock-task", ix))
-                        .mx_2()
-                        .px_3()
-                        .py_2()
-                        .gap_1()
-                        .rounded(px(8.))
-                        .border_1()
-                        .cursor_pointer()
-                        .when(picked, |d| d.bg(c(pal::SURFACE)).border_color(c(pal::LINE)))
-                        .when(!picked, |d| d.border_color(gpui::transparent_black()).hover(|s| s.bg(c(pal::HOVER))))
-                        .on_click(cx.listener(move |this, _, _, cx| this.pick_task(id.clone(), cx)))
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .text_xs()
-                                .child(self.bot_avatar(&t.target_bot, 14.))
-                                .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(self.model.name_of(&t.target_bot)))
-                                .child(icon)
-                                .child(div().text_color(color).child(word)),
-                        )
-                        .child(div().text_sm().text_color(c(pal::TEXT)).truncate().child(t.scope.clone())),
-                );
-            }
-        }
-        if !done.is_empty() {
-            list = list.child(header("dock-done", t("Done"), done.len(), done_open, "dock-done-open"));
-            if done_open {
-                for (ix, t) in done.iter().enumerate() {
-                    let picked = self.task_preview.as_ref() == Some(&t.task_id);
-                    let id = t.task_id.clone();
-                    list = list.child(
-                        h_flex()
-                            .id(("dock-done-task", ix))
-                            .mx_2()
-                            .px_3()
-                            .py_1()
-                            .gap_2()
-                            .items_center()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_sm()
-                            .when(picked, |d| d.bg(c(pal::SURFACE)))
-                            .when(!picked, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick_task(id.clone(), cx)))
-                            .child(ico(IconName::Check, c(pal::FAINT)))
-                            .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(t.scope.clone()))
-                            .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(self.model.name_of(&t.target_bot))),
-                    );
-                }
-            }
-        }
-        Some(
-            div()
-                .flex_none()
-                .max_h(px(DOCK_MAX_HEIGHT))
-                .border_t_1()
-                .border_color(c(pal::LINE))
-                .child(list.py_2().overflow_y_scrollbar())
-                .into_any_element(),
-        )
-    }
-
-    /// bot_id の Bot のアバター（一覧に無ければ bot_id から色と頭文字を決める）
-    fn bot_avatar(&self, id: &str, size: f32) -> Div {
-        let b = self.model.bots.iter().find(|b| b.bot_id == id);
-        avatar(bot_color(id, b.and_then(|b| b.color.as_deref())), b.and_then(|b| b.icon.as_deref()), &self.model.name_of(id), size)
-    }
-
-    /// タイムラインの発言者: 小さいアバターと名前（名前もその Bot の色）
-    fn section(title: &'static str) -> Div {
-
-
-        div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dock = self.render_task_dock(cx);
-        let selected = self.model.selected.clone();
-        let waiting = self.model.items.iter().enumerate().map(|(ix, i)| {
-            v_flex()
-                .id(("waiting", ix))
-                .mx_2()
-                .px_2()
-                .py_1p5()
-                .gap_0p5()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(pal::HOVER)))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().size(px(6.)).rounded_full().flex_none().bg(c(pal::AMBER)))
-                        .child(div().text_sm().truncate().child(i.title.clone())),
-                )
-                .child(div().pl(px(14.)).text_xs().text_color(c(pal::MUTED)).child(tf("from {who}", &[("who", &self.model.name_of(&i.bot_id))])))
-                .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx)))
-        });
-        let bots = self.model.bots.iter().enumerate().map(|(ix, b)| {
-            let id = b.bot_id.clone();
-            let is_sel = selected.as_deref() == Some(id.as_str());
-            h_flex()
-                .id(("bot", ix))
-                .mx_2()
-                .px_2()
-                .h(px(BOT_ROW))
-                .gap_2p5()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.))
-                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(b.name.clone()))
-                .when(b.open_blocking_items > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(format!("{}", b.open_blocking_items))))
-                .child(status_dot(("dot", ix), b.status))
-                .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
-        });
-        let conn = match &self.model.conn {
-            Conn::Connected => None,
-            Conn::Connecting => Some(t("Connecting to botnessd…").to_string()),
-            Conn::Disconnected(_) => Some(t("Can't reach botnessd. Retrying every 2 seconds.").to_string()),
-        };
-        v_flex()
-            .w(px(232.))
-            .h_full()
-            .flex_none()
-            .bg(c(pal::SIDEBAR))
-            .border_r_1()
-            .border_color(c(pal::LINE))
-            .child(div().px_4().pt_5().pb_1().text_lg().font_weight(FontWeight::SEMIBOLD).child("botness"))
-            .when_some(self.model.daemon_host.clone().filter(|_| matches!(self.model.conn, Conn::Connected)), |d, host| {
-                d.child(div().px_4().pb_1().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("{host} · {}", self.model.route)))
-            })
-            .when_some(conn, |d, msg| d.child(div().px_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
-            .child(
-                div().flex_1().min_h_0().child(
-                    v_flex()
-                        .pb_4()
-                        .child(
-                            // 全 Bot の出来事のページを開く。未読の数を出す
-                            h_flex()
-                                .id("activity")
-                                .mx_2()
-                                .mt_3()
-                                .px_2()
-                                .py_1p5()
-                                .gap_2()
-                                .rounded(px(6.))
-                                .text_sm()
-                                .cursor_pointer()
-                                .when(self.activity_page, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                                .when(!self.activity_page, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                                .child(div().flex_1().child(t("Events")))
-                                .when(self.activity_unread() > 0, |d| d.child(div().text_xs().text_color(c(pal::TEXT)).child(self.activity_unread().to_string())))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_activity(cx))),
-                        )
-                        .child(
-                            // 判断待ちの一覧のページを開く
-                            h_flex()
-                                .id("inbox")
-                                .mx_2()
-                                .px_2()
-                                .py_1p5()
-                                .gap_2()
-                                .rounded(px(6.))
-                                .text_sm()
-                                .cursor_pointer()
-                                .when(self.inbox, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                                .when(!self.inbox, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                                .child(div().flex_1().child(t("Waiting on you")))
-                                .when(!self.model.items.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(self.model.items.len().to_string())))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))),
-                        )
-                        .children(waiting)
-                        .child(Self::section(t("Bots")))
-                        // 選んだ行の背景は 1 枚だけ置き、選び直したら前の行から滑らせる
-                        .child(div().relative().children(self.sel_highlight()).children(bots))
-                        .child(if self.adding_bot {
-                            h_flex()
-                                .mx_2()
-                                .px_2()
-                                .py_1()
-                                .gap_1()
-                                .child(div().flex_1().min_w_0().child(Input::new(&self.new_bot_input)))
-                                .child(button("new-bot-cancel", t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
-                                    this.adding_bot = false;
-                                    this.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                    cx.notify();
-                                })))
-                                .into_any_element()
-                        } else {
-                            h_flex()
-                                .id("new-bot")
-                                .items_center()
-                                .mx_2()
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(6.))
-                                .text_sm()
-                                .text_color(c(pal::FAINT))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                .gap_2().child(ico(IconName::Plus, c(pal::FAINT))).child(t("New bot"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.adding_bot = true;
-                                    window.focus(&this.new_bot_input.focus_handle(cx));
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        })
-                        .overflow_y_scrollbar(),
-                ),
-            )
-            // 共有タスクはサイドバーの下に張り付ける
-            .children(dock)
-            .when(!self.model.status.is_empty(), |d| {
-                d.child(div().px_4().py_3().border_t_1().border_color(c(pal::LINE)).text_xs().text_color(c(pal::MUTED)).child(self.model.status.clone()))
-            })
-            .child(
-                div().px_2().py_2().border_t_1().border_color(c(pal::LINE)).child(
-                    // 今日の使用量。押すと使用量のページ
-                    h_flex()
-                        .id("usage")
-                        .px_2()
-                        .py_1p5()
-                        .gap_2()
-                        .rounded(px(6.))
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(self.usage_page, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                        .when(!self.usage_page, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                        .child(div().flex_1().child(t("Usage")))
-                        .child(div().text_xs().text_color(c(pal::FAINT)).child(usage_short(&self.today_usage())))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_usage(cx))),
-                ).child(
-                    div()
-                        .id("app-settings")
-                        .px_2()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(self.app_settings, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                        .when(!self.app_settings, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                        .child(t("Settings"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.app_settings = true;
-                            this.inbox = false;
-                            this.usage_page = false;
-                            this.activity_page = false;
-                            this.send(TuiToDaemon::GetGlobalConfig);
-                            this.confirm_delete = None;
-                            this.review = None;
-                            this.settings = None;
-                            this.action = None;
-                            cx.notify();
-                        })),
-                ),
-            )
-    }
-
-    /// 判断待ちの一覧。全 Bot の未処理の項目を Bot ごとにまとめ、その場で答えられる
-    fn render_inbox(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut body = v_flex().px_5().pb_8();
-        for b in &self.model.bots {
-            let items: Vec<AnyElement> =
-                self.model.items.iter().enumerate().filter(|(_, i)| i.bot_id == b.bot_id).map(|(ix, i)| self.render_decision(ix, i, true, cx)).collect();
-            if items.is_empty() {
-                continue;
-            }
-            let id = b.bot_id.clone();
-            body = body
-                .child(
-                    h_flex()
-                        .id(SharedString::from(format!("inbox-{}", b.bot_id)))
-                        .mx_3()
-                        .pt_5()
-                        .pb_2()
-                        .gap_2()
-                        .items_center()
-                        .cursor_pointer()
-                        .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.))
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).hover(|s| s.underline()).child(b.name.clone()))
-                        .child(div().text_xs().text_color(c(pal::MUTED)).child(items.len().to_string()))
-                        .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx))),
-                )
-                .children(items);
-        }
-        if self.model.items.is_empty() {
-            body = body.child(div().mx_3().pt_4().text_sm().text_color(c(pal::MUTED)).child(t("Nothing is waiting on you.")));
-        }
-        v_flex()
-            .size_full()
-            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Waiting on you")))
-            .child(div().id("inbox-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
-            .into_any_element()
-    }
-
-    /// 全 Bot の出来事。新しい順に 1 行ずつ（時刻、Bot、何が起きたか、本文の書き出し）。動いている Bot は上にまとめて出す。
-    /// 押すとその Bot を開く。開いた時点より新しいものに印を付ける
-    fn render_activity_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let running: Vec<&botness_protocol::BotSummary> = self.model.bots.iter().filter(|b| b.status == BotStatus::Running).collect();
-        let row = |key: String, bot: &str, icon: Icon, label: String, text: String, at: Option<i64>, unread: bool| {
-            let id = bot.to_string();
-            let b = self.model.bots.iter().find(|b| b.bot_id == bot);
-            h_flex()
-                .id(SharedString::from(key))
-                .mx_3()
-                .px(px(10.))
-                .h(px(36.))
-                .gap(px(10.))
-                .rounded(px(8.))
-                .items_center()
-                .text_size(px(13.))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(pal::HOVER)))
-                .child(div().w(px(6.)).flex_none().when(unread, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::AMBER)))))
-                .child(div().w(px(44.)).flex_none().text_xs().text_color(c(pal::FAINT)).child(at.map(clock_hm).unwrap_or_default()))
-                .child(avatar(bot_color(bot, b.and_then(|b| b.color.as_deref())), b.and_then(|b| b.icon.as_deref()), &self.model.name_of(bot), 18.))
-                .child(div().w(px(120.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(self.model.name_of(bot)))
-                .child(icon.size_4().text_color(c(pal::MUTED)))
-                .child(div().flex_none().text_color(c(pal::MUTED)).child(label))
-                .child(div().flex_1().min_w_0().truncate().text_color(c(pal::TEXT).opacity(0.8)).child(text))
-                .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
-                .into_any_element()
-        };
-        let mut body = v_flex().px_5().pb_8().gap_0p5();
-        if !running.is_empty() {
-            body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Working now")));
-            for b in &running {
-                let what = self.model.live.get(&b.bot_id).and_then(|s| s.lines().rev().map(str::trim).find(|l| !l.is_empty())).unwrap_or("").to_string();
-                body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, Icon::new(IconName::LoaderCircle), t("Working").into(), what, None, false));
-            }
-        }
-        body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Recent")));
-        for (ix, e) in self.activity.iter().enumerate() {
-            let (icon, label): (Icon, String) = match e.kind.as_str() {
-                "replied" => (Icon::new(IconName::Bot), t("Replied").into()),
-                k if k.starts_with("woke:") => (Icon::new(IconName::Bell), source_label(&k[5..]).to_string()),
-                k if k.starts_with("item:") => (Icon::new(IconName::Inbox), item_label(&k[5..]).to_string()),
-                k if k.starts_with("resolved:") => (Icon::new(IconName::Check), tf("Closed ({status})", &[("status", &status_word_item(&k[9..]))])),
-                k => (Icon::new(IconName::Info), k.to_string()),
-            };
-            let text = if e.title.is_empty() { e.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { e.title.clone() };
-            body = body.child(row(format!("act-{ix}"), &e.bot_id, icon, label, text, Some(e.at), e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"))));
-        }
-        if self.activity.is_empty() {
-            body = body.child(div().mx_3().px(px(10.)).pt_2().text_sm().text_color(c(pal::MUTED)).child(t("Nothing has happened yet.")));
-        }
-        v_flex()
-            .size_full()
-            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Events")))
-            .child(div().id("activity-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
-            .into_any_element()
-    }
-
-    /// この端末の暦日で今日の使用量
-    fn today_usage(&self) -> UsageSum {
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        usage_by(&self.model.usage, |r| r.day.clone()).into_iter().find(|(d, _)| *d == today).map(|(_, s)| s).unwrap_or_default()
-    }
-
-    /// 使用量のページ。今日の合計、直近の Bot ごと・日ごとの合計
-    fn render_usage(&self) -> AnyElement {
-        let mut by_bot = usage_by(&self.model.usage, |r| r.bot_name.clone());
-        by_bot.sort_by(|a, b| b.1.cost.unwrap_or(0.).total_cmp(&a.1.cost.unwrap_or(0.)).then((b.1.input + b.1.output).cmp(&(a.1.input + a.1.output))));
-        let by_day = usage_by(&self.model.usage, |r| r.day.clone());
-        let body = v_flex()
-            .px_5()
-            .pb_8()
-            .child(Self::section(t("Today")))
-            .child(usage_table(t("Day"), vec![(chrono::Local::now().format("%Y-%m-%d").to_string(), self.today_usage())]))
-            .child(Self::section(t("By bot, last 30 days")))
-            .child(usage_table(t("Bot"), by_bot))
-            .child(Self::section(t("By day")))
-            .child(usage_table(t("Day"), by_day));
-        v_flex()
-            .size_full()
-            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Usage")))
-            .child(div().id("usage-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
-            .into_any_element()
-    }
-
-    /// 全体の設定画面。Bot の一覧と削除、config.toml の編集
-    fn render_app_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        let rows = self.model.bots.iter().enumerate().map(|(ix, b)| {
-            let id = b.bot_id.clone();
-            let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
-            let row = h_flex()
-                .px_4()
-                .py_3()
-                .gap_3()
-                .child(status_dot(("settings-dot", ix), b.status))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(h_flex().gap_2().child(div().text_sm().child(b.name.clone())).when(b.name != b.bot_id, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id)))))
-                        .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("{} · {}", b.model_id, status_word(b.status)))),
-                );
-            let row = if confirming {
-                let del = id.clone();
-                row.child(
-                    button(("delete-confirm", ix), t("Delete"), Kind::Primary).bg(c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| {
-                        this.send(TuiToDaemon::DeleteBot { bot_id: del.clone() });
-                        this.model.set_status(tf("Deleting {del}…", &[("del", &del)]));
-                        this.confirm_delete = None;
-                        cx.notify();
-                    })),
-                )
-                .child(button(("delete-cancel", ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                    this.confirm_delete = None;
-                    cx.notify();
-                })))
-            } else {
-                row.child(button(("delete", ix), t("Delete"), Kind::Danger).on_click(cx.listener(move |this, _, _, cx| {
-                    this.confirm_delete = Some(id.clone());
-                    cx.notify();
-                })))
-            };
-            v_flex()
-                .when(ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
-                .child(row)
-                .when(confirming, |d| {
-                    d.child(div().px_4().pb_3().pl(px(36.)).text_xs().text_color(c(pal::ROSE)).child(format!(
-                        "Delete {}? Its conversation, memory and container are removed, and unfinished shared tasks for it are dropped. \
-                         Its settings and workspace are moved to ~/.botness/trash/.",
-                        b.bot_id
-                    )))
-                })
-        });
-        let tab = |id: &'static str, label: &'static str, on: bool, config: bool| {
-            button(id, label, Kind::Quiet).when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))).on_click(cx.listener(move |this, _, _, cx| {
-                this.app_config = config;
-                cx.notify();
-            }))
-        };
-        let head = v_flex()
-            .px_8()
-            .pt_8()
-            .pb_4()
-            .gap_4()
-            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Settings")))
-            .child(h_flex().gap_3().items_center().child(div().text_sm().text_color(c(pal::MUTED)).child(t("Language"))).child(h_flex().gap_1().children(
-                crate::i18n::Lang::ALL.into_iter().map(|l| {
-                    button(SharedString::from(format!("lang-{l:?}")), l.label(), Kind::Quiet)
-                        .when(crate::i18n::chosen() == l, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.set_language(l, window, cx)))
-                }),
-            )))
-            .child(h_flex().gap_1().child(tab("tab-bots", t("Bots"), !self.app_config, false)).child(tab("tab-config", "config.toml", self.app_config, true)));
-        if self.app_config {
-            let mono = cx.theme().mono_font_family.clone();
-            return v_flex()
-                .size_full()
-                .child(head)
-                .child(div().px_8().pb_3().text_sm().text_color(c(pal::MUTED)).child(
-                    "~/.botness/config.toml: providers, [defaults] and [profiles.*] for every bot. Saving reloads all bots; \
-                     settings any bot cannot read are rolled back. daemon_tcp and runner_path apply after restarting botnessd.",
-                ))
-                .child(div().flex_1().min_h_0().px_8().pb_4().child(Input::new(&self.global_input).font_family(mono).text_sm().h_full()))
-                .child(h_flex().px_8().py_4().border_t_1().border_color(c(pal::LINE)).child(div().flex_1()).child(
-                    button("save-global", if self.saving { t("Saving…") } else { t("Save and reload all") }, Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
-                        let toml = this.global_input.read(cx).value().to_string();
-                        this.send(TuiToDaemon::SaveGlobalConfig { toml });
-                        this.saving = true;
-                        cx.notify();
-                    })),
-                ))
-                .into_any_element();
-        }
-        v_flex()
-            .size_full()
-            .child(head)
-            .child(
-                v_flex()
-                    .px_8()
-                    .gap_2()
-                    .child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
-                    .when(self.model.bots.is_empty(), |d| d.child(div().text_sm().text_color(c(pal::MUTED)).child(t("No bots.")))),
-            )
-            .into_any_element()
-    }
-
-    // ------------------------------------------------------------------
-    // 会話の列
-    // ------------------------------------------------------------------
-
-    /// 初回の設定で、botnessd を置く WSL のディストリビューションを選ぶ
-    fn render_distro_choice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let list = self.model.distros.as_ref()?;
-        let rows = list.iter().enumerate().map(|(ix, d)| {
-            let name = d.name.clone();
-            h_flex()
-                .id(("distro", ix))
-                .px_3()
-                .py_2()
-                .gap_2()
-                .cursor_pointer()
-                .hover(|s| s.bg(c(pal::HOVER)))
-                .when(ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
-                .child(div().text_color(c(pal::TEXT)).child(d.name.clone()))
-                .when(d.default, |r| r.child(div().text_xs().text_color(c(pal::FAINT)).child("default")))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = this.distro_tx.send(name.clone());
-                    this.model.distros = None;
-                    this.model.set_status(tf("Setting up botnessd in {name}…", &[("name", &name)]));
-                    cx.notify();
-                }))
-        });
-        Some(
-            v_flex()
-                .px_8()
-                .pl(px(32. + GUTTER))
-                .gap_3()
-                .max_w(px(560. + 32. + GUTTER))
-                .child(div().text_color(c(pal::TEXT)).child(t("Which WSL distribution should run botnessd?")))
-                .child(div().text_sm().text_color(c(pal::MUTED)).child("botness installs botnessd into ~/.botness/bin of the distribution you pick and starts it there. Docker must work inside it."))
-                .child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
-                .into_any_element(),
-        )
-    }
-
-    /// Bot が 1 つも無いとき、プロバイダと API キーを入れて最初の Bot を作る
-    fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !(self.model.conn == Conn::Connected && self.model.bots.is_empty() && self.model.distros.is_none()) {
-            return None;
-        }
-        let s = &self.setup;
-        let row = |label: &'static str, control: AnyElement| {
-            h_flex().gap_6().items_center().child(div().w(px(140.)).flex_none().text_sm().child(label)).child(div().flex_1().min_w_0().child(control))
-        };
-        let providers = h_flex().gap_1().flex_wrap().children(SETUP_PROVIDERS.iter().map(|&(id, label, model)| {
-            button(SharedString::from(format!("setup-{id}")), t(label), Kind::Quiet).when(s.provider == id, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.setup.provider = id;
-                    this.setup.model.update(cx, |m, cx| m.set_value(model, window, cx));
-                    this.fetch_models(window, cx);
-                },
-            ))
-        }));
-        let submit = button("setup-submit", if s.busy { t("Setting up…") } else { t("Create bot") }, Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
-            if this.setup.busy {
-                return;
-            }
-            let v = |e: &Entity<InputState>, cx: &mut Context<Self>| e.read(cx).value().trim().to_string();
-            let msg = TuiToDaemon::Setup {
-                provider: this.setup.provider.into(),
-                base_url: Some(v(&this.setup.url, cx)).filter(|_| this.setup.provider == "custom"),
-                model_id: v(&this.setup.model, cx),
-                api_key: v(&this.setup.key, cx),
-                bot_id: v(&this.setup.bot, cx),
-                name: v(&this.setup.name, cx),
-            };
-            this.send(msg);
-            this.setup.busy = true;
-            cx.notify();
-        }));
-        Some(
-            v_flex()
-                .px_8()
-                .pl(px(32. + GUTTER))
-                .gap_4()
-                .max_w(px(640. + 32. + GUTTER))
-                .child(div().text_color(c(pal::TEXT)).child(t("Set up your first bot")))
-                .child(div().text_sm().text_color(c(pal::MUTED)).child(
-                    "Pick the model provider and paste its API key. The key is saved to ~/.botness/.env on the machine running botnessd, \
-                     and the provider becomes the default for every bot in config.toml.",
-                ))
-                .child(row(t("Provider"), providers.into_any_element()))
-                .when(s.provider == "custom", |d| d.child(row(t("Base URL"), Input::new(&s.url).into_any_element())))
-                .child(row(t("API key"), Input::new(&s.key).into_any_element()))
-                .child(row(
-                    t("Model"),
-                    match &s.models {
-                        Some(sel) => Select::new(sel).placeholder(t("Pick a model")).search_placeholder(t("Search models")).into_any_element(),
-                        None => Input::new(&s.model).into_any_element(),
-                    },
-                ))
-                .children(s.models_note.clone().map(|n| div().pl(px(140. + 24.)).text_xs().text_color(c(pal::FAINT)).child(n)))
-                .child(row(t("Name"), Input::new(&s.name).into_any_element()))
-                .child(row(t("Bot id"), Input::new(&s.bot).into_any_element()))
-                .child(div().pl(px(140. + 24.)).text_xs().text_color(c(pal::FAINT)).child(t("The id names its folders and is used to @mention it: a-z, 0-9, _ and -. The name is what you see.")))
-                .child(h_flex().child(div().flex_1()).child(submit))
-                .into_any_element(),
-        )
-    }
-
-    fn render_header(&self) -> impl IntoElement {
-        let Some(b) = self.model.selected_bot().cloned() else {
-            let msg = match self.model.conn {
-                Conn::Connected if self.model.bots.is_empty() => t("Welcome to botness."),
-                Conn::Connected => t("Pick a bot on the left to see what it is doing."),
-                _ => t("Waiting for botnessd. Start it with `botnessd` and this window connects on its own."),
-            };
-            return h_flex().px_8().pl(px(32. + GUTTER)).pt_8().pb_4().child(div().text_color(c(pal::MUTED)).child(msg));
-        };
-        let status_color = match b.status {
-            BotStatus::WaitingItem => c(pal::AMBER),
-            BotStatus::Error => c(pal::ROSE),
-            BotStatus::Running => c(pal::TEXT),
-            _ => c(pal::MUTED),
-        };
-        // 右上の操作ボタンと同じ高さ・同じ段に 1 行で並べ、会話の列の左端に寄せる（右のボタンと同じ余白）
-        h_flex()
-            .px(px(WS_MARGIN))
-            .pt(px(TOOLBAR_TOP))
-            .pb(px(TOOLBAR_TOP))
-            .child(
-                h_flex()
-                    .h(px(28.))
-                    .gap_3()
-                    .items_center()
-                    .min_w_0()
-                    .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 24.))
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(b.name.clone()))
-                    .child(div().text_sm().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id)))
-                    // 状態が変わったら新しい語を浮かび上がらせる
-                    .child(div().text_sm().text_color(status_color).child(status_word(b.status)).with_animation(
-                        SharedString::from(format!("status-{}-{:?}", b.bot_id, b.status)),
-                        Animation::new(MORPH).with_easing(ease_out_quint()),
-                        |d, t| d.opacity(t).relative().top(px(4. * (1. - t))),
-                    )),
-            )
-    }
-
-    /// 入力欄の下の細い行。モデル、作業場所、git のブランチ（Workspace を読んでいれば）
-    fn render_info_row(&self) -> Option<AnyElement> {
-        let b = self.model.selected_bot()?;
-        let ws = self.ws.as_ref().filter(|w| w.bot_id == b.bot_id);
-        let item = |icon: Icon, s: String| h_flex().gap_1().min_w_0().items_center().child(icon.size_3p5().text_color(c(pal::FAINT))).child(div().min_w_0().truncate().child(s));
-        let mut row = h_flex().px_4().gap_4().items_center().text_xs().text_color(c(pal::FAINT)).child(item(Icon::new(Ico::Brain), b.model_id.clone()));
-        if let Some(w) = ws {
-            row = row.child(item(Icon::new(IconName::Folder), w.focus.clone()));
-            if let Some(r) = w.repos.first() {
-                let name = if r.path == "." { r.branch.clone() } else { format!("{} · {}", r.path, r.branch) };
-                row = row.child(item(Icon::new(Ico::GitBranch), name));
-            }
-        }
-        Some(row.into_any_element())
-    }
-
-    /// 人が使う端末。会話の列の一番下に出す。押すとキー入力を受け取り、ホイールで過去の行を遡る
-    fn render_term(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let sel = self.model.selected.clone();
-        let mono = cx.theme().mono_font_family.clone();
-        // 閉じたばかりなら、閉じる動きの間だけ前の端末を描く
-        let closing = if self.term.is_some() { None } else { self.term_closing.as_ref().map(|(_, at)| *at).filter(|at| at.elapsed() < MORPH) };
-        let tv = match closing {
-            None => self.term.as_mut(),
-            Some(_) => self.term_closing.as_mut().map(|(t, _)| t),
-        }
-        .filter(|tv| Some(&tv.bot_id) == sel.as_ref())?;
-        // 前のフレームで描いた枠から桁数と行数を出し、変わったら botnessd に伝える
-        let b = tv.bounds.get();
-        let mut resize = None;
-        if f32::from(b.size.width) > 0. {
-            let font_id = window.text_system().resolve_font(&font(mono.clone()));
-            let cw = window.text_system().advance(font_id, px(TERM_FONT), 'm').map_or(7.8, |s| f32::from(s.width));
-            let cols = ((f32::from(b.size.width) - 2. * TERM_PAD) / cw).floor().max(2.) as u16;
-            let rows = ((f32::from(b.size.height) - 2. * TERM_PAD) / TERM_LINE).floor().max(2.) as u16;
-            if (cols, rows) != tv.size {
-                tv.size = (cols, rows);
-                tv.parser.set_size(rows, cols);
-                resize = Some(TuiToDaemon::TermResize { term_id: tv.id.clone(), cols, rows });
-            }
-        }
-        let screen = tv.parser.screen();
-        let (rows, cols) = screen.size();
-        let (cr, cc) = screen.cursor_position();
-        let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited;
-        let (fg, bg) = (c(pal::TEXT), c(pal::SIDEBAR));
-        let height = self.term_height;
-        let lines: Vec<AnyElement> = (0..rows)
-            .map(|r| {
-                let (text, runs) = crate::term::row(screen, r, cols, (show_cursor && r == cr).then_some(cc), fg, bg);
-                div().h(px(TERM_LINE)).whitespace_nowrap().child(StyledText::new(text).with_highlights(runs)).into_any_element()
-            })
-            .collect();
-        let app_cursor = screen.application_cursor();
-        let (bounds, focus, exited) = (tv.bounds.clone(), tv.focus.clone(), tv.exited);
-        if let Some(m) = resize {
-            self.send(m);
-        }
-        let click_focus = focus.clone();
-        Some(
-            div().flex_none().overflow_hidden().child(
-            div()
-                .id("terminal")
-                .key_context("Terminal")
-                .track_focus(&focus)
-                .relative()
-                // 会話の列の下に付けた引き出し。上の線をドラッグして高さを変える
-                .h(px(height))
-                .flex_none()
-                .p(px(TERM_PAD))
-                .overflow_hidden()
-                .bg(bg)
-                .border_t_1()
-                .border_color(c(pal::LINE))
-                .font_family(mono)
-                .text_size(px(TERM_FONT))
-                .line_height(px(TERM_LINE))
-                .text_color(fg)
-                .cursor_text()
-                .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&click_focus))
-                .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
-                    let k = &ev.keystroke;
-                    // 貼り付けは Ctrl+Shift+V（mac は Cmd+V）
-                    if k.key == "v" && ((k.modifiers.control && k.modifiers.shift) || k.modifiers.platform) {
-                        if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                            this.term_send(s.as_bytes());
-                        }
-                    } else if let Some(b) = crate::term::key_bytes(k, app_cursor) {
-                        this.term_send(&b);
-                    }
-                    cx.stop_propagation();
-                }))
-                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
-                    if let Some(tv) = this.term.as_mut() {
-                        let n = (f32::from(ev.delta.pixel_delta(window.line_height()).y) / TERM_LINE).round() as isize;
-                        let cur = tv.parser.screen().scrollback() as isize;
-                        tv.parser.set_scrollback((cur + n).max(0) as usize);
-                        cx.notify();
-                    }
-                }))
-                .children(lines)
-                .when(exited, |d| d.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
-                .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                .child(
-                    div()
-                        .id("term-resize")
-                        .absolute()
-                        .top(px(-3.))
-                        .left_0()
-                        .w_full()
-                        .h(px(6.))
-                        .cursor_row_resize()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.drag = Some(Drag::Term);
-                            cx.stop_propagation();
-                        })),
-                )
-            )
-            // 開いたときは高さを 0 から伸ばし、会話もそれに合わせて押し上がる（中の端末の大きさは変えない）
-            .with_animation(
-                SharedString::from(closing.map_or("term-in".to_string(), |at| format!("term-out-{at:?}"))),
-                Animation::new(MORPH).with_easing(ease_out_quint()),
-                move |d, t| {
-                    // 閉じるときは開くときの逆に縮める
-                    let k = if closing.is_some() { 1. - t } else { t };
-                    d.h(px(height * k)).opacity(k)
-                },
-            )
-                .into_any_element(),
-        )
-    }
-
-    /// 送信待ち。Bot が作業中で、まだ読んでいないメッセージを入力欄の上に並べる
-    fn render_queue(&self, bot: &str) -> Option<AnyElement> {
-        let q = self.model.queue.get(bot).filter(|q| !q.is_empty())?;
-        let rows = q.iter().map(|m| {
-            let line = m.content.lines().map(|l| l.trim().trim_start_matches("[botness]").trim()).find(|l| !l.is_empty()).unwrap_or("").to_string();
-            h_flex()
-                .gap_3()
-                .h(px(28.))
-                .px_3()
-                .items_center()
-                .text_sm()
-                .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(source_label(&m.source)))
-                .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(line))
-                .overflow_hidden()
-                .with_animation(("queue", m.msg_id as usize), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t).h(px(28. * t)))
-        });
-        Some(
-            div()
-                .pr_8()
-                .pl(px(32. + GUTTER))
-                .pb_2()
-                .child(
-                    v_flex()
-                        .py_1()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(c(pal::LINE))
-                        .child(div().px_3().pt_1().text_xs().text_color(c(pal::MUTED)).child(tf("Queued ({n})", &[("n", &q.len())])))
-                        .children(rows),
-                )
-                .into_any_element(),
-        )
-    }
-
-    /// 処理中の表示。入力欄の上に、回るアイコン・今していること・経過時間を出す。
-    /// しばらく何も届いていなければ、それも出す（送信の順番待ちや再試行で止まって見えるとき）
-    fn render_activity(&self) -> Option<AnyElement> {
-        let b = self.model.selected_bot().filter(|b| b.status == BotStatus::Running)?;
-        let id = b.bot_id.as_str();
-        let what = match self.model.activity(id) {
-            crate::model::Activity::Tool(call) => {
-                let name = call["name"].as_str().unwrap_or("").to_string();
-                let args = match &call["arguments"] {
-                    Value::String(s) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
-                    v => v.clone(),
-                };
-                let arg = key_arg(&args);
-                let arg = arg.lines().next().unwrap_or("").to_string();
-                format!("{} {arg}", active_verb(&name))
-            }
-            crate::model::Activity::Thinking => t("Thinking").to_string(),
-            crate::model::Activity::Writing => t("Writing a reply").to_string(),
-            crate::model::Activity::Calling => t("Preparing a tool call").to_string(),
-            crate::model::Activity::Waiting => t("Waiting for the model").to_string(),
-        };
-        let since = |m: &HashMap<String, std::time::Instant>| m.get(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        let fmt = |s: u64| if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) };
-        let total = since(&self.model.running_since);
-        let quiet = since(&self.model.last_output);
-        let spinner = Icon::new(IconName::LoaderCircle).size_4().text_color(c(pal::AMBER)).with_animation(
-            "activity-spin",
-            Animation::new(Duration::from_millis(900)).repeat(),
-            |icon, t| icon.transform(Transformation::rotate(percentage(t))),
-        );
-        Some(
-            h_flex()
-                .pl(px(32. + GUTTER))
-                .pr_8()
-                .pb_2()
-                .gap_2()
-                .items_center()
-                .text_sm()
-                .child(spinner)
-                .child(div().text_color(c(pal::TEXT)).child(tf("{who} is working", &[("who", &self.model.name_of(id))])))
-                .child(div().min_w_0().truncate().text_color(c(pal::MUTED)).child(what))
-                .child(div().flex_none().text_color(c(pal::FAINT)).child(fmt(total)))
-                .when(quiet >= QUIET_SECS, |d| d.child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(tf("· no output for {time}", &[("time", &fmt(quiet))]))))
-                .into_any_element(),
-        )
-    }
-
-    /// 右上のアイコンのボタンの並び（選んでいる Bot の操作）。名前は吹き出しで出す
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let b = self.model.selected_bot().cloned()?;
-        let tool = |key: &'static str, icon: Icon, tip: &'static str, active: bool| {
-            div()
-                .id(key)
-                .size(px(28.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
-                .when(!active, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                .child(icon.size_4())
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
-        };
-        let send = |msg: fn(String) -> TuiToDaemon| {
-            let id = b.bot_id.clone();
-            cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.send(msg(id.clone()));
-                cx.notify();
-            })
-        };
-        let ws = tool("tb-workspace", Icon::new(IconName::PanelRight), "Workspace", self.ws_open).on_click(cx.listener(|this, _, _, cx| this.toggle_ws(cx)));
-        let term = tool("tb-terminal", Icon::new(IconName::SquareTerminal), t("Terminal"), self.term.is_some()).on_click(cx.listener(|this, _, window, cx| this.toggle_term(window, cx)));
-        let id = b.bot_id.clone();
-        let settings = tool("tb-settings", Icon::new(IconName::Settings), "Edit settings", self.settings.is_some())
-            .on_click(cx.listener(move |this, _, window, cx| {
-                // 設定を開いていればもう一度押して閉じる
-                if this.settings.is_some() {
-                    this.settings = None;
-                    this.saving = false;
-                    cx.notify();
-                } else {
-                    this.open_settings(id.clone(), window, cx)
-                }
-            }));
-        Some(
-            h_flex()
-                .gap_1()
-                .when(b.status == BotStatus::Running, |d| d.child(tool("tb-interrupt", Icon::new(Ico::Stop), t("Interrupt"), false).on_click(send(|b| TuiToDaemon::CancelBot { bot_id: b }))))
-                .when(matches!(b.status, BotStatus::Stopped | BotStatus::Error), |d| {
-                    d.child(tool("tb-start", Icon::new(Ico::Play), t("Start"), false).on_click(send(|b| TuiToDaemon::StartBot { bot_id: b })))
-                })
-                .when(!matches!(b.status, BotStatus::Stopped), |d| {
-                    d.child(tool("tb-stop", Icon::new(Ico::Power), t("Stop container"), false).on_click(send(|b| TuiToDaemon::StopBot { bot_id: b })))
-                })
-                .child(tool("tb-reload", Icon::new(Ico::Refresh), t("Reload settings"), false).on_click(send(|b| TuiToDaemon::ReloadBot { bot_id: b })))
-                .child(term)
-                .child(settings)
-                .child(ws)
-                .into_any_element(),
-        )
-    }
-
-    /// Workspace 欄の 1 行の土台（T3 Code の詳細の欄の行: 高さ 32、角丸 8、左右 10、間 10、13px の中太、本文の 80% の明るさ）
-    fn ws_row(id: impl Into<ElementId>) -> Stateful<Div> {
-        h_flex()
-            .id(id)
-            .h(px(WS_ROW))
-            .px(px(10.))
-            .gap(px(10.))
-            .rounded(px(8.))
-            .items_center()
-            .text_size(px(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(c(pal::TEXT).opacity(0.8))
-    }
-
-    /// ワークスペース欄。アイコン・見出し・右の補足の行を、細い線で区切った節に並べたカード
-    fn render_ws_panel(&self, bot: &str, cx: &mut Context<Self>) -> AnyElement {
-        let mono = cx.theme().mono_font_family.clone();
-        // 1 行: 左にアイコン、見出し、右に補足（矢印や数）。T3 Code の詳細の欄の行と同じ寸法
-        let row = |id: SharedString, icon: Icon, label: AnyElement, right: Option<AnyElement>| {
-            Self::ws_row(id).child(div().w(px(16.)).flex_none().flex().justify_center().child(icon.size_4())).child(div().flex_1().min_w_0().flex().items_center().gap_2().child(label)).children(right)
-        };
-        let muted = |s: String| div().min_w_0().truncate().text_color(c(pal::MUTED)).child(s).into_any_element();
-        let strong = |s: String| div().min_w_0().truncate().child(s).into_any_element();
-        // 節: 左右 8、上 8、下 10。節の間は薄い線（T3 Code の border-border/65）
-        let section = || v_flex().px_2().pt_2().pb(px(10.)).border_t_1().border_color(c(pal::LINE).opacity(0.65));
-        let card = v_flex().w_full().max_h_full();
-        let ws = self.ws.as_ref().filter(|w| w.bot_id == bot);
-
-        // 場所と取り直し
-        let copy = ws.map(|w| w.host_root.clone()).unwrap_or_default();
-        let id = bot.to_string();
-        // 行の右の操作は T3 Code の詳細の欄のアイコンボタン（24px、角丸 6、乗せると白 8%）
-        let action = |key: &'static str, icon: Icon, tip: &'static str| {
-            div()
-                .id(key)
-                .size(px(24.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_color(c(pal::MUTED))
-                .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
-                .child(icon.size_4())
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
-        };
-        let actions = h_flex()
-            .gap_0p5()
-            .child(action("ws-copy", Icon::new(IconName::Folder), t("Copy path")).on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));
-                cx.notify();
-            })))
-            .child(action("ws-refresh", Icon::from(Ico::Refresh), t("Refresh")).on_click(cx.listener(move |this, _, _, cx| {
-                this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
-                cx.notify();
-            })));
-        let top = v_flex().px_2().pt_2().pb(px(10.)).child(row(
-            "ws-loc".into(),
-            ico(IconName::Bot, c(pal::MUTED)),
-            strong(format!("{} · {}", self.model.name_of(bot), ws.map_or("/workspace", |w| w.focus.as_str()))),
-            Some(actions.into_any_element()),
-        ));
-        let mut card = card.child(top);
-        let Some(ws) = ws else {
-            let spin = Icon::new(IconName::LoaderCircle)
-                .size_4()
-                .text_color(c(pal::FAINT))
-                .with_animation("ws-spin", Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))));
-            let loading = h_flex()
-                .h(px(WS_ROW))
-                .px(px(10.))
-                .gap(px(10.))
-                .rounded(px(8.))
-                .items_center()
-                .text_size(px(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(c(pal::TEXT).opacity(0.8))
-                .child(div().w(px(16.)).flex_none().flex().justify_center().child(spin))
-                .child(muted(t("Loading…").into()));
-            return card.child(section().child(loading)).into_any_element();
-        };
-
-        // リポジトリごとに 1 節: ブランチ、最新のコミット、コミットしていない変更
-        if ws.repos.is_empty() {
-            card = card.child(section().child(row("ws-norepo".into(), ico(Ico::GitBranch, c(pal::FAINT)), muted(t("No git repository").into()), None)));
-        }
-        for (ix, r) in ws.repos.iter().enumerate() {
-            let (a, d) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
-            let key = format!("ws-files-{}", r.path);
-            let open = self.expanded.contains(&key);
-            let mut right = h_flex().gap_2().items_center().text_xs().text_color(c(pal::MUTED));
-            if r.path != "." {
-                right = right.child(div().text_color(c(pal::FAINT)).child(r.path.clone()));
-            }
-            if let Some((up, down)) = r.ahead_behind.filter(|(u, d)| u + d > 0) {
-                right = right.child(format!("↑{up} ↓{down}"));
-            }
-            let toggle_key = key.clone();
-            // ドロップダウン: ブランチの一覧（今のブランチも含む。1 つだけでも出す）。ブランチの行のすぐ下に出す
-            let branch_list: Vec<AnyElement> = if open {
-                let names = if r.branches.is_empty() { vec![r.branch.clone()] } else { r.branches.clone() };
-                names
-                    .into_iter()
-                    .map(|b| {
-                        let current = b == r.branch;
-                        h_flex()
-                            .h(px(28.))
-                            .pl(px(36.))
-                            .pr(px(10.))
-                            .gap_2()
-                            .items_center()
-                            .text_sm()
-                            .child(div().w(px(14.)).flex_none().when(current, |d| d.child(ico(IconName::Check, c(pal::TEXT)))))
-                            .child(div().flex_1().min_w_0().truncate().text_color(if current { c(pal::TEXT) } else { c(pal::MUTED) }).child(b))
-                            .into_any_element()
-                    })
-                    .collect()
-            } else {
-                vec![]
-            };
-            let mut sec = section()
-                .child(
-                    row(SharedString::from(format!("ws-branch-{ix}")), ico(Ico::GitBranch, c(pal::MUTED)), strong(r.branch.clone()), Some(
-                        right.child(self.chevron(&toggle_key, open, IconName::ChevronDown, 0.5, c(pal::MUTED))).into_any_element(),
-                    ))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::LINE)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(toggle_key.clone(), cx))),
-                )
-                .children(branch_list)
-                .child(row(
-                    SharedString::from(format!("ws-head-{ix}")),
-                    ico(Ico::GitCommit, c(pal::MUTED)),
-                    if r.head.is_empty() { muted(t("No commits yet").into()) } else { muted(r.head.clone()) },
-                    None,
-                ));
-            let counts = h_flex()
-                .gap_2()
-                .text_xs()
-                .font_family(mono.clone())
-                .child(div().text_color(if a > 0 { c(pal::GREEN) } else { c(pal::FAINT) }).child(format!("+{a}")))
-                .child(div().text_color(if d > 0 { c(pal::ROSE) } else { c(pal::FAINT) }).child(format!("-{d}")))
-                .into_any_element();
-            let label = h_flex()
-                .gap_2()
-                .child(div().text_color(c(pal::TEXT)).child(t("Changes")))
-                .child(div().text_color(c(pal::FAINT)).child(if r.files.is_empty() { "clean".to_string() } else { format!("{} uncommitted", r.files.len()) }))
-                .into_any_element();
-            let changes = row(SharedString::from(format!("ws-changes-{ix}")), ico(Ico::FileDiff, c(pal::MUTED)), label, Some(counts));
-            let changes = if r.files.is_empty() {
-                changes
-            } else {
-                let (bot, repo) = (bot.to_string(), r.path.clone());
-                changes.cursor_pointer().hover(|s| s.bg(c(pal::LINE))).on_click(cx.listener(move |this, _, _, cx| {
-                    this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
-                    cx.notify();
-                }))
-            };
-            sec = sec.child(changes);
-            // 開いているときは、Changes の下に変わったファイルを並べる
-            if open {
-                for f in r.files.iter().take(12) {
-                    sec = sec.child(
-                        h_flex()
-                            .h(px(26.))
-                            .pl(px(36.))
-                            .pr(px(10.))
-                            .gap_2()
-                            .items_center()
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .text_color(c(pal::MUTED))
-                            .child(div().w(px(10.)).flex_none().text_color(c(pal::FAINT)).child(f.status.clone()))
-                            .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
-                            .child(div().text_color(c(pal::GREEN)).child(format!("+{}", f.added)))
-                            .child(div().text_color(c(pal::ROSE)).child(format!("-{}", f.removed))),
-                    );
-                }
-                if r.files.len() > 12 {
-                    sec = sec.child(div().pl(px(36.)).pb_1().text_xs().text_color(c(pal::FAINT)).child(format!("… {} more", r.files.len() - 12)));
-                }
-            }
-            card = card.child(sec);
-        }
-
-        // この Bot が走らせたサブエージェント（新しい順）。行を押すと、頼んだ内容・使ったツール・最終報告を開く
-        let bot_running = self.model.bots.iter().any(|b| b.bot_id == bot && b.status == BotStatus::Running);
-        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let ago = |ms: i64| {
-            let s = ((now_ms - ms).max(0) / 1000) as u64;
-            if s < 60 {
-                tf("{n}s ago", &[("n", &s)])
-            } else if s < 3600 {
-                tf("{n}m ago", &[("n", &(s / 60))])
-            } else if s < 86_400 {
-                tf("{n}h ago", &[("n", &(s / 3600))])
-            } else {
-                tf("{n}d ago", &[("n", &(s / 86_400))])
-            }
-        };
-        let mut subs = section();
-        if ws.subagents.is_empty() {
-            subs = subs.child(row("ws-nosub".into(), ico(IconName::Bot, c(pal::FAINT)), muted(t("No subagents yet").into()), None));
-        }
-        // 終わったもの（中断を含む）は畳んだ行の下にまとめる
-        let (mut done, mut n_done) = (v_flex(), 0);
-        for (ix, s) in ws.subagents.iter().enumerate() {
-            // 走っている記録でも、Bot が止まっていれば中断されたもの
-            let live = s.status == "running" && bot_running;
-            let mut els: Vec<AnyElement> = vec![];
-            let icon: AnyElement = match s.status.as_str() {
-                "running" if live => Icon::new(IconName::LoaderCircle)
-                    .size_4()
-                    .text_color(c(pal::AMBER))
-                    .with_animation(SharedString::from(format!("sub-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
-                        i.transform(Transformation::rotate(percentage(t)))
-                    })
-                    .into_any_element(),
-                "running" => ico(IconName::TriangleAlert, c(pal::FAINT)).size_4().into_any_element(),
-                "completed" => ico(IconName::CircleCheck, c(pal::GREEN)).size_4().into_any_element(),
-                _ => ico(IconName::CircleX, c(pal::ROSE)).size_4().into_any_element(),
-            };
-            let key = format!("ws-sub-{}", s.run_id);
-            let open = self.expanded.contains(&key);
-            let state = match s.status.as_str() {
-                "running" if live => crate::i18n::t("running").to_string(),
-                "running" => "interrupted".to_string(),
-                st => st.to_string(),
-            };
-            let right = div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(pal::MUTED)).child(tf("{n} steps · {state}", &[("n", &s.steps), ("state", &if live { state.clone() } else { ago(s.updated_at) })]));
-            let first = s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-            let k = key.clone();
-            els.push(
-                h_flex()
-                    .id(SharedString::from(key.clone()))
-                    .h(px(WS_ROW))
-                    .px(px(10.))
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .items_center()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(pal::TEXT).opacity(0.8))
-                    .cursor_pointer()
-                    .hover(|st| st.bg(c(pal::LINE)))
-                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::TEXT).opacity(0.85)).child(first))
-                    .child(right)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)))
-                    .into_any_element(),
-            );
-            if open {
-                // 使ったツールを数でまとめる（bash ×5, fs_read ×3）
-                let mut counts: Vec<(String, usize)> = vec![];
-                for t in &s.tools {
-                    match counts.iter_mut().find(|(n, _)| n == t) {
-                        Some((_, c)) => *c += 1,
-                        None => counts.push((t.clone(), 1)),
-                    }
-                }
-                let tools = counts.iter().map(|(n, c)| format!("{n} ×{c}")).collect::<Vec<_>>().join(", ");
-                let mut detail = v_flex()
-                    .pl(px(36.))
-                    .pr(px(10.))
-                    .pb_2()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(c(pal::MUTED))
-                    .child(div().text_color(c(pal::FAINT)).child(format!("{state} · {}", s.run_id)))
-                    .child(div().line_height(relative(1.5)).child(s.prompt.clone()));
-                if !tools.is_empty() {
-                    detail = detail.child(div().font_family(mono.clone()).text_color(c(pal::FAINT)).child(tools));
-                }
-                if let Some(sum) = &s.summary {
-                    detail = detail.child(div().pt_1().border_t_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).line_height(relative(1.5)).child(sum.clone()));
-                }
-                els.push(self.appear(&key, detail));
-            }
-            if live {
-                subs = subs.children(els);
-            } else {
-                done = done.children(els);
-                n_done += 1;
-            }
-        }
-        if n_done > 0 {
-            let key = "ws-subs-done".to_string();
-            let open = self.expanded.contains(&key);
-            let k = key.clone();
-            subs = subs.child(
-                h_flex()
-                    .id("ws-subs-done")
-                    .h(px(WS_ROW))
-                    .px(px(10.))
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .items_center()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(pal::TEXT).opacity(0.8))
-                    .cursor_pointer()
-                    .hover(|st| st.bg(c(pal::LINE)))
-                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
-                    .child(div().flex_1().text_color(c(pal::MUTED)).child(tf("Finished subagents ({n})", &[("n", &n_done)])))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
-            );
-            if open {
-                subs = subs.child(self.appear(&key, done));
-            }
-        }
-        card = card.child(subs);
-
-        // この Bot の shared task の受け渡し場所。押すと場所を写す
-        let mut arts = section();
-        if ws.artifacts.is_empty() {
-            arts = arts.child(row("ws-noart".into(), ico(Ico::Package, c(pal::FAINT)), muted(t("No shared tasks yet").into()), None));
-        }
-        for (ix, a) in ws.artifacts.iter().take(5).enumerate() {
-            let path = format!("{}/{}", ws.artifacts_root, a.task_id);
-            let right = div().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(pal::MUTED)).child(if a.files.is_empty() { a.status.clone() } else { format!("{} · {}", a.files.len(), a.status) });
-            arts = arts.child(
-                row(SharedString::from(format!("ws-art-{ix}")), ico(Ico::Package, c(pal::MUTED)), muted(a.scope.clone()), Some(right.into_any_element()))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::LINE)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                        this.model.set_status(tf("Copied {path}", &[("path", &path)]));
-                        cx.notify();
-                    })),
-            );
-        }
-        card.child(arts).overflow_y_scrollbar().into_any_element()
-    }
-
-    /// ワークスペース欄の Changes から開く差分。ファイルごとの行を押すと、その差分を開閉する
-    fn render_diff_pane(&self, p: &DiffPane, cx: &mut Context<Self>) -> AnyElement {
-        let mono = cx.theme().mono_font_family.clone();
-        let (a, d) = p.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
-        let counts = |a: usize, d: usize| {
-            h_flex()
-                .gap_2()
-                .text_xs()
-                .font_family(mono.clone())
-                .child(div().text_color(if a > 0 { c(pal::GREEN) } else { c(pal::FAINT) }).child(format!("+{a}")))
-                .child(div().text_color(if d > 0 { c(pal::ROSE) } else { c(pal::FAINT) }).child(format!("-{d}")))
-        };
-        let icon_button = |id: &'static str, icon: Icon| {
-            div().id(id).p_1().rounded(px(6.)).cursor_pointer().text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))).child(icon.size_4())
-        };
-        let (bot, repo) = (p.bot_id.clone(), p.repo.clone());
-        let head = h_flex()
-            .h(px(44.))
-            .pl_5()
-            .pr_3()
-            .gap_3()
-            .items_center()
-            .border_b_1()
-            .border_color(c(pal::LINE))
-            .child(Icon::new(Ico::FileDiff).size_4().text_color(c(pal::MUTED)))
-            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t("Changes")))
-            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::FAINT)).child(if repo == "." { self.ws.as_ref().map_or("/workspace".to_string(), |w| w.focus.clone()) } else { repo.clone() }))
-            .child(counts(a, d))
-            .child(icon_button("diff-refresh", Icon::new(Ico::Refresh)).on_click(cx.listener(move |this, _, _, cx| {
-                this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
-                cx.notify();
-            })))
-            .child(icon_button("diff-close", Icon::new(IconName::Close)).on_click(cx.listener(|this, _, _, cx| {
-                this.diff_pane = None;
-                cx.notify();
-            })));
-        let mut body = v_flex().py_1();
-        if p.files.is_empty() {
-            body = body.child(div().px_5().py_3().text_sm().text_color(c(pal::MUTED)).child(t("No uncommitted changes.")));
-        }
-        for (ix, f) in p.files.iter().enumerate() {
-            let key = format!("diff-{}-{}-{}", p.bot_id, p.repo, f.path);
-            // 1 ファイルだけなら最初から開いておく
-            let open = self.expanded.contains(&key) != (p.files.len() == 1);
-            let (status_color, k) = (
-                match f.status {
-                    "A" => c(pal::GREEN),
-                    "D" => c(pal::ROSE),
-                    _ => c(pal::AMBER),
-                },
-                key.clone(),
-            );
-            body = body.child(
-                h_flex()
-                    .id(("diff-file", ix))
-                    .h(px(32.))
-                    .px_3()
-                    .gap_2()
-                    .items_center()
-                    .text_sm()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::HOVER)))
-                    .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
-                    .child(div().w(px(12.)).flex_none().text_xs().font_family(mono.clone()).text_color(status_color).child(f.status))
-                    .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
-                    .child(counts(f.added, f.removed))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
-            );
-            if open {
-                let mut lines = v_flex().mx_3().mb_2().py_1().rounded(px(6.)).border_1().border_color(c(pal::LINE)).font_family(mono.clone()).text_xs();
-                for l in f.lines.iter().take(DIFF_FILE_LINES) {
-                    let add = l.starts_with('+');
-                    let del = l.starts_with('-');
-                    let hunk = l.starts_with("@@");
-                    lines = lines.child(
-                        div()
-                            .px_2()
-                            .line_height(relative(1.7))
-                            .truncate()
-                            .when(add, |d| d.bg(c(pal::ADD_BG)).text_color(c(pal::TEXT)))
-                            .when(del, |d| d.bg(c(pal::DEL_BG)).text_color(c(pal::TEXT)))
-                            .when(hunk, |d| d.text_color(c(pal::FAINT)))
-                            .when(!add && !del && !hunk, |d| d.text_color(c(pal::MUTED)))
-                            .child(if l.is_empty() { " ".to_string() } else { l.clone() }),
-                    );
-                }
-                if f.lines.len() > DIFF_FILE_LINES {
-                    lines = lines.child(div().px_2().text_color(c(pal::FAINT)).child(tf("… {n} more lines", &[("n", &(f.lines.len() - DIFF_FILE_LINES))])));
-                }
-                body = body.child(self.appear(&key, lines));
-            }
-        }
-        v_flex()
-            .size_full()
-            .child(head)
-            .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()))
-            .into_any_element()
-    }
-
-    /// サイドバーで押した共有タスクを、サイドバーの右に重ねたカードで見せる。外を押すか × で閉じる
-    fn render_task_preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.task_preview.clone()?;
-        let height = f32::from(window.viewport_size().height) - 2. * WS_MARGIN;
-        let status_of = |s: &str| match s {
-            "done" => (crate::i18n::t("done"), c(pal::GREEN)),
-            "failed" => (crate::i18n::t("failed"), c(pal::ROSE)),
-            "claimed" => (crate::i18n::t("in progress"), c(pal::AMBER)),
-            _ => (crate::i18n::t("queued"), c(pal::FAINT)),
-        };
-        let heading = |s: &'static str| div().px_5().pt_3().pb_1().text_xs().text_color(c(pal::FAINT)).child(s);
-        let section = || v_flex().pb_3().border_t_1().border_color(c(pal::LINE));
-        let mut card = v_flex()
-            .id("task-preview")
-            // 重なっている下の要素（タイムラインなど）にホイールやクリックを渡さない
-            .occlude()
-            .w(px(460.))
-            .max_h(px(height))
-            .bg(c(pal::SURFACE))
-            .border_1()
-            .border_color(c(pal::LINE))
-            .rounded(px(14.))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if let Some(id) = this.task_preview.take() {
-                    this.task_closed = Some((id, std::time::Instant::now()));
-                }
-                cx.notify();
-            }));
-        let Some(t) = self.task_detail.as_ref().filter(|t| t.task_id == id) else {
-            card = card.child(div().px_5().py_4().text_sm().text_color(c(pal::MUTED)).child(t("Loading…")));
-            return Some(deferred(anchored().position(point(px(240.), px(WS_MARGIN))).child(card)).with_priority(2).into_any_element());
-        };
-        let (word, color) = status_of(&t.status);
-        let head = v_flex()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(t.scope.clone()))
-                    .child(
-                        div()
-                            .id("task-preview-close")
-                            .p_1()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_color(c(pal::MUTED))
-                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                            .child(Icon::new(IconName::Close).size_4())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.task_preview = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .child(div().text_color(color).child(word))
-                    .child(div().text_color(c(pal::FAINT)).child("·"))
-                    .child(self.bot_avatar(&t.target_bot, 14.))
-                    .child(div().text_color(c(pal::MUTED)).child(self.model.name_of(&t.target_bot)))
-                    .child(div().text_color(c(pal::FAINT)).child("·"))
-                    .child(div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::FAINT)).child(t.task_id.clone())),
-            );
-        // 待っているタスク・待たれているタスク
-        let link_rows = |list: &[botness_protocol::SharedTaskSummary]| -> Vec<AnyElement> {
-            list.iter()
-                .map(|d| {
-                    let (w, col) = status_of(&d.status);
-                    h_flex()
-                        .h(px(28.))
-                        .px_5()
-                        .gap_3()
-                        .items_center()
-                        .text_sm()
-                        .child(div().size(px(7.)).flex_none().rounded_full().bg(col))
-                        .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(d.scope.clone()))
-                        .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("{} · {w}", self.model.name_of(&d.target_bot))))
-                        .into_any_element()
-                })
-                .collect()
-        };
-        let mut body = v_flex();
-        if !t.depends_on.is_empty() {
-            body = body.child(section().child(heading(crate::i18n::t("Waits for"))).children(link_rows(&t.depends_on)));
-        }
-        if !t.dependents.is_empty() {
-            body = body.child(section().child(heading(crate::i18n::t("Unblocks"))).children(link_rows(&t.dependents)));
-        }
-        body = body.child(
-            section()
-                .child(heading(crate::i18n::t("Request")))
-                .child(div().px_5().text_sm().text_color(c(pal::MUTED)).child(md(format!("task-prompt-{}", t.task_id), &t.prompt, window, cx))),
-        );
-        if let Some(s) = &t.summary {
-            body = body.child(section().child(heading("SUMMARY.md")).child(div().px_5().text_sm().child(md(format!("task-summary-{}", t.task_id), s, window, cx))));
-        }
-        if !t.artifacts.is_empty() {
-            let files = t.artifacts.iter().map(|f| {
-                div().px_2().py_0p5().rounded(px(5.)).bg(c(pal::HOVER)).text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::MUTED)).child(f.clone())
-            });
-            body = body.child(
-                section()
-                    .child(heading(crate::i18n::t("Artifacts")))
-                    .child(h_flex().px_5().gap_1p5().flex_wrap().child(ico(Ico::Package, c(pal::FAINT))).children(files)),
-            );
-        }
-        if !t.events.is_empty() {
-            let rows = t.events.iter().rev().take(10).map(|e| {
-                let first: String = e.content.lines().take(3).collect::<Vec<_>>().join("\n");
-                v_flex()
-                    .px_5()
-                    .py_1()
-                    .gap_0p5()
-                    .child(h_flex().gap_2().text_xs().child(div().text_color(c(pal::TEXT)).child(format!("@{}", e.author_bot))).child(div().text_color(c(pal::FAINT)).child(e.kind.clone())))
-                    .child(div().text_xs().text_color(c(pal::MUTED)).line_height(relative(1.5)).child(first))
-            });
-            body = body.child(section().child(heading(crate::i18n::t("Activity"))).children(rows));
-        }
-        card = card.child(head).child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()));
-        Some(deferred(anchored().position(point(px(240.), px(WS_MARGIN))).child(card)).with_priority(2).into_any_element())
-    }
-
-    /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
-    fn turn(at: Option<i64>, who: Option<impl IntoElement>, body: impl IntoElement) -> Div {
-        h_flex()
-            .items_start()
-            .px_8()
-            .py_2p5()
-            .gap_3()
-            .child(
-                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
-            )
-            .child(v_flex().flex_1().min_w_0().gap_1().children(who).child(body))
-    }
-
-    /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す
-    #[allow(clippy::too_many_arguments)]
-    fn fold_row(
-        &self,
-        key: String,
-        icon: AnyElement,
-        parts: Vec<AnyElement>,
-        color: Hsla,
-        pulse: bool,
-        body: Option<AnyElement>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let open = self.expanded.contains(&key);
-        let k = key.clone();
-        // 部品をこの行の flex に直接並べる。間に箱を挟むと長いコマンドが省略されずに列からはみ出す
-        let row = h_flex()
-            .id(SharedString::from(format!("fold-{key}")))
-            .w_full()
-            .min_w_0()
-            .gap_1p5()
-            .py_0p5()
-            .text_sm()
-            .text_color(color)
-            .cursor_pointer()
-            .hover(|s| s.text_color(c(pal::TEXT)))
-            .child(div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(icon))
-            .children(parts)
-            .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)));
-        let row = if pulse {
-            row.with_animation(
-                SharedString::from(format!("pulse-{key}")),
-                Animation::new(Duration::from_millis(1400)).repeat().with_easing(pulsating_between(0.35, 1.0)),
-                |d, t| d.opacity(t),
-            )
-            .into_any_element()
-        } else {
-            row.into_any_element()
-        };
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .child(row)
-            .when_some(body.filter(|_| open), |d, b| d.child(self.appear(&key, div().pl(px(26.)).pt_1().pb_1p5().child(b))))
-            .into_any_element()
-    }
-
-    fn render_call(&self, call: &Value, cx: &mut Context<Self>) -> AnyElement {
-        let id = call["id"].as_str().unwrap_or("").to_string();
-        let name = call["name"].as_str().unwrap_or("").to_string();
-        let args = match &call["arguments"] {
-            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
-            v => v.clone(),
-        };
-        let mono = cx.theme().mono_font_family.clone();
-        let result = self.model.result_for(&id).cloned();
-        let waiting = self.model.selected_bot().is_some_and(|b| b.status == BotStatus::WaitingItem);
-        let err = result.as_ref().is_some_and(|r| r.payload["is_error"].as_bool() == Some(true));
-        let icon = ico(tool_icon(&name), if err { c(pal::ROSE) } else { c(pal::FAINT) }).into_any_element();
-        // 複数行のコマンドでも 1 行に収める
-        let what = key_arg(&args);
-        let what = match what.split_once('\n') {
-            Some((first, _)) => format!("{first} …"),
-            None => what,
-        };
-        let mut parts = vec![div().flex_none().child(call_verb(&name)).into_any_element()];
-        if !what.is_empty() {
-            parts.push(div().min_w_0().truncate().child(what).into_any_element());
-        }
-        let pending = result.is_none();
-        if pending && waiting {
-            parts.push(div().flex_none().text_color(c(pal::AMBER)).child(format!("· {}", t("Waiting on you"))).into_any_element());
-        }
-        let color = if err { c(pal::ROSE) } else { c(pal::MUTED) };
-        let body: Option<AnyElement> = result.map(|r| match superseded_reason(&r) {
-            Some(reason) => div().text_xs().italic().text_color(c(pal::FAINT)).child(cleared_reason(&reason)).into_any_element(),
-            None => {
-                let content = r.payload["content"].as_str().unwrap_or("").trim_end();
-                // 巨大な出力で描画が重くならないように行数を抑える
-                let lines: Vec<&str> = content.lines().collect();
-                let mut text = lines[..lines.len().min(OUTPUT_LINES)].join("\n");
-                if lines.len() > OUTPUT_LINES {
-                    text.push_str(&format!("\n{}", tf("… {n} more lines", &[("n", &(lines.len() - OUTPUT_LINES))])));
-                }
-                div()
-                    .pl_3()
-                    .border_l_1()
-                    .border_color(if err { c(pal::ROSE) } else { c(pal::LINE) })
-                    .font_family(mono)
-                    .text_xs()
-                    .line_height(relative(1.55))
-                    .text_color(if err { c(pal::ROSE) } else { c(pal::MUTED) })
-                    .child(if text.is_empty() { "(no output)".to_string() } else { text })
-                    .into_any_element()
-            }
-        });
-        let row = self.fold_row(id.clone(), icon, parts, color, pending && !waiting, body, cx);
-        // view_image の結果は、人にも画像をそのまま見せる（Bot が描いた図など）
-        match self.model.result_for(&id).and_then(|r| r.payload.get("image").cloned()).and_then(|i| decode_image(&i)) {
-            Some(image) => v_flex().gap_1().child(row).child(div().pl(px(26.)).child(img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)))).into_any_element(),
-            None => row,
-        }
-    }
-
-    fn render_entry(&self, e: &TimelineEntry, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        match e.role.as_str() {
-            "user" => {
-                let text = e.payload["text"].as_str().unwrap_or("").to_string();
-                if e.payload.get("after_seq").is_some() {
-                    // 要約: 区切り線の上に小さく。クリックで中身を開く
-                    let summary = text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
-                    let key = format!("summary-{}", e.seq);
-                    let open = self.expanded.contains(&key);
-                    return v_flex()
-                        .px_8()
-                        .py_3()
-                        .child(
-                            h_flex()
-                                .id(SharedString::from(key.clone()))
-                                .gap_3()
-                                .cursor_pointer()
-                                .child(div().flex_1().h(px(1.)).bg(c(pal::LINE)))
-                                .child(div().text_xs().text_color(c(pal::FAINT)).hover(|s| s.text_color(c(pal::TEXT))).child(if open {
-                                    t("Hide summary")
-                                } else {
-                                    t("Earlier turns were summarized")
-                                }))
-                                .child(div().flex_1().h(px(1.)).bg(c(pal::LINE)))
-                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
-                        )
-                        .when(open, |d| d.child(div().pt_3().pl(px(44.)).text_sm().text_color(c(pal::MUTED)).child(summary)))
-                        .into_any_element();
-                }
-                let source = e.payload["source"].as_str().unwrap_or("user");
-                // 前に付いた共有コンテキストの更新は、発言と分けて畳んだ 1 行にする
-                let (ctx, body) = split_context(&text, e.payload["context_len"].as_u64());
-                let ctx_row = ctx.map(|c| {
-                    let n = c.lines().filter(|l| l.strip_prefix('#').is_some_and(|r| r.starts_with(|ch: char| ch.is_ascii_digit()) && r.contains(" @"))).count();
-                    self.system_row(format!("ctx-{}", e.seq), t("Shared context"), &tf("{n} update(s) from other bots", &[("n", &n)]), &c, cx)
-                });
-                if source == "answer" {
-                    // async の質問への答え: 問いを小さく、答えを吹き出しで
-                    let (q, a) = split_answer(&body);
-                    // 人の答えなので、人の発言と同じ右寄せの吹き出し。上に何への答えかを小さく
-                    let head = if q.is_empty() { source_label(source).to_string() } else { format!("{} · {q}", source_label(source)) };
-                    let col = v_flex()
-                        .w_full()
-                        .items_end()
-                        .gap_1()
-                        .child(div().max_w(relative(0.8)).truncate().text_xs().text_color(c(pal::FAINT)).child(head))
-                        .child(div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-ans-{}", e.seq), a, window, cx)));
-                    return Self::turn(Some(e.created_at), None::<Div>, v_flex().gap_2().children(ctx_row).child(col)).into_any_element();
-                }
-                if matches!(source, "user" | "deliverable_changes") {
-                    // 人の発言は右寄せの吹き出し（見出しは付けない）
-                    let bubble = (!body.trim().is_empty()).then(|| {
-                        h_flex().w_full().justify_end().child(
-                            div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx)),
-                        )
-                    });
-                    let who = (source != "user").then(|| div().text_xs().text_color(c(pal::MUTED)).child(source_label(source)));
-                    return Self::turn(Some(e.created_at), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
-                }
-                // Bot への依頼や botness の注記は、小さく畳んだ 1 行にする（開くと全文）
-                let preview = if source == "system" {
-                    note_summary(&body).to_string()
-                } else {
-                    body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
-                };
-                let main = self.system_row(format!("sys-{}", e.seq), source_label(source), &preview, &body, cx);
-                Self::compact(Some(e.created_at), v_flex().children(ctx_row).child(main)).into_any_element()
-            }
-            _ => div().into_any_element(),
-        }
-    }
-
-    /// 番号の列だけ揃えた、見出しの無い詰めた行
-    fn compact(at: Option<i64>, body: impl IntoElement) -> Div {
-        h_flex()
-            .items_start()
-            .px_8()
-            .py_1()
-            .gap_3()
-            .child(
-                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
-            )
-            .child(div().flex_1().min_w_0().child(body))
-    }
-
-    /// Bot や人ではない文（botness の注記、shared task の依頼、共有コンテキスト）を畳んだ 1 行
-    fn system_row(&self, key: String, kind: &str, preview: &str, full: &str, cx: &mut Context<Self>) -> AnyElement {
-        let icon = ico(IconName::Info, c(pal::FAINT)).into_any_element();
-        let parts = vec![
-            div().flex_none().text_xs().child(kind.to_string()).into_any_element(),
-            div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(preview.trim_start_matches("[botness] ").to_string()).into_any_element(),
-        ];
-        let body = div().text_xs().line_height(relative(1.55)).text_color(c(pal::MUTED)).child(full.trim().to_string()).into_any_element();
-        self.fold_row(key, icon, parts, c(pal::MUTED), false, Some(body), cx)
-    }
-
-    /// 思考 1 つを畳んだ 1 行（開くと全文）
-    fn thought_row(&self, seq: u64, thinking: &str, cx: &mut Context<Self>) -> AnyElement {
-        let icon = ico(Ico::Brain, c(pal::FAINT)).into_any_element();
-        let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.to_string()).into_any_element();
-        // 何を考えたかの書き出しを薄く添える
-        let first = thinking.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-        let parts = vec![
-            div().flex_none().child(t("Thought")).into_any_element(),
-            div().min_w_0().truncate().text_color(c(pal::FAINT)).child(first).into_any_element(),
-        ];
-        self.fold_row(format!("think-{seq}"), icon, parts, c(pal::MUTED), false, Some(body), cx)
-    }
-
-    /// 続けて呼んだツールをまとめた 1 行（「3 個のコマンドを実行しました」）。開くと 1 つずつの行が並ぶ
-    fn calls_row(&self, calls: &[Value], cx: &mut Context<Self>) -> AnyElement {
-        let name = |c: &Value| c["name"].as_str().unwrap_or("").to_string();
-        let (mut ran, mut changed) = (0, 0);
-        for c in calls {
-            match name(c).as_str() {
-                "bash" => ran += 1,
-                "fs_edit" | "fs_write" | "apply" => changed += 1,
-                _ => {}
-            }
-        }
-        let other = calls.len() - ran - changed;
-        let mut label = vec![];
-        if ran > 0 {
-            label.push(tf("Ran {n} command(s)", &[("n", &ran)]));
-        }
-        if changed > 0 {
-            label.push(tf("Changed {n} file(s)", &[("n", &changed)]));
-        }
-        if other > 0 {
-            label.push(tf("{n} other action(s)", &[("n", &other)]));
-        }
-        let results: Vec<Option<&TimelineEntry>> = calls.iter().map(|c| self.model.result_for(c["id"].as_str().unwrap_or(""))).collect();
-        let pending = results.iter().any(Option::is_none);
-        let err = results.iter().flatten().any(|r| r.payload["is_error"].as_bool() == Some(true));
-        let waiting = self.model.selected_bot().is_some_and(|b| b.status == BotStatus::WaitingItem);
-        let icon = if ran == calls.len() { IconName::SquareTerminal.into() } else { Icon::from(Ico::Wrench) };
-        let icon = icon.size_4().text_color(if err { c(pal::ROSE) } else { c(pal::FAINT) }).into_any_element();
-        let parts = vec![div().min_w_0().truncate().child(label.join(t(", "))).into_any_element()];
-        let body = v_flex().gap_1().children(calls.iter().map(|c| self.render_call(c, cx))).into_any_element();
-        let key = format!("calls-{}", calls[0]["id"].as_str().unwrap_or(""));
-        self.fold_row(key, icon, parts, c(pal::MUTED), pending && !waiting, Some(body), cx)
-    }
-
-    /// 続けて動いた Bot の応答 1 まとまり。途中の発言はそのまま並べ、続けて呼んだツールは 1 行にまとめる。
-    /// ツールを呼ばずに返答して終えたら、その返答だけを出し、ほかは「作業の記録」に畳む
-    fn render_group(&mut self, seqs: &[u64], live: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        enum Seg {
-            Calls(Vec<Value>),
-            Other(AnyElement),
-        }
-        let bot = self.model.selected.clone().unwrap_or_default();
-        let entries: Vec<TimelineEntry> = seqs.iter().filter_map(|s| self.model.entry(*s).cloned()).collect();
-        let answer = entries
-            .last()
-            .filter(|e| !live && e.role == "assistant" && e.payload["tool_calls"].as_array().is_none_or(|a| a.is_empty()))
-            .map(|e| e.payload["text"].as_str().unwrap_or("").trim().to_string())
-            .filter(|t| !t.is_empty());
-        let mut segs: Vec<Seg> = vec![];
-        for (i, e) in entries.iter().enumerate() {
-            if e.role == "user" {
-                // 作業の途中に botness が入れた注記
-                let text = e.payload["text"].as_str().unwrap_or("");
-                segs.push(Seg::Other(self.system_row(format!("sys-{}", e.seq), "botness", note_summary(text), text, cx)));
-                continue;
-            }
-            let thinking = e.payload["thinking"].as_str().unwrap_or("").trim();
-            if !thinking.is_empty() {
-                segs.push(Seg::Other(self.thought_row(e.seq, thinking, cx)));
-            }
-            let text = e.payload["text"].as_str().unwrap_or("").trim();
-            if !text.is_empty() && !(answer.is_some() && i + 1 == entries.len()) {
-                let el = div().py_0p5().text_sm().text_color(c(pal::MUTED)).child(md(format!("md-step-{}", e.seq), text, window, cx));
-                segs.push(Seg::Other(el.into_any_element()));
-            }
-            let calls = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
-            if !calls.is_empty() {
-                match segs.last_mut() {
-                    Some(Seg::Calls(v)) => v.extend(calls),
-                    _ => segs.push(Seg::Calls(calls)),
-                }
-            }
-        }
-        let n_calls: usize = segs.iter().map(|s| if let Seg::Calls(v) = s { v.len() } else { 0 }).sum();
-        let mut items: Vec<AnyElement> = segs
-            .into_iter()
-            .map(|s| match s {
-                Seg::Calls(v) if v.len() == 1 => self.render_call(&v[0], cx),
-                Seg::Calls(v) => self.calls_row(&v, cx),
-                Seg::Other(el) => el,
-            })
-            .collect();
-        if live {
-            // 描画が重くならないように末尾だけ持つ
-            let live_text = self.model.live.get(&bot).cloned().unwrap_or_default();
-            let tail: Vec<&str> = live_text.lines().rev().take(LIVE_KEEP_LINES).collect::<Vec<_>>().into_iter().rev().collect();
-            let caret = div().w(px(7.)).h(px(15.)).flex_none().bg(c(pal::TEXT)).with_animation(
-                "caret",
-                Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 0.9)),
-                |d, t| d.opacity(t),
-            );
-            // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
-            items.push(
-                h_flex().items_end().gap_1().child(div().min_w_0().text_sm().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret).into_any_element(),
-            );
-        }
-        let key = seqs.first().copied().unwrap_or(u64::MAX);
-        let work = (!items.is_empty()).then(|| v_flex().gap_1().children(items).into_any_element());
-        let body = match answer {
-            Some(a) => {
-                let answer = div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &a, window, cx));
-                let log = work.map(|w| {
-                    let icon = ico(IconName::Menu, c(pal::FAINT)).into_any_element();
-                    let label = if n_calls > 0 { tf("Work log ({n} tool calls)", &[("n", &n_calls)]) } else { t("Work log").to_string() };
-                    let parts = vec![div().min_w_0().truncate().child(label).into_any_element()];
-                    self.fold_row(format!("log-{key}"), icon, parts, c(pal::MUTED), false, Some(w), cx)
-                });
-                // 作業の中で見た画像は、記録を畳んでも返答の下に出す
-                let shots: Vec<AnyElement> = seqs
-                    .iter()
-                    .filter_map(|s| self.model.entry(*s))
-                    .flat_map(|e| e.payload["tool_calls"].as_array().cloned().unwrap_or_default())
-                    .filter(|c| c["name"] == "view_image")
-                    .filter_map(|c| self.model.result_for(c["id"].as_str().unwrap_or("")).and_then(|r| r.payload.get("image").cloned()))
-                    .filter_map(|i| decode_image(&i))
-                    .map(|image| img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)).into_any_element())
-                    .collect();
-                v_flex().gap_1().children(log).child(answer).children(shots)
-            }
-            None => v_flex().gap_1().children(work),
-        };
-        Self::turn(seqs.first().and_then(|s| self.model.entry(*s)).map(|e| e.created_at), None::<Div>, body).into_any_element()
-    }
-
-    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let row = match self.rows.get(ix).cloned() {
-            Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
-                Some(e) => self.render_entry(&e, window, cx),
-                None => div().into_any_element(),
-            },
-            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
-            None => div().into_any_element(),
-        };
-        // 検索で今見ている当たりの行は、背景を少し上げる
-        let hit = self.find_open && self.find_hits.get(self.find_cur) == Some(&ix);
-        centered(div().when(hit, |d| d.rounded(px(12.)).bg(c(pal::HOVER))).child(row)).into_any_element()
-    }
-
-    /// 判断待ちの帯（選択中の Bot の項目だけ、入力欄の直上に出す）
-    fn render_decision(&self, ix: usize, i: &BotItemSummary, in_panel: bool, cx: &mut Context<Self>) -> AnyElement {
-        let id = i.item_id.clone();
-        let p = &i.payload_json;
-        let tool = p["tool_name"].as_str().map(String::from);
-        let is_fuse = i.kind == "ask" && tool.is_none() && i.blocks_bot && p["question"].as_str().is_some_and(|q| q.contains("steps"));
-        // 失敗した shared task の知らせ（Approve でやり直す）
-        let failed = i.kind == "ask" && p["failed_task"].is_string();
-        let mono = cx.theme().mono_font_family.clone();
-        let who = self.model.name_of(&i.bot_id);
-        let (lead, main): (String, String) = match i.kind.as_str() {
-            "ask" if failed => (tf("{who}'s shared work failed", &[("who", &who)]), i.title.clone()),
-            "approval" if tool.as_deref() == Some("propose_soul_edit") => {
-                (tf("{who} wants to change its role (SOUL.md)", &[("who", &who)]), p["args"]["reason"].as_str().unwrap_or("").to_string())
-            }
-            "approval" => (tf("{who} wants to run", &[("who", &who)]), tool.clone().unwrap_or_default()),
-            "ask" if is_fuse => (tf("{who} paused after many steps", &[("who", &who)]), p["question"].as_str().unwrap_or("").to_string()),
-            "ask" if i.blocks_bot => (tf("{who} asks and waits", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
-            "ask" => (tf("{who} asks", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
-            "deliverable" => (tf("{who} submitted work for review", &[("who", &who)]), i.title.clone()),
-            "gate" => (tf("{who}'s workflow is waiting for your approval", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
-            "secret" => (tf("{who} asks for a secret", &[("who", &who)]), p["name"].as_str().unwrap_or("").to_string()),
-            "guest" => (tf("Guest {guest} wants to send this to {who}", &[("guest", &p["guest"].as_str().unwrap_or("")), ("who", &who)]), p["text"].as_str().unwrap_or("").to_string()),
-            _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
-        };
-        let detail: Option<String> = match i.kind.as_str() {
-            "approval" => p.get("args").filter(|a| a.as_object().is_some_and(|o| !o.is_empty())).map(|a| {
-                let s = serde_json::to_string_pretty(a).unwrap_or_default();
-                s.lines().take(8).collect::<Vec<_>>().join("\n")
-            }),
-            "deliverable" => p["summary"].as_str().map(String::from),
-            "suggestion" => p["body"].as_str().map(String::from),
-            "secret" => p["reason"].as_str().map(String::from),
-            "ask" if failed => p["question"].as_str().map(String::from),
-            _ => None,
-        };
-        let editing = matches!(&self.action, Some(Action::Reply(x) | Action::Deny(x) | Action::Edit(x)) if *x == id);
-        let decide = |d: ItemDecision| {
-            let id = id.clone();
-            cx.listener(move |this, _, _, cx| this.resolve(id.clone(), d.clone(), cx))
-        };
-        let act = |mk: fn(String) -> Action, prefill: String| {
-            let id = id.clone();
-            cx.listener(move |this, _, window, cx| this.start_action(mk(id.clone()), prefill.clone(), window, cx))
-        };
-        let k = |s: &str| SharedString::from(format!("{s}-{ix}"));
-        // 質問の選択肢。multiple ならチェックボックス、そうでなければラジオボタン。選ぶと自由回答の欄も開く
-        let multiple = p["multiple"].as_bool().unwrap_or(false);
-        let picked = self.picked.get(&id).cloned().unwrap_or_default();
-        let options: Vec<AnyElement> = (i.kind == "ask" && !failed && !is_fuse)
-            .then(|| p["options"].as_array())
-            .flatten()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .enumerate()
-            .map(|(n, label)| {
-                let oid = id.clone();
-                let click = cx.listener(move |this, _, window, cx| {
-                    let sel = this.picked.entry(oid.clone()).or_default();
-                    match sel.iter().position(|x| *x == n) {
-                        Some(at) if multiple => _ = sel.remove(at),
-                        _ if multiple => sel.push(n),
-                        _ => *sel = vec![n],
-                    }
-                    if !matches!(&this.action, Some(Action::Reply(x)) if *x == oid) {
-                        this.start_action(Action::Reply(oid.clone()), String::new(), window, cx);
-                    }
-                    cx.notify();
-                });
-                let (eid, on) = (k(&format!("opt{n}")), picked.contains(&n));
-                // 選択肢は枠のない行。選んだ行は印を琥珀色にし、行の背景を少し上げる
-                let mark = div()
-                    .size(px(16.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .border_1()
-                    .border_color(c(if on { pal::AMBER } else { pal::MUTED }))
-                    .when(on, |d| d.bg(c(pal::AMBER)))
-                    .when(!multiple, |d| d.rounded_full())
-                    .when(multiple, |d| d.rounded(px(4.)))
-                    .when(on && multiple, |d| d.child(Icon::new(IconName::Check).size_3().text_color(c(pal::BG))))
-                    .when(on && !multiple, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::BG))));
-                h_flex()
-                    .id(eid)
-                    .gap_2p5()
-                    .px_3()
-                    // 印を題の左端に揃え、押せる範囲（背景）だけ左右にはみ出させる
-                    .mx(px(-12.))
-                    .h(px(32.))
-                    .items_center()
-                    .rounded(px(8.))
-                    .when(on, |d| d.bg(c(pal::SURFACE)))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::HOVER)))
-                    .text_sm()
-                    .text_color(c(pal::TEXT))
-                    .child(mark)
-                    .child(label.to_string())
-                    .on_click(click)
-                    .into_any_element()
-            })
-            .collect();
-        let mut actions = h_flex().gap_1().flex_wrap().justify_end();
-        match i.kind.as_str() {
-            "approval" => {
-                let args = p.get("args").map(|a| serde_json::to_string_pretty(a).unwrap_or_default()).unwrap_or_default();
-                actions = actions
-                    .child(button(k("approve"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
-                    .child(button(k("edit"), t("Edit arguments"), Kind::Quiet).on_click(act(Action::Edit, args)))
-                    .child(button(k("deny"), t("Deny"), Kind::Danger).on_click(act(Action::Deny, String::new())));
-            }
-            "ask" if failed => actions = actions.child(button(k("retry"), t("Retry"), Kind::Primary).on_click(decide(ItemDecision::Approve))),
-            "ask" if is_fuse => {
-                actions = actions
-                    .child(button(k("continue"), t("Continue"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
-                    .child(button(k("reply"), t("Give new instructions"), Kind::Quiet).on_click(act(Action::Reply, String::new())))
-                    .child(button(k("stop"), t("Stop here"), Kind::Danger).on_click(decide(ItemDecision::Deny { reason: None })));
-            }
-            // 質問は自由回答の欄をいつも出すので、返信のボタンは要らない
-            "ask" => {}
-            // 秘密は伏せ字の欄にだけ入れる（返信の欄を下に出す）
-            "secret" => {}
-            "gate" => {
-                actions = actions
-                    .child(button(k("pass"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
-                    .child(button(k("stop"), t("Stop here"), Kind::Danger).on_click(decide(ItemDecision::Deny { reason: None })));
-            }
-            "guest" => actions = actions.child(button(k("pass"), t("Pass to the bot"), Kind::Primary).on_click(decide(ItemDecision::Approve))),
-            "deliverable" => {
-                actions = actions.child(button(k("accept"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)));
-                if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
-                    let (rid, title, diff) = (id.clone(), i.title.clone(), diff.to_string());
-                    actions = actions.child(button(k("review"), t("Review changes"), Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
-                        this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![] });
-                        this.action = None;
-                        cx.notify();
-                    })));
-                }
-                actions = actions.child(button(k("reply"), t("Reply"), Kind::Quiet).on_click(act(Action::Reply, String::new())));
-            }
-            _ => {
-                actions = actions
-                    .child(button(k("accept"), t("Go ahead"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
-                    .child(button(k("reply"), t("Reply"), Kind::Quiet).on_click(act(Action::Reply, String::new())))
-            }
-        }
-        actions = actions.child(button(k("dismiss"), t("Dismiss"), Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
-
-        let card = v_flex()
-            // 入力欄の中では、入力の上の区切られた段として出す
-            .when(in_panel, |d| d.mx_3().mb_2().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
-            .when(!in_panel, |d| d.border_b_1().border_color(c(pal::LINE)))
-            .p_4()
-            .gap_2()
-            .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
-            .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
-            .when_some(detail, |d, text| {
-                let is_code = i.kind == "approval";
-                d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
-            })
-            .when(!options.is_empty(), |d| d.child(v_flex().gap_0p5().children(options)))
-            // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
-            .when((i.kind == "ask" && !failed && !is_fuse || i.kind == "secret") && !editing, |d| {
-                d.child(
-                    div()
-                        .id(k("reply"))
-                        .px_3()
-                        .h(px(34.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(c(pal::LINE))
-                        .bg(c(pal::BG))
-                        .text_sm()
-                        .text_color(c(pal::FAINT))
-                        .cursor_text()
-                        .child(t("Write a reply"))
-                        .on_click(act(Action::Reply, String::new())),
-                )
-            })
-            .when(editing, |d| {
-                let label = match &self.action {
-                    Some(Action::Deny(_)) => t("Deny"),
-                    Some(Action::Edit(_)) => t("Approve with these arguments"),
-                    _ => t("Send reply"),
-                };
-                // 入力欄は選択肢の行と同じ枠で 1 行使い、ボタンは普段のボタンと同じ位置に置く
-                d.child(
-                    div()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(c(pal::LINE))
-                        .bg(c(pal::BG))
-                        .text_sm()
-                        .child(Input::new(&self.action_input).appearance(false)),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .justify_end()
-                        .child(button(k("submit"), label, Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))))
-                        .child(button(k("cancel"), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                            this.action = None;
-                            cx.notify();
-                        }))),
-                )
-            })
-            .when(!editing, |d| d.child(actions))
-            .into_any_element();
-        // 現れるときは高さを伸ばしながら（上の会話もそれに合わせて押し上がる）
-        self.grow(SharedString::from(format!("card-{id}-{in_panel}")), &format!("card-{id}-{in_panel}"), card)
-    }
-
-    /// 最初の設定画面で、選んだプロバイダのモデル一覧を daemon に頼む。API キー（custom は URL も）が無ければ頼まない
-    fn fetch_models(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let s = &mut self.setup;
-        let key = s.key.read(cx).value().trim().to_string();
-        let url = s.url.read(cx).value().trim().to_string();
-        let custom = s.provider == "custom";
-        let what = format!("{}\n{}\n{key}", s.provider, if custom { url.as_str() } else { "" });
-        if s.models_req.as_ref().is_some_and(|(_, w)| *w == what) {
-            return; // 同じ条件で頼んだばかり
-        }
-        s.models = None;
-        s.models_sub = None;
-        s.models_note = None;
-        s.models_req = None;
-        if key.is_empty() || (custom && url.is_empty()) {
-            cx.notify();
-            return;
-        }
-        let id = request_id();
-        let msg = TuiToDaemon::ListModels { request_id: id.clone(), provider: s.provider.into(), base_url: Some(url).filter(|_| custom), api_key: key };
-        s.models_req = Some((id, what));
-        s.models_note = Some(t("Loading models…").into());
-        self.send(msg);
-        cx.notify();
-    }
-
-    /// API キーや URL の欄が変わったら、打つのが 0.6 秒止まってからモデル一覧を頼む
-    fn typed_setup(&mut self, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(ev, InputEvent::Change) {
-            return;
-        }
-        self.setup.typed += 1;
-        let n = self.setup.typed;
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(600)).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.setup.typed == n {
-                    this.fetch_models(window, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// 取れたモデル一覧を選択式の欄にする。今の Model の値が一覧にあれば、それを選んでおく
-    fn show_models(&mut self, models: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.setup.models_note = None;
-        if models.is_empty() {
-            self.setup.models_note = Some(t("The provider returned no models. Type the model id.").into());
-            return;
-        }
-        let cur = self.setup.model.read(cx).value().to_string();
-        let ix = models.iter().position(|m| *m == cur);
-        let sel = cx.new(|cx| SelectState::new(SearchableVec::new(models), ix.map(|i| gpui_component::IndexPath::default().row(i)), window, cx).searchable(true));
-        self.setup.models_sub = Some(cx.subscribe_in(&sel, window, |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
-            let SelectEvent::Confirm(Some(v)) = ev else { return };
-            this.setup.model.update(cx, |m, cx| m.set_value(v.clone(), window, cx));
-        }));
-        self.setup.models = Some(sel);
-    }
-
-    /// 画面の言語を変えて覚える。作ってある入力欄の placeholder も付け直す
-    fn set_language(&mut self, l: crate::i18n::Lang, window: &mut Window, cx: &mut Context<Self>) {
-        crate::i18n::save(l);
-        // 次の描画で、メッセージ欄の placeholder を付け直させる
-        self.placeholder_for = Some(String::new());
-        self.summary_input.update(cx, |s, cx| s.set_placeholder(t("What should change overall? (optional)"), window, cx));
-        for (f, input) in settings::fields().zip(&self.form_inputs) {
-            input.update(cx, |s, cx| s.set_placeholder(t(f.hint), window, cx));
-        }
-        cx.notify();
-    }
-
-    /// 空のまま Enter で入力をやめる。id の検査は daemon に任せる
-    fn create_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.new_bot_input.read(cx).value().trim().to_string();
-        self.adding_bot = false;
-        self.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
-        if !id.is_empty() {
-            self.send(TuiToDaemon::CreateBot { bot_id: id.clone() });
-            self.creating = Some(id);
-        }
-        cx.notify();
-    }
-
-    fn open_settings(&mut self, bot: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.fill_settings(String::new(), window, cx);
-        self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
-        self.settings = Some(bot);
-        self.settings_raw = false;
-        self.saving = false;
-        self.review = None;
-        self.action = None;
-        cx.notify();
-    }
-
-    /// 読んだ bot.toml をフォームと TOML 欄の両方に入れる。フォームで読めない内容なら TOML 欄で開く
-    fn fill_settings(&mut self, toml: String, window: &mut Window, cx: &mut Context<Self>) {
-        match toml.parse::<toml_edit::DocumentMut>() {
-            Ok(doc) => {
-                for (i, f) in settings::fields().enumerate() {
-                    let v = settings::read(&doc, f);
-                    match f.kind {
-                        settings::Kind::Choice(_) => self.form_vals[i] = v,
-                        _ => self.form_inputs[i].update(cx, |s, cx| s.set_value(v, window, cx)),
-                    }
-                }
-            }
-            Err(_) => self.settings_raw = true,
-        }
-        self.settings_input.update(cx, |s, cx| s.set_value(toml.clone(), window, cx));
-        self.settings_src = toml;
-    }
-
-    /// 今の画面の内容から作った bot.toml
-    fn settings_toml(&self, cx: &App) -> Result<String, String> {
-        if self.settings_raw {
-            return Ok(self.settings_input.read(cx).value().to_string());
-        }
-        let values: Vec<(&'static settings::Field, String)> = settings::fields()
-            .enumerate()
-            .map(|(i, f)| {
-                let v = match f.kind {
-                    settings::Kind::Choice(_) => self.form_vals[i].clone(),
-                    _ => self.form_inputs[i].read(cx).value().to_string(),
-                };
-                (f, v)
-            })
-            .collect();
-        settings::apply(&self.settings_src, &values)
-    }
-
-    fn toggle_settings_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.settings_toml(cx) {
-            Ok(toml) if self.settings_raw => {
-                if let Err(e) = toml.parse::<toml_edit::DocumentMut>() {
-                    self.model.set_status(tf("Fix the TOML before going back to the form: {e}", &[("e", &e)]));
-                } else {
-                    self.settings_raw = false;
-                    self.fill_settings(toml, window, cx);
-                }
-            }
-            Ok(toml) => {
-                self.settings_input.update(cx, |s, cx| s.set_value(toml.clone(), window, cx));
-                self.settings_src = toml;
-                self.settings_raw = true;
-            }
-            Err(e) => self.model.set_status(e),
-        }
-        cx.notify();
-    }
-
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(bot) = self.settings.clone() else { return };
-        match self.settings_toml(cx) {
-            Ok(toml) => {
-                self.send(TuiToDaemon::SaveBotConfig { bot_id: bot, toml });
-                self.saving = true;
-            }
-            Err(e) => self.model.set_status(e),
-        }
-        cx.notify();
-    }
-
-    fn render_form(&self, cx: &mut Context<Self>) -> Div {
-        let mut i = 0;
-        let mut col = v_flex().gap_6().pb_6();
-        for (title, fields) in settings::SECTIONS {
-            let mut sec = v_flex().gap_3().child(div().text_xs().text_color(c(pal::FAINT)).child(t(title)));
-            for f in fields.iter() {
-                let ix = i;
-                i += 1;
-                let control: AnyElement = match f.kind {
-                    settings::Kind::Choice(opts) => h_flex()
-                        .gap_1()
-                        .children(opts.iter().enumerate().map(|(oi, o)| {
-                            let on = self.form_vals[ix] == *o;
-                            let o = o.to_string();
-                            button(SharedString::from(format!("form-choice-{ix}-{oi}")), o.clone(), Kind::Quiet)
-                                .when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.form_vals[ix] = o.clone();
-                                    cx.notify();
-                                }))
-                        }))
-                        .into_any_element(),
-                    _ => Input::new(&self.form_inputs[ix]).into_any_element(),
-                };
-                sec = sec.child(
-                    h_flex()
-                        .gap_6()
-                        .items_start()
-                        .child(
-                            v_flex()
-                                .w(px(220.))
-                                .flex_none()
-                                .gap_0p5()
-                                .child(div().text_sm().child(t(f.label)))
-                                .when(matches!(f.kind, settings::Kind::Choice(_)), |d| {
-                                    d.child(div().text_xs().text_color(c(pal::FAINT)).child(t(f.hint)))
-                                }),
-                        )
-                        .child(div().flex_1().min_w_0().child(control)),
-                );
-            }
-            col = col.child(sec);
-        }
-        col.child(div().text_xs().text_color(c(pal::FAINT)).child(t("Anything not shown here: use Edit as TOML. Scheduled routines are files in routines/ next to bot.toml.")))
-    }
-
-    /// bot.toml をフォームか TOML のまま編集する。保存すると daemon が読み直し、読めなければ元に戻す
-    fn render_settings(&self, bot: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
-        let body: AnyElement = if self.settings_raw {
-            div().size_full().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()).into_any_element()
-        } else {
-            div().size_full().child(self.render_form(cx).overflow_y_scrollbar()).into_any_element()
-        };
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .px_8()
-                    .pt(px(SIDE_TOP))
-                    .pb_4()
-                    .gap_4()
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(format!("{} settings", self.model.name_of(bot))))
-                            .child(div().text_sm().text_color(c(pal::MUTED)).child(tf("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", &[("bot", &bot)]))),
-                    )
-                    .child(button("close-settings", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                        this.settings = None;
-                        this.saving = false;
-                        cx.notify();
-                    }))),
-            )
-            .child(div().flex_1().min_h_0().px_8().pb_4().child(body))
-            .child(
-                h_flex()
-                    .px_8()
-                    .py_4()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(c(pal::LINE))
-                    .child(
-                        button("settings-mode", if self.settings_raw { t("Back to the form") } else { t("Edit as TOML") }, Kind::Quiet)
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings_raw(window, cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button("save-settings", if self.saving { t("Saving…") } else { t("Save and reload") }, Kind::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
-                    ),
-            )
-    }
-
-    fn render_review(&self, r: &Review, cx: &mut Context<Self>) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
-        let current = match &self.action {
-            Some(Action::Comment { path, line }) => Some((path.clone(), *line)),
-            _ => None,
-        };
-        let lines =
-            r.lines.iter().enumerate().map(|(ix, l)| {
-                let add = l.text.starts_with('+') && !l.text.starts_with("+++");
-                let del = l.text.starts_with('-') && !l.text.starts_with("---");
-                let meta = l.text.starts_with("@@") || l.text.starts_with("+++") || l.text.starts_with("---") || l.text.starts_with("diff ");
-                let target = l.target.clone();
-                let note = target.as_ref().and_then(|(p, n)| r.comments.iter().find(|c| &c.path == p && c.line == *n)).map(|c| c.comment.clone());
-                let editing_here = target.is_some() && target == current;
-                let gutter = match &target {
-                    Some((_, n)) if !meta && !del => n.to_string(),
-                    _ => String::new(),
-                };
-                v_flex()
-                    .child(
-                        h_flex()
-                            .id(("diff", ix))
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .line_height(relative(1.8))
-                            .when(add, |d| d.bg(c(pal::ADD_BG)))
-                            .when(del, |d| d.bg(c(pal::DEL_BG)))
-                            .when(meta, |d| d.text_color(c(pal::FAINT)))
-                            .when(!meta, |d| d.text_color(c(pal::TEXT)))
-                            .child(div().w(px(44.)).flex_none().pr_3().text_right().text_color(c(pal::FAINT)).child(gutter))
-                            .child(div().flex_1().min_w_0().pr_3().child(l.text.clone()))
-                            .when_some(target.clone(), |d, (path, line)| {
-                                let prefill = note.clone().unwrap_or_default();
-                                d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_action(Action::Comment { path: path.clone(), line }, prefill.clone(), window, cx)
-                                }))
-                            }),
-                    )
-                    .when_some(note.filter(|_| !editing_here), |d, n| {
-                        d.child(div().ml(px(44.)).my_1().px_3().py_1p5().border_l_2().border_color(c(pal::AMBER)).bg(c(pal::AMBER_BG)).text_sm().child(n))
-                    })
-                    .when(editing_here, |d| {
-                        d.child(h_flex().ml(px(44.)).my_1p5().mr_3().gap_2().child(div().flex_1().child(Input::new(&self.action_input))).child(
-                            button("comment-save", t("Save comment"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))),
-                        ))
-                    })
-            });
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .px_8()
-                    .pt(px(SIDE_TOP))
-                    .pb_4()
-                    .gap_4()
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(r.title.clone()))
-                            .child(div().text_sm().text_color(c(pal::MUTED)).child(match r.comments.len() {
-                                0 => t("Click a line to leave a comment.").to_string(),
-                                1 => "1 comment".to_string(),
-                                n => format!("{n} comments"),
-                            })),
-                    )
-                    .child(button("close-review", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                        this.review = None;
-                        this.action = None;
-                        cx.notify();
-                    }))),
-            )
-            .child(div().flex_1().min_h_0().child(
-                v_flex().px_8().pb_4().child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
-            ))
-            .child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
-                button("request-changes", t("Request changes"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
-            ))
-    }
 }
 
 impl Render for BotnessApp {
@@ -4159,6 +1643,8 @@ impl Render for BotnessApp {
                 let input_row = h_flex()
                     .relative()
                     .when_some(self.render_mention(cx), |d, pop| d.child(pop))
+                    .when_some(self.render_slash(cx), |d, pop| d.child(pop))
+                    .when_some(self.render_model_picker(cx), |d, pop| d.child(pop))
                     // 候補を出している間は Tab / Enter / ↑↓ / Esc を入力欄より先に受け取る
                     .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                         if this.mention.is_some() {
@@ -4170,11 +1656,17 @@ impl Render for BotnessApp {
                         if this.mention.is_some() {
                             this.accept_mention(None, window, cx);
                             cx.stop_propagation();
+                        } else if !this.slash.is_empty() {
+                            this.accept_slash(None, window, cx);
+                            cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                         if this.mention.is_some() {
                             this.move_mention(-1, cx);
+                            cx.stop_propagation();
+                        } else if !this.slash.is_empty() {
+                            this.move_slash(-1, cx);
                             cx.stop_propagation();
                         }
                     }))
@@ -4182,10 +1674,21 @@ impl Render for BotnessApp {
                         if this.mention.is_some() {
                             this.move_mention(1, cx);
                             cx.stop_propagation();
+                        } else if !this.slash.is_empty() {
+                            this.move_slash(1, cx);
+                            cx.stop_propagation();
                         }
                     }))
                     .capture_action(cx.listener(|this, _: &Escape, _, cx| {
                         if this.mention.take().is_some() {
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if !this.slash.is_empty() {
+                            this.slash.clear();
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.model_picker_open {
+                            this.model_picker_open = false;
                             cx.notify();
                             cx.stop_propagation();
                         }
@@ -4276,7 +1779,7 @@ impl Render for BotnessApp {
                             .children(self.render_activity().map(centered))
                             .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
                             .when(sel.is_some(), |d| {
-                                d.child(centered(v_flex().pr_8().pl(px(32. + GUTTER)).pb_3().pt_1().gap_1p5().child(composer).children(self.render_info_row())))
+                                d.child(centered(v_flex().pr_8().pl(px(32. + GUTTER)).pb_3().pt_1().gap_1p5().child(composer).children(self.render_info_row(cx))))
                             }),
                     )
                     .children(term)
@@ -4323,7 +1826,13 @@ impl Render for BotnessApp {
                         .into_any_element()
                 });
                 side_w = if side.is_some() { panel_w } else { 0. };
-                h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(convo)).children(side).into_any_element()
+                let split_pane = self.render_split_pane(window, cx);
+                h_flex()
+                    .size_full()
+                    .child(div().flex_1().min_w_0().h_full().child(convo))
+                    .children(split_pane)
+                    .children(side)
+                    .into_any_element()
             }
         };
         // 画面を切り替えたら、新しい中身を浮かび上がらせる
@@ -4400,135 +1909,6 @@ impl Render for BotnessApp {
             .on_action(cx.listener(|this, _: &crate::keys::ToggleWorkspace, _, cx| this.toggle_ws(cx)))
             .on_action(cx.listener(|this, _: &crate::keys::NextBot, window, cx| this.step_bot(1, window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::PrevBot, window, cx| this.step_bot(-1, window, cx)))
-    }
-}
-
-impl BotnessApp {
-    /// サイドバーの並びで次（1）か前（-1）の Bot を開く
-    fn step_bot(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.model.bots.len() as isize;
-        if n == 0 {
-            return;
-        }
-        let cur = self.model.selected.as_ref().and_then(|s| self.model.bots.iter().position(|b| &b.bot_id == s)).map_or(-1, |i| i as isize);
-        let next = (cur + dir).rem_euclid(n) as usize;
-        let id = self.model.bots[next].bot_id.clone();
-        self.select_bot(id, window, cx);
-    }
-
-    /// コマンドパレット。画面の上の中央に重ね、打った語で絞った項目を並べる。↑↓ で選び、Enter で実行、Esc か外を押すと閉じる
-    fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
-        let entries = self.palette_entries(cx);
-        let sel = self.palette_sel.min(entries.len().saturating_sub(1));
-        let rows = entries.iter().take(14).enumerate().map(|(ix, (label, hint, _))| {
-            h_flex()
-                .id(("palette", ix))
-                .h(px(32.))
-                .px(px(10.))
-                .gap(px(10.))
-                .rounded(px(8.))
-                .items_center()
-                .text_size(px(13.))
-                .cursor_pointer()
-                .when(ix == sel, |d| d.bg(c(pal::LINE)))
-                .hover(|s| s.bg(c(pal::LINE)))
-                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(hint.clone()))
-                .on_click(cx.listener(move |this, _, window, cx| this.run_palette(Some(ix), window, cx)))
-        });
-        let n = entries.len().min(14);
-        deferred(
-            div()
-                .absolute()
-                .size_full()
-                .top_0()
-                .left_0()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(96.))
-                .child(
-                    v_flex()
-                        .id("palette")
-                        .occlude()
-                        .w(px(560.))
-                        .max_h(px(520.))
-                        .rounded(px(16.))
-                        .bg(c(pal::SIDEBAR))
-                        .border_1()
-                        .border_color(gpui::white().opacity(0.10))
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
-                            this.palette_sel = this.palette_sel.checked_sub(1).unwrap_or(n.saturating_sub(1));
-                            cx.notify();
-                            cx.stop_propagation();
-                        }))
-                        .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
-                            this.palette_sel = if this.palette_sel + 1 >= n { 0 } else { this.palette_sel + 1 };
-                            cx.notify();
-                            cx.stop_propagation();
-                        }))
-                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                            this.close_palette(window, cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
-                        .child(div().px_4().py_2p5().border_b_1().border_color(c(pal::LINE)).child(Input::new(&self.palette_input).appearance(false)))
-                        .child(v_flex().p_1p5().children(rows)),
-                ),
-        )
-        .with_priority(3)
-        .into_any_element()
-    }
-
-    /// 会話の中の検索の帯。見出しの下に出し、当たりの数と今の位置、前後へ動くボタン
-    fn render_find(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.find_open {
-            return None;
-        }
-        let n = self.find_hits.len();
-        let pos = if n == 0 { "0/0".to_string() } else { format!("{}/{}", n - self.find_cur, n) };
-        let step = |key: &'static str, icon: IconName, dir: isize| {
-            div()
-                .id(key)
-                .size(px(24.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_color(c(pal::MUTED))
-                .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
-                .child(Icon::new(icon).size_4())
-                .on_click(cx.listener(move |this, _, _, cx| this.find_step(dir, cx)))
-        };
-        Some(
-            centered(
-                h_flex()
-                    .mx_8()
-                    .mb_1()
-                    .px_3()
-                    .h(px(36.))
-                    .gap_2()
-                    .items_center()
-                    .rounded(px(10.))
-                    .bg(c(pal::SIDEBAR))
-                    .border_1()
-                    .border_color(c(pal::LINE))
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        this.close_find(window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(Icon::new(IconName::Search).size_4().text_color(c(pal::FAINT)))
-                    .child(div().flex_1().child(Input::new(&self.find_input).appearance(false)))
-                    .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(pos))
-                    .child(step("find-prev", IconName::ChevronUp, 1))
-                    .child(step("find-next", IconName::ChevronDown, -1))
-                    .child(step("find-close", IconName::Close, 0).on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))),
-            )
-            .into_any_element(),
-        )
     }
 }
 

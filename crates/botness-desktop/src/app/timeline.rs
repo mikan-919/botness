@@ -1,0 +1,865 @@
+use super::*;
+
+impl BotnessApp {
+    pub(super) fn render_call(&self, call: &Value, cx: &mut Context<Self>) -> AnyElement {
+        let id = call["id"].as_str().unwrap_or("").to_string();
+        let name = call["name"].as_str().unwrap_or("").to_string();
+        let args = match &call["arguments"] {
+            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::String(s.clone())),
+            v => v.clone(),
+        };
+        let mono = cx.theme().mono_font_family.clone();
+        let result = self.model.result_for(&id).cloned();
+        let waiting = self.model.selected_bot().is_some_and(|b| b.status == BotStatus::WaitingItem);
+        let err = result.as_ref().is_some_and(|r| r.payload["is_error"].as_bool() == Some(true));
+        let icon = ico(tool_icon(&name), if err { c(pal::ROSE) } else { c(pal::FAINT) }).into_any_element();
+        // 複数行のコマンドでも 1 行に収める
+        let what = key_arg(&args);
+        let what = match what.split_once('\n') {
+            Some((first, _)) => format!("{first} …"),
+            None => what,
+        };
+        let mut parts = vec![div().flex_none().child(call_verb(&name)).into_any_element()];
+        if !what.is_empty() {
+            parts.push(div().min_w_0().truncate().child(what).into_any_element());
+        }
+        let pending = result.is_none();
+        if pending && waiting {
+            parts.push(div().flex_none().text_color(c(pal::AMBER)).child(format!("· {}", t("Waiting on you"))).into_any_element());
+        }
+        let color = if err { c(pal::ROSE) } else { c(pal::MUTED) };
+        let body: Option<AnyElement> = result.map(|r| match superseded_reason(&r) {
+            Some(reason) => div().text_xs().italic().text_color(c(pal::FAINT)).child(cleared_reason(&reason)).into_any_element(),
+            None => {
+                let content = r.payload["content"].as_str().unwrap_or("").trim_end();
+                // 巨大な出力で描画が重くならないように行数を抑える
+                let lines: Vec<&str> = content.lines().collect();
+                let mut text = lines[..lines.len().min(OUTPUT_LINES)].join("\n");
+                if lines.len() > OUTPUT_LINES {
+                    text.push_str(&format!("\n{}", tf("… {n} more lines", &[("n", &(lines.len() - OUTPUT_LINES))])));
+                }
+                div()
+                    .pl_3()
+                    .border_l_1()
+                    .border_color(if err { c(pal::ROSE) } else { c(pal::LINE) })
+                    .font_family(mono)
+                    .text_xs()
+                    .line_height(relative(1.55))
+                    .text_color(if err { c(pal::ROSE) } else { c(pal::MUTED) })
+                    .child(if text.is_empty() { "(no output)".to_string() } else { text })
+                    .into_any_element()
+            }
+        });
+        let row = self.fold_row(id.clone(), icon, parts, color, pending && !waiting, body, cx);
+        // view_image の結果は、人にも画像をそのまま見せる（Bot が描いた図など）
+        match self.model.result_for(&id).and_then(|r| r.payload.get("image").cloned()).and_then(|i| decode_image(&i)) {
+            Some(image) => v_flex().gap_1().child(row).child(div().pl(px(26.)).child(img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)))).into_any_element(),
+            None => row,
+        }
+    }
+
+    pub(super) fn render_entry(&self, e: &TimelineEntry, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match e.role.as_str() {
+            "user" => {
+                let text = e.payload["text"].as_str().unwrap_or("").to_string();
+                if e.payload.get("after_seq").is_some() {
+                    // 要約: 区切り線の上に小さく。クリックで中身を開く
+                    let summary = text.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
+                    let key = format!("summary-{}", e.seq);
+                    let open = self.expanded.contains(&key);
+                    return v_flex()
+                        .px_8()
+                        .py_3()
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(key.clone()))
+                                .gap_3()
+                                .cursor_pointer()
+                                .child(div().flex_1().h(px(1.)).bg(c(pal::LINE)))
+                                .child(div().text_xs().text_color(c(pal::FAINT)).hover(|s| s.text_color(c(pal::TEXT))).child(if open {
+                                    t("Hide summary")
+                                } else {
+                                    t("Earlier turns were summarized")
+                                }))
+                                .child(div().flex_1().h(px(1.)).bg(c(pal::LINE)))
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
+                        )
+                        .when(open, |d| d.child(div().pt_3().pl(px(44.)).text_sm().text_color(c(pal::MUTED)).child(summary)))
+                        .into_any_element();
+                }
+                let source = e.payload["source"].as_str().unwrap_or("user");
+                // 前に付いた共有コンテキストの更新は、発言と分けて畳んだ 1 行にする
+                let (ctx, body) = split_context(&text, e.payload["context_len"].as_u64());
+                let ctx_row = ctx.map(|c| {
+                    let n = c.lines().filter(|l| l.strip_prefix('#').is_some_and(|r| r.starts_with(|ch: char| ch.is_ascii_digit()) && r.contains(" @"))).count();
+                    self.system_row(format!("ctx-{}", e.seq), t("Shared context"), &tf("{n} update(s) from other bots", &[("n", &n)]), &c, cx)
+                });
+                if source == "answer" {
+                    // async の質問への答え: 問いを小さく、答えを吹き出しで
+                    let (q, a) = split_answer(&body);
+                    // 人の答えなので、人の発言と同じ右寄せの吹き出し。上に何への答えかを小さく
+                    let head = if q.is_empty() { source_label(source).to_string() } else { format!("{} · {q}", source_label(source)) };
+                    let col = v_flex()
+                        .w_full()
+                        .items_end()
+                        .gap_1()
+                        .child(div().max_w(relative(0.8)).truncate().text_xs().text_color(c(pal::FAINT)).child(head))
+                        .child(div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-ans-{}", e.seq), a, window, cx)));
+                    return Self::turn(Some(e.created_at), None::<Div>, v_flex().gap_2().children(ctx_row).child(col)).into_any_element();
+                }
+                if matches!(source, "user" | "deliverable_changes") {
+                    // 人の発言は右寄せの吹き出し（見出しは付けない）
+                    let bubble = (!body.trim().is_empty()).then(|| {
+                        h_flex().w_full().justify_end().child(
+                            div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx)),
+                        )
+                    });
+                    let who = (source != "user").then(|| div().text_xs().text_color(c(pal::MUTED)).child(source_label(source)));
+                    return Self::turn(Some(e.created_at), who, v_flex().gap_2().children(ctx_row).children(bubble)).into_any_element();
+                }
+                // Bot への依頼や botness の注記は、小さく畳んだ 1 行にする（開くと全文）
+                let preview = if source == "system" {
+                    note_summary(&body).to_string()
+                } else {
+                    body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
+                };
+                let main = self.system_row(format!("sys-{}", e.seq), source_label(source), &preview, &body, cx);
+                Self::compact(Some(e.created_at), v_flex().children(ctx_row).child(main)).into_any_element()
+            }
+            _ => div().into_any_element(),
+        }
+    }
+
+    /// 番号の列だけ揃えた、見出しの無い詰めた行
+    pub(super) fn compact(at: Option<i64>, body: impl IntoElement) -> Div {
+        h_flex()
+            .items_start()
+            .px_8()
+            .py_1()
+            .gap_3()
+            .child(
+                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
+            )
+            .child(div().flex_1().min_w_0().child(body))
+    }
+
+    /// Bot や人ではない文（botness の注記、shared task の依頼、共有コンテキスト）を畳んだ 1 行
+    pub(super) fn system_row(&self, key: String, kind: &str, preview: &str, full: &str, cx: &mut Context<Self>) -> AnyElement {
+        let icon = ico(IconName::Info, c(pal::FAINT)).into_any_element();
+        let parts = vec![
+            div().flex_none().text_xs().child(kind.to_string()).into_any_element(),
+            div().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(preview.trim_start_matches("[botness] ").to_string()).into_any_element(),
+        ];
+        let body = div().text_xs().line_height(relative(1.55)).text_color(c(pal::MUTED)).child(full.trim().to_string()).into_any_element();
+        self.fold_row(key, icon, parts, c(pal::MUTED), false, Some(body), cx)
+    }
+
+    /// 思考 1 つを畳んだ 1 行（開くと全文）
+    pub(super) fn thought_row(&self, seq: u64, thinking: &str, cx: &mut Context<Self>) -> AnyElement {
+        let icon = ico(Ico::Brain, c(pal::FAINT)).into_any_element();
+        let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.to_string()).into_any_element();
+        // 何を考えたかの書き出しを薄く添える
+        let first = thinking.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        let parts = vec![
+            div().flex_none().child(t("Thought")).into_any_element(),
+            div().min_w_0().truncate().text_color(c(pal::FAINT)).child(first).into_any_element(),
+        ];
+        self.fold_row(format!("think-{seq}"), icon, parts, c(pal::MUTED), false, Some(body), cx)
+    }
+
+    /// 続けて呼んだツールをまとめた 1 行（「3 個のコマンドを実行しました」）。開くと 1 つずつの行が並ぶ
+    pub(super) fn calls_row(&self, calls: &[Value], cx: &mut Context<Self>) -> AnyElement {
+        let name = |c: &Value| c["name"].as_str().unwrap_or("").to_string();
+        let (mut ran, mut changed) = (0, 0);
+        for c in calls {
+            match name(c).as_str() {
+                "bash" => ran += 1,
+                "fs_edit" | "fs_write" | "apply" => changed += 1,
+                _ => {}
+            }
+        }
+        let other = calls.len() - ran - changed;
+        let mut label = vec![];
+        if ran > 0 {
+            label.push(tf("Ran {n} command(s)", &[("n", &ran)]));
+        }
+        if changed > 0 {
+            label.push(tf("Changed {n} file(s)", &[("n", &changed)]));
+        }
+        if other > 0 {
+            label.push(tf("{n} other action(s)", &[("n", &other)]));
+        }
+        let results: Vec<Option<&TimelineEntry>> = calls.iter().map(|c| self.model.result_for(c["id"].as_str().unwrap_or(""))).collect();
+        let pending = results.iter().any(Option::is_none);
+        let err = results.iter().flatten().any(|r| r.payload["is_error"].as_bool() == Some(true));
+        let waiting = self.model.selected_bot().is_some_and(|b| b.status == BotStatus::WaitingItem);
+        let icon = if ran == calls.len() { IconName::SquareTerminal.into() } else { Icon::from(Ico::Wrench) };
+        let icon = icon.size_4().text_color(if err { c(pal::ROSE) } else { c(pal::FAINT) }).into_any_element();
+        let parts = vec![div().min_w_0().truncate().child(label.join(t(", "))).into_any_element()];
+        let body = v_flex().gap_1().children(calls.iter().map(|c| self.render_call(c, cx))).into_any_element();
+        let key = format!("calls-{}", calls[0]["id"].as_str().unwrap_or(""));
+        self.fold_row(key, icon, parts, c(pal::MUTED), pending && !waiting, Some(body), cx)
+    }
+
+    /// 続けて動いた Bot の応答 1 まとまり。途中の発言はそのまま並べ、続けて呼んだツールは 1 行にまとめる。
+    /// ツールを呼ばずに返答して終えたら、その返答だけを出し、ほかは「作業の記録」に畳む
+    pub(super) fn render_group(&mut self, seqs: &[u64], live: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        enum Seg {
+            Calls(Vec<Value>),
+            Other(AnyElement),
+        }
+        let bot = self.model.selected.clone().unwrap_or_default();
+        let entries: Vec<TimelineEntry> = seqs.iter().filter_map(|s| self.model.entry(*s).cloned()).collect();
+        let answer = entries
+            .last()
+            .filter(|e| !live && e.role == "assistant" && e.payload["tool_calls"].as_array().is_none_or(|a| a.is_empty()))
+            .map(|e| e.payload["text"].as_str().unwrap_or("").trim().to_string())
+            .filter(|t| !t.is_empty());
+        let mut segs: Vec<Seg> = vec![];
+        for (i, e) in entries.iter().enumerate() {
+            if e.role == "user" {
+                // 作業の途中に botness が入れた注記
+                let text = e.payload["text"].as_str().unwrap_or("");
+                segs.push(Seg::Other(self.system_row(format!("sys-{}", e.seq), "botness", note_summary(text), text, cx)));
+                continue;
+            }
+            let thinking = e.payload["thinking"].as_str().unwrap_or("").trim();
+            if !thinking.is_empty() {
+                segs.push(Seg::Other(self.thought_row(e.seq, thinking, cx)));
+            }
+            let text = e.payload["text"].as_str().unwrap_or("").trim();
+            if !text.is_empty() && !(answer.is_some() && i + 1 == entries.len()) {
+                let el = div().py_0p5().text_sm().text_color(c(pal::MUTED)).child(md(format!("md-step-{}", e.seq), text, window, cx));
+                segs.push(Seg::Other(el.into_any_element()));
+            }
+            let calls = e.payload["tool_calls"].as_array().cloned().unwrap_or_default();
+            if !calls.is_empty() {
+                match segs.last_mut() {
+                    Some(Seg::Calls(v)) => v.extend(calls),
+                    _ => segs.push(Seg::Calls(calls)),
+                }
+            }
+        }
+        let n_calls: usize = segs.iter().map(|s| if let Seg::Calls(v) = s { v.len() } else { 0 }).sum();
+        let mut items: Vec<AnyElement> = segs
+            .into_iter()
+            .map(|s| match s {
+                Seg::Calls(v) if v.len() == 1 => self.render_call(&v[0], cx),
+                Seg::Calls(v) => self.calls_row(&v, cx),
+                Seg::Other(el) => el,
+            })
+            .collect();
+        if live {
+            // 描画が重くならないように末尾だけ持つ
+            let live_text = self.model.live.get(&bot).cloned().unwrap_or_default();
+            let tail: Vec<&str> = live_text.lines().rev().take(LIVE_KEEP_LINES).collect::<Vec<_>>().into_iter().rev().collect();
+            let caret = div().w(px(7.)).h(px(15.)).flex_none().bg(c(pal::TEXT)).with_animation(
+                "caret",
+                Animation::new(Duration::from_millis(1000)).repeat().with_easing(pulsating_between(0.0, 0.9)),
+                |d, t| d.opacity(t),
+            );
+            // min_w_0 がないと、改行のない長い行が列の幅を押し広げて右にはみ出す
+            items.push(
+                h_flex().items_end().gap_1().child(div().min_w_0().text_sm().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret).into_any_element(),
+            );
+        }
+        let key = seqs.first().copied().unwrap_or(u64::MAX);
+        let work = (!items.is_empty()).then(|| v_flex().gap_1().children(items).into_any_element());
+        let body = match answer {
+            Some(a) => {
+                let answer = div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &a, window, cx));
+                let log = work.map(|w| {
+                    let icon = ico(IconName::Menu, c(pal::FAINT)).into_any_element();
+                    let label = if n_calls > 0 { tf("Work log ({n} tool calls)", &[("n", &n_calls)]) } else { t("Work log").to_string() };
+                    let parts = vec![div().min_w_0().truncate().child(label).into_any_element()];
+                    self.fold_row(format!("log-{key}"), icon, parts, c(pal::MUTED), false, Some(w), cx)
+                });
+                // 作業の中で見た画像は、記録を畳んでも返答の下に出す
+                let shots: Vec<AnyElement> = seqs
+                    .iter()
+                    .filter_map(|s| self.model.entry(*s))
+                    .flat_map(|e| e.payload["tool_calls"].as_array().cloned().unwrap_or_default())
+                    .filter(|c| c["name"] == "view_image")
+                    .filter_map(|c| self.model.result_for(c["id"].as_str().unwrap_or("")).and_then(|r| r.payload.get("image").cloned()))
+                    .filter_map(|i| decode_image(&i))
+                    .map(|image| img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)).into_any_element())
+                    .collect();
+                v_flex().gap_1().children(log).child(answer).children(shots)
+            }
+            None => v_flex().gap_1().children(work),
+        };
+        Self::turn(seqs.first().and_then(|s| self.model.entry(*s)).map(|e| e.created_at), None::<Div>, body).into_any_element()
+    }
+
+    pub(super) fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let row = match self.rows.get(ix).cloned() {
+            Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
+                Some(e) => self.render_entry(&e, window, cx),
+                None => div().into_any_element(),
+            },
+            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
+            None => div().into_any_element(),
+        };
+        // 検索で今見ている当たりの行は、背景を少し上げる
+        let hit = self.find_open && self.find_hits.get(self.find_cur) == Some(&ix);
+        centered(div().when(hit, |d| d.rounded(px(12.)).bg(c(pal::HOVER))).child(row)).into_any_element()
+    }
+
+    /// 判断待ちの帯（選択中の Bot の項目だけ、入力欄の直上に出す）
+    pub(super) fn render_decision(&self, ix: usize, i: &BotItemSummary, in_panel: bool, cx: &mut Context<Self>) -> AnyElement {
+        let id = i.item_id.clone();
+        let p = &i.payload_json;
+        let tool = p["tool_name"].as_str().map(String::from);
+        let is_fuse = i.kind == "ask" && tool.is_none() && i.blocks_bot && p["question"].as_str().is_some_and(|q| q.contains("steps"));
+        // 失敗した shared task の知らせ（Approve でやり直す）
+        let failed = i.kind == "ask" && p["failed_task"].is_string();
+        let mono = cx.theme().mono_font_family.clone();
+        let who = self.model.name_of(&i.bot_id);
+        let (lead, main): (String, String) = match i.kind.as_str() {
+            "ask" if failed => (tf("{who}'s shared work failed", &[("who", &who)]), i.title.clone()),
+            "approval" if tool.as_deref() == Some("propose_soul_edit") => {
+                (tf("{who} wants to change its role (SOUL.md)", &[("who", &who)]), p["args"]["reason"].as_str().unwrap_or("").to_string())
+            }
+            "approval" => (tf("{who} wants to run", &[("who", &who)]), tool.clone().unwrap_or_default()),
+            "ask" if is_fuse => (tf("{who} paused after many steps", &[("who", &who)]), p["question"].as_str().unwrap_or("").to_string()),
+            "ask" if i.blocks_bot => (tf("{who} asks and waits", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
+            "ask" => (tf("{who} asks", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
+            "deliverable" => (tf("{who} submitted work for review", &[("who", &who)]), i.title.clone()),
+            "gate" => (tf("{who}'s workflow is waiting for your approval", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
+            "secret" => (tf("{who} asks for a secret", &[("who", &who)]), p["name"].as_str().unwrap_or("").to_string()),
+            "guest" => (tf("Guest {guest} wants to send this to {who}", &[("guest", &p["guest"].as_str().unwrap_or("")), ("who", &who)]), p["text"].as_str().unwrap_or("").to_string()),
+            _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
+        };
+        let detail: Option<String> = match i.kind.as_str() {
+            "approval" => p.get("args").filter(|a| a.as_object().is_some_and(|o| !o.is_empty())).map(|a| {
+                let s = serde_json::to_string_pretty(a).unwrap_or_default();
+                s.lines().take(8).collect::<Vec<_>>().join("\n")
+            }),
+            "deliverable" => p["summary"].as_str().map(String::from),
+            "suggestion" => p["body"].as_str().map(String::from),
+            "secret" => p["reason"].as_str().map(String::from),
+            "ask" if failed => p["question"].as_str().map(String::from),
+            _ => None,
+        };
+        let editing = matches!(&self.action, Some(Action::Reply(x) | Action::Deny(x) | Action::Edit(x)) if *x == id);
+        let decide = |d: ItemDecision| {
+            let id = id.clone();
+            cx.listener(move |this, _, _, cx| this.resolve(id.clone(), d.clone(), cx))
+        };
+        let act = |mk: fn(String) -> Action, prefill: String| {
+            let id = id.clone();
+            cx.listener(move |this, _, window, cx| this.start_action(mk(id.clone()), prefill.clone(), window, cx))
+        };
+        let k = |s: &str| SharedString::from(format!("{s}-{ix}"));
+        // 質問の選択肢。multiple ならチェックボックス、そうでなければラジオボタン。選ぶと自由回答の欄も開く
+        let multiple = p["multiple"].as_bool().unwrap_or(false);
+        let picked = self.picked.get(&id).cloned().unwrap_or_default();
+        let options: Vec<AnyElement> = (i.kind == "ask" && !failed && !is_fuse)
+            .then(|| p["options"].as_array())
+            .flatten()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .enumerate()
+            .map(|(n, label)| {
+                let oid = id.clone();
+                let click = cx.listener(move |this, _, window, cx| {
+                    let sel = this.picked.entry(oid.clone()).or_default();
+                    match sel.iter().position(|x| *x == n) {
+                        Some(at) if multiple => _ = sel.remove(at),
+                        _ if multiple => sel.push(n),
+                        _ => *sel = vec![n],
+                    }
+                    if !matches!(&this.action, Some(Action::Reply(x)) if *x == oid) {
+                        this.start_action(Action::Reply(oid.clone()), String::new(), window, cx);
+                    }
+                    cx.notify();
+                });
+                let (eid, on) = (k(&format!("opt{n}")), picked.contains(&n));
+                // 選択肢は枠のない行。選んだ行は印を琥珀色にし、行の背景を少し上げる
+                let mark = div()
+                    .size(px(16.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(c(if on { pal::AMBER } else { pal::MUTED }))
+                    .when(on, |d| d.bg(c(pal::AMBER)))
+                    .when(!multiple, |d| d.rounded_full())
+                    .when(multiple, |d| d.rounded(px(4.)))
+                    .when(on && multiple, |d| d.child(Icon::new(IconName::Check).size_3().text_color(c(pal::BG))))
+                    .when(on && !multiple, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::BG))));
+                h_flex()
+                    .id(eid)
+                    .gap_2p5()
+                    .px_3()
+                    // 印を題の左端に揃え、押せる範囲（背景）だけ左右にはみ出させる
+                    .mx(px(-12.))
+                    .h(px(32.))
+                    .items_center()
+                    .rounded(px(8.))
+                    .when(on, |d| d.bg(c(pal::SURFACE)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .text_sm()
+                    .text_color(c(pal::TEXT))
+                    .child(mark)
+                    .child(label.to_string())
+                    .on_click(click)
+                    .into_any_element()
+            })
+            .collect();
+        let mut actions = h_flex().gap_1().flex_wrap().justify_end();
+        match i.kind.as_str() {
+            "approval" => {
+                let args = p.get("args").map(|a| serde_json::to_string_pretty(a).unwrap_or_default()).unwrap_or_default();
+                actions = actions
+                    .child(button(k("approve"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("edit"), t("Edit arguments"), Kind::Quiet).on_click(act(Action::Edit, args)))
+                    .child(button(k("deny"), t("Deny"), Kind::Danger).on_click(act(Action::Deny, String::new())));
+            }
+            "ask" if failed => actions = actions.child(button(k("retry"), t("Retry"), Kind::Primary).on_click(decide(ItemDecision::Approve))),
+            "ask" if is_fuse => {
+                actions = actions
+                    .child(button(k("continue"), t("Continue"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("reply"), t("Give new instructions"), Kind::Quiet).on_click(act(Action::Reply, String::new())))
+                    .child(button(k("stop"), t("Stop here"), Kind::Danger).on_click(decide(ItemDecision::Deny { reason: None })));
+            }
+            // 質問は自由回答の欄をいつも出すので、返信のボタンは要らない
+            "ask" => {}
+            // 秘密は伏せ字の欄にだけ入れる（返信の欄を下に出す）
+            "secret" => {}
+            "gate" => {
+                actions = actions
+                    .child(button(k("pass"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("stop"), t("Stop here"), Kind::Danger).on_click(decide(ItemDecision::Deny { reason: None })));
+            }
+            "guest" => actions = actions.child(button(k("pass"), t("Pass to the bot"), Kind::Primary).on_click(decide(ItemDecision::Approve))),
+            "deliverable" => {
+                actions = actions.child(button(k("accept"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)));
+                if let Some(diff) = p["diff"].as_str().filter(|d| !d.is_empty()) {
+                    let (rid, title, diff) = (id.clone(), i.title.clone(), diff.to_string());
+                    actions = actions.child(button(k("review"), t("Review changes"), Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
+                        this.review = Some(Review { item_id: rid.clone(), title: title.clone(), lines: parse_diff(&diff), comments: vec![] });
+                        this.action = None;
+                        cx.notify();
+                    })));
+                }
+                actions = actions.child(button(k("reply"), t("Reply"), Kind::Quiet).on_click(act(Action::Reply, String::new())));
+            }
+            _ => {
+                actions = actions
+                    .child(button(k("accept"), t("Go ahead"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
+                    .child(button(k("reply"), t("Reply"), Kind::Quiet).on_click(act(Action::Reply, String::new())))
+            }
+        }
+        actions = actions.child(button(k("dismiss"), t("Dismiss"), Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
+
+        let card = v_flex()
+            // 入力欄の中では、入力の上の区切られた段として出す
+            .when(in_panel, |d| d.mx_3().mb_2().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
+            .when(!in_panel, |d| d.border_b_1().border_color(c(pal::LINE)))
+            .p_4()
+            .gap_2()
+            .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
+            .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
+            .when_some(detail, |d, text| {
+                let is_code = i.kind == "approval";
+                d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
+            })
+            .when(!options.is_empty(), |d| d.child(v_flex().gap_0p5().children(options)))
+            // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
+            .when((i.kind == "ask" && !failed && !is_fuse || i.kind == "secret") && !editing, |d| {
+                d.child(
+                    div()
+                        .id(k("reply"))
+                        .px_3()
+                        .h(px(34.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .bg(c(pal::BG))
+                        .text_sm()
+                        .text_color(c(pal::FAINT))
+                        .cursor_text()
+                        .child(t("Write a reply"))
+                        .on_click(act(Action::Reply, String::new())),
+                )
+            })
+            .when(editing, |d| {
+                let label = match &self.action {
+                    Some(Action::Deny(_)) => t("Deny"),
+                    Some(Action::Edit(_)) => t("Approve with these arguments"),
+                    _ => t("Send reply"),
+                };
+                // 入力欄は選択肢の行と同じ枠で 1 行使い、ボタンは普段のボタンと同じ位置に置く
+                d.child(
+                    div()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .bg(c(pal::BG))
+                        .text_sm()
+                        .child(Input::new(&self.action_input).appearance(false)),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .justify_end()
+                        .child(button(k("submit"), label, Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))))
+                        .child(button(k("cancel"), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                            this.action = None;
+                            cx.notify();
+                        }))),
+                )
+            })
+            .when(!editing, |d| d.child(actions))
+            .into_any_element();
+        // 現れるときは高さを伸ばしながら（上の会話もそれに合わせて押し上がる）
+        self.grow(SharedString::from(format!("card-{id}-{in_panel}")), &format!("card-{id}-{in_panel}"), card)
+    }
+
+    /// 最初の設定画面で、選んだプロバイダのモデル一覧を daemon に頼む。API キー（custom は URL も）が無ければ頼まない
+    pub(super) fn fetch_models(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let s = &mut self.setup;
+        let key = s.key.read(cx).value().trim().to_string();
+        let url = s.url.read(cx).value().trim().to_string();
+        let custom = s.provider == "custom";
+        let what = format!("{}\n{}\n{key}", s.provider, if custom { url.as_str() } else { "" });
+        if s.models_req.as_ref().is_some_and(|(_, w)| *w == what) {
+            return; // 同じ条件で頼んだばかり
+        }
+        s.models = None;
+        s.models_sub = None;
+        s.models_note = None;
+        s.models_req = None;
+        if key.is_empty() || (custom && url.is_empty()) {
+            cx.notify();
+            return;
+        }
+        let id = request_id();
+        let msg = TuiToDaemon::ListModels { request_id: id.clone(), provider: s.provider.into(), base_url: Some(url).filter(|_| custom), api_key: key };
+        s.models_req = Some((id, what));
+        s.models_note = Some(t("Loading models…").into());
+        self.send(msg);
+        cx.notify();
+    }
+
+    /// API キーや URL の欄が変わったら、打つのが 0.6 秒止まってからモデル一覧を頼む
+    pub(super) fn typed_setup(&mut self, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(ev, InputEvent::Change) {
+            return;
+        }
+        self.setup.typed += 1;
+        let n = self.setup.typed;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(600)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.setup.typed == n {
+                    this.fetch_models(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 取れたモデル一覧を選択式の欄にする。今の Model の値が一覧にあれば、それを選んでおく
+    pub(super) fn show_models(&mut self, models: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.setup.models_note = None;
+        if models.is_empty() {
+            self.setup.models_note = Some(t("The provider returned no models. Type the model id.").into());
+            return;
+        }
+        let cur = self.setup.model.read(cx).value().to_string();
+        let ix = models.iter().position(|m| *m == cur);
+        let sel = cx.new(|cx| SelectState::new(SearchableVec::new(models), ix.map(|i| gpui_component::IndexPath::default().row(i)), window, cx).searchable(true));
+        self.setup.models_sub = Some(cx.subscribe_in(&sel, window, |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+            let SelectEvent::Confirm(Some(v)) = ev else { return };
+            this.setup.model.update(cx, |m, cx| m.set_value(v.clone(), window, cx));
+        }));
+        self.setup.models = Some(sel);
+    }
+
+    /// 画面の言語を変えて覚える。作ってある入力欄の placeholder も付け直す
+    pub(super) fn set_language(&mut self, l: crate::i18n::Lang, window: &mut Window, cx: &mut Context<Self>) {
+        crate::i18n::save(l);
+        // 次の描画で、メッセージ欄の placeholder を付け直させる
+        self.placeholder_for = Some(String::new());
+        self.summary_input.update(cx, |s, cx| s.set_placeholder(t("What should change overall? (optional)"), window, cx));
+        for (f, input) in settings::fields().zip(&self.form_inputs) {
+            input.update(cx, |s, cx| s.set_placeholder(t(f.hint), window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 空のまま Enter で入力をやめる。id の検査は daemon に任せる
+    pub(super) fn create_bot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.new_bot_input.read(cx).value().trim().to_string();
+        self.adding_bot = false;
+        self.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
+        if !id.is_empty() {
+            self.send(TuiToDaemon::CreateBot { bot_id: id.clone() });
+            self.creating = Some(id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_settings(&mut self, bot: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill_settings(String::new(), window, cx);
+        self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
+        self.settings = Some(bot);
+        self.settings_raw = false;
+        self.saving = false;
+        self.review = None;
+        self.action = None;
+        cx.notify();
+    }
+
+    /// 読んだ bot.toml をフォームと TOML 欄の両方に入れる。フォームで読めない内容なら TOML 欄で開く
+    pub(super) fn fill_settings(&mut self, toml: String, window: &mut Window, cx: &mut Context<Self>) {
+        match toml.parse::<toml_edit::DocumentMut>() {
+            Ok(doc) => {
+                for (i, f) in settings::fields().enumerate() {
+                    let v = settings::read(&doc, f);
+                    match f.kind {
+                        settings::Kind::Choice(_) => self.form_vals[i] = v,
+                        _ => self.form_inputs[i].update(cx, |s, cx| s.set_value(v, window, cx)),
+                    }
+                }
+            }
+            Err(_) => self.settings_raw = true,
+        }
+        self.settings_input.update(cx, |s, cx| s.set_value(toml.clone(), window, cx));
+        self.settings_src = toml;
+    }
+
+    /// 今の画面の内容から作った bot.toml
+    pub(super) fn settings_toml(&self, cx: &App) -> Result<String, String> {
+        if self.settings_raw {
+            return Ok(self.settings_input.read(cx).value().to_string());
+        }
+        let values: Vec<(&'static settings::Field, String)> = settings::fields()
+            .enumerate()
+            .map(|(i, f)| {
+                let v = match f.kind {
+                    settings::Kind::Choice(_) => self.form_vals[i].clone(),
+                    _ => self.form_inputs[i].read(cx).value().to_string(),
+                };
+                (f, v)
+            })
+            .collect();
+        settings::apply(&self.settings_src, &values)
+    }
+
+    pub(super) fn toggle_settings_raw(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.settings_toml(cx) {
+            Ok(toml) if self.settings_raw => {
+                if let Err(e) = toml.parse::<toml_edit::DocumentMut>() {
+                    self.model.set_status(tf("Fix the TOML before going back to the form: {e}", &[("e", &e)]));
+                } else {
+                    self.settings_raw = false;
+                    self.fill_settings(toml, window, cx);
+                }
+            }
+            Ok(toml) => {
+                self.settings_input.update(cx, |s, cx| s.set_value(toml.clone(), window, cx));
+                self.settings_src = toml;
+                self.settings_raw = true;
+            }
+            Err(e) => self.model.set_status(e),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(bot) = self.settings.clone() else { return };
+        match self.settings_toml(cx) {
+            Ok(toml) => {
+                self.send(TuiToDaemon::SaveBotConfig { bot_id: bot, toml });
+                self.saving = true;
+            }
+            Err(e) => self.model.set_status(e),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_form(&self, cx: &mut Context<Self>) -> Div {
+        let mut i = 0;
+        let mut col = v_flex().gap_6().pb_6();
+        for (title, fields) in settings::SECTIONS {
+            let mut sec = v_flex().gap_3().child(div().text_xs().text_color(c(pal::FAINT)).child(t(title)));
+            for f in fields.iter() {
+                let ix = i;
+                i += 1;
+                let control: AnyElement = match f.kind {
+                    settings::Kind::Choice(opts) => h_flex()
+                        .gap_1()
+                        .children(opts.iter().enumerate().map(|(oi, o)| {
+                            let on = self.form_vals[ix] == *o;
+                            let o = o.to_string();
+                            button(SharedString::from(format!("form-choice-{ix}-{oi}")), o.clone(), Kind::Quiet)
+                                .when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.form_vals[ix] = o.clone();
+                                    cx.notify();
+                                }))
+                        }))
+                        .into_any_element(),
+                    _ => Input::new(&self.form_inputs[ix]).into_any_element(),
+                };
+                sec = sec.child(
+                    h_flex()
+                        .gap_6()
+                        .items_start()
+                        .child(
+                            v_flex()
+                                .w(px(220.))
+                                .flex_none()
+                                .gap_0p5()
+                                .child(div().text_sm().child(t(f.label)))
+                                .when(matches!(f.kind, settings::Kind::Choice(_)), |d| {
+                                    d.child(div().text_xs().text_color(c(pal::FAINT)).child(t(f.hint)))
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().child(control)),
+                );
+            }
+            col = col.child(sec);
+        }
+        col.child(div().text_xs().text_color(c(pal::FAINT)).child(t("Anything not shown here: use Edit as TOML. Scheduled routines are files in routines/ next to bot.toml.")))
+    }
+
+    /// bot.toml をフォームか TOML のまま編集する。保存すると daemon が読み直し、読めなければ元に戻す
+    pub(super) fn render_settings(&self, bot: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let body: AnyElement = if self.settings_raw {
+            div().size_full().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()).into_any_element()
+        } else {
+            div().size_full().child(self.render_form(cx).overflow_y_scrollbar()).into_any_element()
+        };
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_8()
+                    .pt(px(SIDE_TOP))
+                    .pb_4()
+                    .gap_4()
+                    .items_end()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(format!("{} settings", self.model.name_of(bot))))
+                            .child(div().text_sm().text_color(c(pal::MUTED)).child(tf("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", &[("bot", &bot)]))),
+                    )
+                    .child(button("close-settings", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                        this.settings = None;
+                        this.saving = false;
+                        cx.notify();
+                    }))),
+            )
+            .child(div().flex_1().min_h_0().px_8().pb_4().child(body))
+            .child(
+                h_flex()
+                    .px_8()
+                    .py_4()
+                    .gap_3()
+                    .border_t_1()
+                    .border_color(c(pal::LINE))
+                    .child(
+                        button("settings-mode", if self.settings_raw { t("Back to the form") } else { t("Edit as TOML") }, Kind::Quiet)
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings_raw(window, cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        button("save-settings", if self.saving { t("Saving…") } else { t("Save and reload") }, Kind::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                    ),
+            )
+    }
+
+    pub(super) fn render_review(&self, r: &Review, cx: &mut Context<Self>) -> impl IntoElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let current = match &self.action {
+            Some(Action::Comment { path, line }) => Some((path.clone(), *line)),
+            _ => None,
+        };
+        let lines =
+            r.lines.iter().enumerate().map(|(ix, l)| {
+                let add = l.text.starts_with('+') && !l.text.starts_with("+++");
+                let del = l.text.starts_with('-') && !l.text.starts_with("---");
+                let meta = l.text.starts_with("@@") || l.text.starts_with("+++") || l.text.starts_with("---") || l.text.starts_with("diff ");
+                let target = l.target.clone();
+                let note = target.as_ref().and_then(|(p, n)| r.comments.iter().find(|c| &c.path == p && c.line == *n)).map(|c| c.comment.clone());
+                let editing_here = target.is_some() && target == current;
+                let gutter = match &target {
+                    Some((_, n)) if !meta && !del => n.to_string(),
+                    _ => String::new(),
+                };
+                v_flex()
+                    .child(
+                        h_flex()
+                            .id(("diff", ix))
+                            .font_family(mono.clone())
+                            .text_xs()
+                            .line_height(relative(1.8))
+                            .when(add, |d| d.bg(c(pal::ADD_BG)))
+                            .when(del, |d| d.bg(c(pal::DEL_BG)))
+                            .when(meta, |d| d.text_color(c(pal::FAINT)))
+                            .when(!meta, |d| d.text_color(c(pal::TEXT)))
+                            .child(div().w(px(44.)).flex_none().pr_3().text_right().text_color(c(pal::FAINT)).child(gutter))
+                            .child(div().flex_1().min_w_0().pr_3().child(l.text.clone()))
+                            .when_some(target.clone(), |d, (path, line)| {
+                                let prefill = note.clone().unwrap_or_default();
+                                d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, window, cx| {
+                                    this.start_action(Action::Comment { path: path.clone(), line }, prefill.clone(), window, cx)
+                                }))
+                            }),
+                    )
+                    .when_some(note.filter(|_| !editing_here), |d, n| {
+                        d.child(div().ml(px(44.)).my_1().px_3().py_1p5().border_l_2().border_color(c(pal::AMBER)).bg(c(pal::AMBER_BG)).text_sm().child(n))
+                    })
+                    .when(editing_here, |d| {
+                        d.child(h_flex().ml(px(44.)).my_1p5().mr_3().gap_2().child(div().flex_1().child(Input::new(&self.action_input))).child(
+                            button("comment-save", t("Save comment"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))),
+                        ))
+                    })
+            });
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_8()
+                    .pt(px(SIDE_TOP))
+                    .pb_4()
+                    .gap_4()
+                    .items_end()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_1()
+                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(r.title.clone()))
+                            .child(div().text_sm().text_color(c(pal::MUTED)).child(match r.comments.len() {
+                                0 => t("Click a line to leave a comment.").to_string(),
+                                1 => "1 comment".to_string(),
+                                n => format!("{n} comments"),
+                            })),
+                    )
+                    .child(button("close-review", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                        this.review = None;
+                        this.action = None;
+                        cx.notify();
+                    }))),
+            )
+            .child(div().flex_1().min_h_0().child(
+                v_flex().px_8().pb_4().child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
+            ))
+            .child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
+                button("request-changes", t("Request changes"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
+            ))
+    }
+}
