@@ -283,6 +283,14 @@ pub fn replay_policy(name: &str) -> &'static str {
     }
 }
 
+/// 1 ターン内に並んだとき並列に実行してよい読取専用ツールか
+pub fn is_parallel_safe(name: &str) -> bool {
+    matches!(
+        name,
+        "fs_read" | "view_image" | "load_skill" | "search_history" | "read_history" | "read_memory" | "read_routine" | "list_webhooks" | "web_search" | "slack_read"
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     Allow,

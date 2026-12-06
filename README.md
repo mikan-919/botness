@@ -414,6 +414,10 @@ allowed_providers = ["openai_main"]    # 使ってよいプロバイダ
 allowed_images = ["ubuntu:*"]          # 使ってよい Docker イメージ（末尾の * で前方一致）
 forbid_root = true                     # run_as_root を禁じる
 forbid_unattended = true               # unattended を禁じる
+forbid_network = true                  # 全 Bot のコンテナを --network=none に固定する
+max_memory = "4g"                      # コンテナのメモリ上限（Bot 側でこれより大きくできない）
+max_cpus = 2.0                         # コンテナの CPU 上限
+max_pids = 512                         # コンテナのプロセス数上限
 ```
 
 `[policy]` は、1 台の daemon を何人かで使うときなどに、管理者が全 Bot に効く制限を置くためのものです。制限を破る設定の Bot は、理由を出して起動しません。
@@ -442,6 +446,10 @@ model_id = "gpt-5"
 context_window = 200000
 docker_image = "rust:1.85-bookworm"
 max_steps_per_wake = 200
+memory_limit = "2g"              # 省略可。コンテナのメモリ上限（--memory）
+cpus = 2.0                       # 省略可。コンテナの CPU 上限（--cpus）
+pids_limit = 256                 # 省略可。コンテナのプロセス数上限（--pids-limit）
+network = "none"                 # 省略可。コンテナのネットワーク（"none" や "bridge"。"host" は不可）
 
 [approval]
 mcp_default = "ask"              # MCP ツールの既定: "ask" | "allow" | "deny"
@@ -650,8 +658,7 @@ git log botness/coder/feature-x
 - MCP は stdio と streamable HTTP のツール呼び出しに対応しています。リソースやプロンプトの機能、サーバーからの要求（ping 以外）は扱いません。
 - `bash` で起動したバックグラウンドプロセスは、そのコマンドの終了時に止まります。
 - `bash` でファイルを書き換えても Supersede は発生しません（次の `fs_edit` は sha256 の不一致で拒否されるので、読み直しが必要になります）。
-- `look_around` や `memory_upkeep` のルーチンの途中で daemon が落ちた場合、再開後は通常モードで続きます。
-- ネットワークが開いているため、プロンプトインジェクション（読み込んだ外部の文章に埋め込まれた指示に従ってしまう攻撃）で `/workspace` の内容が外部に送られる経路は残ります。
+- 既定ではネットワークが開いているため、プロンプトインジェクション（読み込んだ外部の文章に埋め込まれた指示に従ってしまう攻撃）で `/workspace` の内容が外部に送られる経路は残ります（必要に応じて `bot.toml` の `network = "none"` や `[policy] forbid_network = true` で遮断できます）。
 - `--on-wait auto-approve` では承認が必要なツールもすべて実行されます。
 
 ## 開発

@@ -5,10 +5,10 @@ use crate::llm::{Sse, ToolDef};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
@@ -18,11 +18,14 @@ fn ex(s: &str, env: &HashMap<String, String>) -> Result<String> {
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+const STDERR_TAIL_LINES: usize = 30;
+const RESTART_COOLDOWN: Duration = Duration::from_secs(2);
 
 type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
+type StderrBuf = Arc<Mutex<VecDeque<String>>>;
 
 enum Transport {
-    Stdio { tx: mpsc::UnboundedSender<String>, waiters: Waiters, _child: tokio::process::Child },
+    Stdio { tx: mpsc::UnboundedSender<String>, waiters: Waiters, stderr: StderrBuf, dead: Arc<AtomicBool>, _child: tokio::process::Child },
     Http { url: String, headers: Vec<(String, String)>, session: Mutex<Option<String>>, http: reqwest::Client },
 }
 
@@ -32,6 +35,23 @@ struct Server {
 }
 
 impl Server {
+    fn is_dead(&self) -> bool {
+        match &self.transport {
+            Transport::Stdio { dead, .. } => dead.load(Ordering::SeqCst),
+            Transport::Http { .. } => false,
+        }
+    }
+
+    fn stderr_tail(&self) -> String {
+        match &self.transport {
+            Transport::Stdio { stderr, .. } => {
+                let g = stderr.lock().unwrap();
+                g.iter().cloned().collect::<Vec<_>>().join("\n")
+            }
+            Transport::Http { .. } => String::new(),
+        }
+    }
+
     async fn start(name: &str, cfg: &McpServerConfig, env: &HashMap<String, String>) -> Result<Server> {
         let transport = match cfg.transport.as_str() {
             "stdio" => {
@@ -43,11 +63,14 @@ impl Server {
                 for (k, v) in &cfg.env {
                     c.env(k, ex(v, env)?);
                 }
-                c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+                c.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
                 let mut child = c.spawn().with_context(|| format!("mcp server `{name}`: spawn {cmd}"))?;
                 let mut stdin = child.stdin.take().unwrap();
                 let stdout = child.stdout.take().unwrap();
+                let child_stderr = child.stderr.take().unwrap();
                 let waiters: Waiters = Arc::default();
+                let stderr: StderrBuf = Arc::default();
+                let dead = Arc::new(AtomicBool::new(false));
                 let (tx, mut rx) = mpsc::unbounded_channel::<String>();
                 tokio::spawn(async move {
                     while let Some(line) = rx.recv().await {
@@ -58,17 +81,32 @@ impl Server {
                     }
                 });
                 {
-                    let (waiters, tx) = (waiters.clone(), tx.clone());
+                    let (waiters, tx, dead) = (waiters.clone(), tx.clone(), dead.clone());
                     tokio::spawn(async move {
                         let mut lines = BufReader::new(stdout).lines();
                         while let Ok(Some(line)) = lines.next_line().await {
                             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                             route(&v, &waiters, &tx);
                         }
+                        dead.store(true, Ordering::SeqCst);
                         waiters.lock().unwrap().clear();
                     });
                 }
-                Transport::Stdio { tx, waiters, _child: child }
+                {
+                    let stderr = stderr.clone();
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(child_stderr).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let clipped: String = line.chars().take(400).collect();
+                            let mut g = stderr.lock().unwrap();
+                            if g.len() >= STDERR_TAIL_LINES {
+                                g.pop_front();
+                            }
+                            g.push_back(clipped);
+                        }
+                    });
+                }
+                Transport::Stdio { tx, waiters, stderr, dead, _child: child }
             }
             "streamable_http" | "http" => {
                 let url = ex(cfg.url.as_deref().ok_or_else(|| anyhow!("mcp server `{name}`: `url` is required"))?, env)?;
@@ -78,12 +116,19 @@ impl Server {
             t => bail!("mcp server `{name}`: unsupported transport `{t}`"),
         };
         let s = Server { transport, next_id: AtomicU64::new(1) };
-        s.rpc(
-            "initialize",
-            json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "botness", "version": env!("CARGO_PKG_VERSION")}}),
-        )
-        .await
-        .with_context(|| format!("mcp server `{name}`: initialize"))?;
+        if let Err(e) = s
+            .rpc(
+                "initialize",
+                json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "botness", "version": env!("CARGO_PKG_VERSION")}}),
+            )
+            .await
+        {
+            let tail = s.stderr_tail();
+            if tail.is_empty() {
+                return Err(e).with_context(|| format!("mcp server `{name}`: initialize"));
+            }
+            bail!("mcp server `{name}`: initialize: {e}\nstderr:\n{tail}");
+        }
         s.notify("notifications/initialized").await?;
         Ok(s)
     }
@@ -184,10 +229,61 @@ struct McpTool {
     def: ToolDef,
 }
 
+struct ServerSlot {
+    current: Arc<Server>,
+    last_restart: Option<Instant>,
+}
+
+struct ManagedServer {
+    name: String,
+    cfg: McpServerConfig,
+    env: HashMap<String, String>,
+    slot: tokio::sync::Mutex<ServerSlot>,
+}
+
+impl ManagedServer {
+    fn new(name: String, cfg: McpServerConfig, env: HashMap<String, String>, s: Server) -> Self {
+        Self { name, cfg, env, slot: tokio::sync::Mutex::new(ServerSlot { current: Arc::new(s), last_restart: None }) }
+    }
+
+    async fn live(&self) -> Result<Arc<Server>> {
+        let mut g = self.slot.lock().await;
+        if !g.current.is_dead() {
+            return Ok(g.current.clone());
+        }
+        self.restart_locked(&mut g).await
+    }
+
+    async fn restart_if_same(&self, failed: &Arc<Server>) -> Result<Arc<Server>> {
+        let mut g = self.slot.lock().await;
+        if !Arc::ptr_eq(&g.current, failed) && !g.current.is_dead() {
+            return Ok(g.current.clone());
+        }
+        self.restart_locked(&mut g).await
+    }
+
+    async fn restart_locked(&self, g: &mut ServerSlot) -> Result<Arc<Server>> {
+        if let Some(last) = g.last_restart {
+            if let Some(wait) = RESTART_COOLDOWN.checked_sub(last.elapsed()) {
+                tokio::time::sleep(wait).await;
+            }
+        }
+        g.last_restart = Some(Instant::now());
+        let s = Server::start(&self.name, &self.cfg, &self.env).await?;
+        let arc = Arc::new(s);
+        g.current = arc.clone();
+        Ok(arc)
+    }
+
+    async fn stderr_tail(&self) -> String {
+        self.slot.lock().await.current.stderr_tail()
+    }
+}
+
 /// 1 Bot 分の MCP サーバー群
 #[derive(Default)]
 pub struct McpHub {
-    servers: HashMap<String, Server>,
+    servers: HashMap<String, ManagedServer>,
     tools: Vec<McpTool>,
     pub errors: Vec<String>,
 }
@@ -215,9 +311,13 @@ impl McpHub {
                                 },
                             });
                         }
-                        hub.servers.insert(name.clone(), s);
+                        hub.servers.insert(name.clone(), ManagedServer::new(name.clone(), cfgs[name].clone(), env.clone(), s));
                     }
-                    Err(e) => hub.errors.push(format!("{name}: tools/list: {e:#}")),
+                    Err(e) => {
+                        let tail = s.stderr_tail();
+                        let suffix = if tail.is_empty() { String::new() } else { format!("\nstderr:\n{tail}") };
+                        hub.errors.push(format!("{name}: tools/list: {e:#}{suffix}"));
+                    }
                 },
                 Err(e) => hub.errors.push(format!("{e:#}")),
             }
@@ -233,11 +333,45 @@ impl McpHub {
         self.tools.iter().any(|t| t.def.name == full_name)
     }
 
+    /// サーバーの直近の stderr（stdio のみ）
+    pub async fn server_stderr(&self, server: &str) -> String {
+        match self.servers.get(server) {
+            Some(m) => m.stderr_tail().await,
+            None => String::new(),
+        }
+    }
+
     /// (本文, is_error)
     pub async fn call(&self, full_name: &str, args: &Value) -> Result<(String, bool)> {
         let t = self.tools.iter().find(|t| t.def.name == full_name).ok_or_else(|| anyhow!("unknown MCP tool `{full_name}`"))?;
-        let s = &self.servers[&t.server];
-        let r = s.rpc("tools/call", json!({"name": t.tool, "arguments": args})).await?;
+        let managed = &self.servers[&t.server];
+        let s = managed.live().await?;
+        let params = json!({"name": t.tool, "arguments": args});
+        let r = match s.rpc("tools/call", params.clone()).await {
+            Ok(r) => r,
+            Err(e) if e.to_string().contains("mcp server exited") => {
+                // stdio サーバーが途中で落ちたときは 1 回だけ自動で起動し直して再実行する
+                let prev_stderr = s.stderr_tail();
+                let restarted = managed.restart_if_same(&s).await.map_err(|re| {
+                    if prev_stderr.is_empty() {
+                        anyhow!("mcp `{}` exited and restart failed: {re:#}", t.server)
+                    } else {
+                        anyhow!("mcp `{}` exited and restart failed: {re:#}\nprevious stderr:\n{prev_stderr}", t.server)
+                    }
+                })?;
+                restarted.rpc("tools/call", params).await.map_err(|e2| {
+                    let tail = restarted.stderr_tail();
+                    if tail.is_empty() { e2 } else { anyhow!("{e2:#}\nstderr:\n{tail}") }
+                })?
+            }
+            Err(e) => {
+                let tail = s.stderr_tail();
+                if tail.is_empty() {
+                    return Err(e);
+                }
+                bail!("{e:#}\nstderr:\n{tail}");
+            }
+        };
         let mut parts = Vec::new();
         for c in r["content"].as_array().into_iter().flatten() {
             parts.push(match c["type"].as_str() {
@@ -270,5 +404,64 @@ async fn list_tools(s: &Server) -> Result<Vec<Value>> {
             Some(c) if !c.is_empty() => cursor = Some(c.to_string()),
             _ => return Ok(out),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stdio_server_auto_restarts_and_captures_stderr() {
+        // 最初の起動では tools/call を受けると stderr を吐いて落ち、2 回目以降は応答する疑似 MCP サーバー
+        let flag = std::env::temp_dir().join(format!("bn-mcp-crash-{}", crate::store::new_id("")));
+        let script = format!(
+            r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-06-18","capabilities":{{}},"serverInfo":{{"name":"mock","version":"1"}}}}}}'
+      ;;
+    *'"method":"tools/list"'*)
+      echo '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"echo","description":"echo","inputSchema":{{"type":"object"}}}}]}}}}'
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      if [ ! -f "{}" ]; then
+        : > "{}"
+        echo "boom on first call" >&2
+        exit 1
+      fi
+      echo "recovered stderr line" >&2
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"ok-after-restart"}}]}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+            flag.display(),
+            flag.display()
+        );
+        let mut cfgs = HashMap::new();
+        cfgs.insert(
+            "mock".into(),
+            McpServerConfig {
+                transport: "stdio".into(),
+                command: Some("sh".into()),
+                args: vec!["-c".into(), script],
+                env: HashMap::new(),
+                url: None,
+                headers: HashMap::new(),
+            },
+        );
+        let hub = McpHub::start(&cfgs, &HashMap::new()).await;
+        assert!(hub.errors.is_empty(), "errors: {:?}", hub.errors);
+        assert!(hub.has("mcp__mock__echo"));
+        let (text, is_err) = hub.call("mcp__mock__echo", &json!({})).await.unwrap();
+        assert_eq!(text, "ok-after-restart");
+        assert!(!is_err);
+        // stderr リングバッファに最新サーバーの標準エラーが入っている
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(hub.server_stderr("mock").await.contains("recovered stderr line"));
+        let _ = std::fs::remove_file(&flag);
     }
 }

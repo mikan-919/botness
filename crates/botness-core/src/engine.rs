@@ -213,6 +213,7 @@ impl Engine {
     /// 1 回の wake。待ち・完了・ヒューズ・キャンセルのいずれかで返る
     pub async fn wake(&self, bot: &BotRt, mode: Mode, on_wait: OnWait, cancel: &CancellationToken) -> Result<WakeEnd> {
         let id = bot.cfg.bot_id.clone();
+        self.store.with(|db| db.set_active_mode(&id, Some(mode.as_str())))?;
         self.set_status(&id, BotStatus::Running)?;
         let mut stats: Option<TurnStats> = None;
         let r = self.wake_inner(bot, mode, on_wait, cancel, &mut stats).await;
@@ -227,8 +228,12 @@ impl Engine {
         };
         if matches!(&r, Ok(WakeEnd::Cancelled)) || matches!(&r, Err(e) if llm::is_cancelled(e)) {
             self.close_cancelled(&id)?;
+            let _ = self.store.with(|db| db.set_active_mode(&id, None));
             self.set_status(&id, status)?;
             return Ok(WakeEnd::Cancelled);
+        }
+        if !matches!(&r, Ok(WakeEnd::Waiting) | Ok(WakeEnd::Fuse)) {
+            let _ = self.store.with(|db| db.set_active_mode(&id, None));
         }
         self.set_status(&id, status)?;
         r
@@ -244,15 +249,34 @@ impl Engine {
             }
             let entries = self.store.with(|db| db.entries(id))?;
             if let Some((a, calls)) = unanswered(&entries) {
-                for call in calls {
+                let mut i = 0;
+                while i < calls.len() {
                     if cancel.is_cancelled() {
                         return Ok(WakeEnd::Cancelled);
                     }
-                    match self.run_call(bot, &a, &call, mode, on_wait, cancel, stats).await? {
+                    // 副作用がなく承認不要な読取専用ツールが 2 件以上続くときは並列に実行し、元の順で確定する
+                    let can_par = |c: &ToolCall| -> Result<bool> {
+                        if !tools::is_parallel_safe(&c.name) || tools::policy(&bot.cfg, &c.name, &c.arguments) != Policy::Allow {
+                            return Ok(false);
+                        }
+                        let key = format!("{id}:{}", c.id);
+                        Ok(self.store.with(|db| db.task(&key))?.is_none())
+                    };
+                    let mut end = i;
+                    while end < calls.len() && can_par(&calls[end])? {
+                        end += 1;
+                    }
+                    if end - i >= 2 {
+                        self.run_parallel_batch(bot, &a, &calls[i..end], mode, cancel, stats).await?;
+                        i = end;
+                        continue;
+                    }
+                    match self.run_call(bot, &a, &calls[i], mode, on_wait, cancel, stats).await? {
                         CallEnd::Done => {}
                         CallEnd::Waiting => return Ok(WakeEnd::Waiting),
                         CallEnd::WaitFail => return Ok(WakeEnd::WaitFail),
                     }
+                    i += 1;
                 }
                 continue;
             }
@@ -480,6 +504,49 @@ impl Engine {
         };
         self.commit_result(bot, a, call, &key, out, started, stats)?;
         Ok(CallEnd::Done)
+    }
+
+    /// 読取専用かつ承認不要な tool_calls のバッチを並列に実行し、元の順でコミットする
+    async fn run_parallel_batch(
+        &self,
+        bot: &BotRt,
+        a: &Entry,
+        calls: &[ToolCall],
+        mode: Mode,
+        cancel: &CancellationToken,
+        stats: &mut Option<TurnStats>,
+    ) -> Result<()> {
+        let id = bot.cfg.bot_id.as_str();
+        let mut prepared: Vec<(String, u64)> = Vec::with_capacity(calls.len());
+        for call in calls {
+            let key = format!("{id}:{}", call.id);
+            let exec_id = next_id();
+            self.store.with(|db| db.begin_task(&key, id, a.seq, Some(&call.id), None, "tool_exec", tools::replay_policy(&call.name)))?;
+            prepared.push((key, exec_id));
+        }
+        let started = Instant::now();
+        let futs = calls.iter().zip(prepared.iter()).map(|(call, (_, exec_id))| async move {
+            let ctx = ToolCtx {
+                home: &self.home,
+                store: &self.store,
+                host: &self.host,
+                bot,
+                mode: tool_mode(mode),
+                exec_id: *exec_id,
+                expected_sha: None,
+                cancel,
+                call_id: &call.id,
+                entry_seq: a.seq,
+                nested: false,
+                cwd: None,
+            };
+            tools::execute(&ctx, &call.name, &call.arguments).await
+        });
+        let outputs = futures_util::future::join_all(futs).await;
+        for ((call, (key, _)), out) in calls.iter().zip(prepared.iter()).zip(outputs.into_iter()) {
+            self.commit_result(bot, a, call, key, out, started, stats)?;
+        }
+        Ok(())
     }
 
     fn create_wait_item(&self, bot: &BotRt, a: &Entry, call: &ToolCall) -> Result<Item> {
@@ -840,4 +907,262 @@ pub fn apply_supersede(db: &crate::store::Db, bot_id: &str, targets: &[(u64, Sup
         done.push((*seq, *reason, saved));
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Approval, BotConfig, Provider};
+    use botness_protocol::{HostToRunner, RunnerToHost};
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, UnixListener};
+
+    struct TestHost;
+    impl Host for TestHost {
+        fn event(&self, _ev: DaemonToTui) {}
+        fn mail(&self, _bot_id: &str) {}
+        fn shared_tasks_changed(&self) {}
+    }
+
+    fn sse_response(text: &str, calls: &[(&str, &str, Value)]) -> String {
+        let mut sse = String::new();
+        if !text.is_empty() {
+            let chunk = json!({"choices": [{"delta": {"content": text}}]});
+            sse.push_str(&format!("data: {chunk}\n\n"));
+        }
+        for (i, (id, name, args)) in calls.iter().enumerate() {
+            let chunk = json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": i,
+                            "id": id,
+                            "function": {"name": name, "arguments": args.to_string()}
+                        }]
+                    }
+                }]
+            });
+            sse.push_str(&format!("data: {chunk}\n\n"));
+        }
+        let fin = json!({"choices": [{"delta": {}, "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" }}], "usage": {"prompt_tokens": 100, "completion_tokens": 20}});
+        sse.push_str(&format!("data: {fin}\n\ndata: [DONE]\n\n"));
+        sse
+    }
+
+    async fn mock_llm_server(responses: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let queue = Arc::new(Mutex::new(VecDeque::from(responses)));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let q = queue.clone();
+                tokio::spawn(async move {
+                    // HTTP リクエストを読み飛ばす（Content-Length まで読む）
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]);
+                    let cl: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + cl {
+                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = q.lock().unwrap().pop_front().unwrap_or_else(|| sse_response("done", &[]));
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    async fn mock_runner(sock_path: &std::path::Path, slow_path: Option<&'static str>, max_inflight: Arc<AtomicUsize>) -> RunnerClient {
+        let _ = std::fs::remove_file(sock_path);
+        let listener = UnixListener::bind(sock_path).unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (r, w) = stream.into_split();
+                let w = Arc::new(tokio::sync::Mutex::new(w));
+                let inflight = Arc::new(AtomicUsize::new(0));
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(msg) = serde_json::from_str::<HostToRunner>(&line) else { continue };
+                    let w = w.clone();
+                    let inflight = inflight.clone();
+                    let max_inflight = max_inflight.clone();
+                    tokio::spawn(async move {
+                        let reply = match msg {
+                            HostToRunner::Ping { id } => RunnerToHost::Pong { id, active_execs: vec![], completed_execs: vec![] },
+                            HostToRunner::FsRead { id, path, .. } => {
+                                let cur = inflight.fetch_add(1, Ordering::SeqCst) + 1;
+                                max_inflight.fetch_max(cur, Ordering::SeqCst);
+                                if slow_path.is_some_and(|s| path.ends_with(s)) {
+                                    tokio::time::sleep(Duration::from_millis(80)).await;
+                                } else {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                                inflight.fetch_sub(1, Ordering::SeqCst);
+                                RunnerToHost::FsReadOk {
+                                    id,
+                                    anchored_content: format!("1:aaaa|content of {path}"),
+                                    sha256: format!("sha-{path}"),
+                                    total_lines: 1,
+                                }
+                            }
+                            HostToRunner::FsWrite { id, path, .. } => RunnerToHost::FsWriteOk { id, sha256: format!("sha-written-{path}") },
+                            HostToRunner::ExecStart { id, .. } => RunnerToHost::ExecExit { id, exit_code: Some(0), timed_out: false },
+                            HostToRunner::ExecCancel { id } | HostToRunner::ExecFetch { id } => {
+                                RunnerToHost::Error { id, code: botness_protocol::ErrorCode::ExecNotFound, message: "none".into() }
+                            }
+                            HostToRunner::FsEdit { id, path, .. } => RunnerToHost::FsWriteOk { id, sha256: format!("sha-edited-{path}") },
+                        };
+                        let mut out = serde_json::to_vec(&reply).unwrap();
+                        out.push(b'\n');
+                        let _ = w.lock().await.write_all(&out).await;
+                    });
+                }
+            }
+        });
+        RunnerClient::connect_retry(sock_path, Duration::from_secs(5)).await.unwrap()
+    }
+
+    async fn make_fixture(responses: Vec<String>, slow_path: Option<&'static str>) -> (std::path::PathBuf, Engine, BotRt, Arc<AtomicUsize>) {
+        let dir = std::path::PathBuf::from(format!("/tmp/bn-eng-{}", crate::store::new_id("")));
+        std::fs::create_dir_all(dir.join("bots/alice")).unwrap();
+        let home = Home::new(&dir);
+        let store = Store::open_in_memory().unwrap();
+        store.with(|db| db.upsert_bot("alice", "Alice", "mock", "mock-1", 200_000)).unwrap();
+        let base_url = mock_llm_server(responses).await;
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let runner = mock_runner(&dir.join("runner.sock"), slow_path, max_inflight.clone()).await;
+        let provider = Provider {
+            kind: "openai_compat".into(),
+            base_url: Some(base_url),
+            api_key_env: None,
+            tool_history_as_text: false,
+            max_tokens: None,
+            requests_per_minute: None,
+            thinking_budget: None,
+        };
+        let cfg = BotConfig {
+            bot_id: "alice".into(),
+            name: "Alice".into(),
+            provider_name: "mock".into(),
+            provider: provider.clone(),
+            model_id: "mock-1".into(),
+            context_window: 200_000,
+            docker_image: "ubuntu:24.04".into(),
+            max_steps_per_wake: 20,
+            color: None,
+            icon: None,
+            container: None,
+            run_as_root: false,
+            unattended: false,
+            condense: true,
+            memory_limit: None,
+            cpus: None,
+            pids_limit: None,
+            network: None,
+            approval: Approval::default(),
+        };
+        let rt = BotRt {
+            llm: Llm::from_provider(&provider, &Default::default()),
+            cfg,
+            runner,
+            mcp: Arc::new(McpHub::default()),
+            web_search: None,
+            github: None,
+            slack: None,
+            linear: None,
+            shared_task: Mutex::new(None),
+            task_summary: Mutex::new(None),
+            nudged: Mutex::new(0),
+            opts: RunOpts::default(),
+        };
+        let engine = Engine { home, store, host: Arc::new(TestHost), tracer: None };
+        (dir, engine, rt, max_inflight)
+    }
+
+    #[tokio::test]
+    async fn parallel_readonly_tools_run_concurrently_and_commit_in_order() {
+        let r1 = sse_response(
+            "",
+            &[
+                ("c1", "fs_read", json!({"path": "a.txt"})),
+                ("c2", "fs_read", json!({"path": "b.txt"})),
+            ],
+        );
+        let r2 = sse_response("read both files", &[]);
+        let (dir, engine, rt, max_inflight) = make_fixture(vec![r1, r2], Some("a.txt")).await;
+        engine.ingest("alice", "req-1", "user", "read a and b").unwrap();
+        let end = engine.wake(&rt, Mode::Normal, OnWait::Block, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end, WakeEnd::Done("read both files".into()));
+        assert!(max_inflight.load(Ordering::SeqCst) >= 2, "fs_read calls should run concurrently");
+        let entries = engine.store.with(|db| db.entries("alice")).unwrap();
+        let results: Vec<&str> = entries.iter().filter(|e| e.role == "tool_result").filter_map(|e| e.payload["tool_call_id"].as_str()).collect();
+        assert_eq!(results, vec!["c1", "c2"], "tool_results must commit in original tool_calls order");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_item_blocks_and_resumes_with_persisted_mode() {
+        let r1 = sse_response("", &[("c1", "ask_user", json!({"question": "Proceed?", "mode": "blocking"}))]);
+        let r2 = sse_response("proceeding now", &[]);
+        let (dir, engine, rt, _) = make_fixture(vec![r1, r2], None).await;
+        engine.ingest("alice", "req-1", "user", "check something").unwrap();
+        let end1 = engine.wake(&rt, Mode::LookAround, OnWait::Block, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end1, WakeEnd::Waiting);
+        // 待ち中は active_mode が永続化されている（クラッシュ後も同じモードで再開できる）
+        let bot_row = engine.store.with(|db| db.bot("alice")).unwrap().unwrap();
+        assert_eq!(bot_row.active_mode.as_deref(), Some("look_around"));
+        let items = engine.store.with(|db| db.open_items(Some("alice"))).unwrap();
+        assert_eq!(items.len(), 1);
+        engine.resolve_item(&items[0].item_id, ItemDecision::Reply { message: "yes".into() }).unwrap();
+        let end2 = engine.wake(&rt, Mode::LookAround, OnWait::Block, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end2, WakeEnd::Done("proceeding now".into()));
+        // 完了後は active_mode がクリアされる
+        let bot_row = engine.store.with(|db| db.bot("alice")).unwrap().unwrap();
+        assert_eq!(bot_row.active_mode, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fs_write_supersedes_previous_fs_read() {
+        let r1 = sse_response("", &[("c1", "fs_read", json!({"path": "calc.py"}))]);
+        let r2 = sse_response("", &[("c2", "fs_write", json!({"path": "calc.py", "content": "x = 2\n"}))]);
+        let r3 = sse_response("updated calc.py", &[]);
+        let (dir, engine, rt, _) = make_fixture(vec![r1, r2, r3], None).await;
+        engine.ingest("alice", "req-1", "user", "update calc.py").unwrap();
+        let end = engine.wake(&rt, Mode::Normal, OnWait::Block, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end, WakeEnd::Done("updated calc.py".into()));
+        let entries = engine.store.with(|db| db.entries("alice")).unwrap();
+        let read_entry = entries.iter().find(|e| e.role == "tool_result" && e.payload["tool_call_id"] == "c1").unwrap();
+        assert!(matches!(read_entry.lifecycle, EntryLifecycle::Superseded { reason: SupersedeReason::Mutated, .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

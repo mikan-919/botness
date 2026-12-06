@@ -211,6 +211,10 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, 
                 runner_path,
                 ephemeral: true,
                 as_root: o.as_root,
+                memory_limit: cfg.memory_limit.clone(),
+                cpus: cfg.cpus,
+                pids_limit: cfg.pids_limit,
+                network: cfg.network.clone(),
             };
             (Store::open(&t.join("botness.db"))?, spec)
         }
@@ -230,6 +234,10 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, 
                 runner_path,
                 ephemeral: false,
                 as_root: false,
+                memory_limit: cfg.memory_limit.clone(),
+                cpus: cfg.cpus,
+                pids_limit: cfg.pids_limit,
+                network: cfg.network.clone(),
             };
             (Store::open(&home.db())?, spec)
         }

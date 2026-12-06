@@ -294,6 +294,15 @@ pub struct Policy {
     /// true なら unattended（人が答えない前提で動かす）を使えない
     #[serde(default)]
     pub forbid_unattended: bool,
+    /// true なら全 Bot のコンテナでネットワークを切る（--network=none）
+    #[serde(default)]
+    pub forbid_network: bool,
+    /// コンテナのメモリ上限（例 "4g", "512m"）。Bot 側でこれより大きくできない
+    pub max_memory: Option<String>,
+    /// コンテナの CPU 上限（例 2.0）。Bot 側でこれより大きくできない
+    pub max_cpus: Option<f64>,
+    /// コンテナのプロセス数上限（例 512）。Bot 側でこれより大きくできない
+    pub max_pids: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -359,6 +368,14 @@ pub struct BotToml {
     pub unattended: Option<bool>,
     /// condense と促す注記を使うか（既定 true）。false で自動の Compaction を 75% で動かす
     pub condense: Option<bool>,
+    /// コンテナのメモリ上限（Docker の --memory と同じ形式、例 "2g", "512m"）
+    pub memory_limit: Option<String>,
+    /// コンテナの CPU 上限（Docker の --cpus、例 2.0）
+    pub cpus: Option<f64>,
+    /// コンテナのプロセス数上限（Docker の --pids-limit、例 256）
+    pub pids_limit: Option<u64>,
+    /// コンテナのネットワーク（例 "none", "bridge"。"host" は不可）
+    pub network: Option<String>,
     #[serde(default)]
     pub approval: Approval,
 }
@@ -380,6 +397,10 @@ pub struct BotConfig {
     pub run_as_root: bool,
     pub unattended: bool,
     pub condense: bool,
+    pub memory_limit: Option<String>,
+    pub cpus: Option<f64>,
+    pub pids_limit: Option<u64>,
+    pub network: Option<String>,
     pub approval: Approval,
 }
 
@@ -443,6 +464,71 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     if p.forbid_unattended && bot.unattended == Some(true) {
         return Err("unattended is forbidden by [policy] in config.toml".into());
     }
+    let network = match (p.forbid_network, bot.network) {
+        (true, Some(n)) if n != "none" => return Err(format!("network `{n}` is forbidden by [policy] forbid_network in config.toml")),
+        (true, _) => Some("none".into()),
+        (false, Some(n)) => {
+            if n == "host" || n.starts_with("container:") {
+                return Err(format!("network `{n}` is not allowed"));
+            }
+            Some(n)
+        }
+        (false, None) => None,
+    };
+    let memory_limit = match (&p.max_memory, bot.memory_limit) {
+        (Some(max), Some(want)) => {
+            let max_b = parse_memory_bytes(max).ok_or_else(|| format!("[policy] max_memory `{max}` is invalid"))?;
+            let want_b = parse_memory_bytes(&want).ok_or_else(|| format!("memory_limit `{want}` is invalid"))?;
+            if want_b > max_b {
+                return Err(format!("memory_limit `{want}` exceeds [policy] max_memory `{max}`"));
+            }
+            Some(want)
+        }
+        (Some(max), None) => {
+            let _ = parse_memory_bytes(max).ok_or_else(|| format!("[policy] max_memory `{max}` is invalid"))?;
+            Some(max.clone())
+        }
+        (None, Some(want)) => {
+            let _ = parse_memory_bytes(&want).ok_or_else(|| format!("memory_limit `{want}` is invalid"))?;
+            Some(want)
+        }
+        (None, None) => None,
+    };
+    let cpus = match (p.max_cpus, bot.cpus) {
+        (Some(max), Some(want)) => {
+            if want <= 0.0 || !want.is_finite() {
+                return Err(format!("cpus `{want}` must be positive"));
+            }
+            if want > max {
+                return Err(format!("cpus `{want}` exceeds [policy] max_cpus `{max}`"));
+            }
+            Some(want)
+        }
+        (Some(max), None) => Some(max),
+        (None, Some(want)) => {
+            if want <= 0.0 || !want.is_finite() {
+                return Err(format!("cpus `{want}` must be positive"));
+            }
+            Some(want)
+        }
+        (None, None) => None,
+    };
+    let pids_limit = match (p.max_pids, bot.pids_limit) {
+        (Some(max), Some(want)) => {
+            if want == 0 || want > max {
+                return Err(format!("pids_limit `{want}` exceeds [policy] max_pids `{max}`"));
+            }
+            Some(want)
+        }
+        (Some(max), None) => Some(max),
+        (None, Some(want)) => {
+            if want == 0 {
+                return Err("pids_limit must be positive".into());
+            }
+            Some(want)
+        }
+        (None, None) => None,
+    };
     let mut approval = bot.approval;
     approval.deny.extend(p.deny_tools.iter().cloned());
     approval.force_ask = p.ask_tools.clone();
@@ -461,8 +547,29 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         run_as_root: bot.run_as_root.unwrap_or(false),
         unattended: bot.unattended.unwrap_or(false),
         condense: bot.condense.unwrap_or(true),
+        memory_limit,
+        cpus,
+        pids_limit,
+        network,
         approval,
     })
+}
+
+/// Docker の --memory 形式（例 "512m", "4g", "1024k", "1048576"）をバイト数に直す
+pub fn parse_memory_bytes(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, mult) = match s.as_bytes().last().map(|b| b.to_ascii_lowercase()) {
+        Some(b'k') => (&s[..s.len() - 1], 1024u64),
+        Some(b'm') => (&s[..s.len() - 1], 1024u64 * 1024),
+        Some(b'g') => (&s[..s.len() - 1], 1024u64 * 1024 * 1024),
+        Some(b'b') => (&s[..s.len() - 1], 1u64),
+        _ => (s, 1u64),
+    };
+    let v: u64 = num.parse().ok()?;
+    (v > 0).then(|| v.checked_mul(mult)).flatten()
 }
 
 /// over で base を上書きする。テーブルは中身ごとに重ね、それ以外（配列も）は丸ごと置き換える
@@ -686,6 +793,39 @@ mod policy_tests {
         assert!(bot("model_provider = \"other\"\n").is_err(), "provider not allowed");
         assert!(bot("model_provider = \"main\"\ndocker_image = \"node:22\"\n").is_err(), "image not allowed");
         assert!(bot("model_provider = \"main\"\nrun_as_root = true\n").is_err(), "root forbidden");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn policy_enforces_resource_and_network_limits() {
+        let dir = std::env::temp_dir().join(format!("bn-pol-res-{}", std::process::id()));
+        let home = Home::new(&dir);
+        std::fs::create_dir_all(home.bot_dir("b")).unwrap();
+        std::fs::write(
+            home.config_toml(),
+            "[providers.main]\nkind = \"anthropic\"\n[policy]\nforbid_network = true\nmax_memory = \"2g\"\nmax_cpus = 2.0\nmax_pids = 256\n",
+        )
+        .unwrap();
+        let bot = |s: &str| {
+            std::fs::write(home.bot_dir("b").join("bot.toml"), s).unwrap();
+            load_bot(&home, Some("b"))
+        };
+        // 未指定なら [policy] の上限と network=none がそのまま入る
+        let cfg = bot("model_provider = \"main\"\n").unwrap();
+        assert_eq!(cfg.network.as_deref(), Some("none"));
+        assert_eq!(cfg.memory_limit.as_deref(), Some("2g"));
+        assert_eq!(cfg.cpus, Some(2.0));
+        assert_eq!(cfg.pids_limit, Some(256));
+        // 上限以下なら Bot 側でさらに絞れる
+        let tighter = bot("model_provider = \"main\"\nmemory_limit = \"512m\"\ncpus = 1.0\npids_limit = 128\nnetwork = \"none\"\n").unwrap();
+        assert_eq!(tighter.memory_limit.as_deref(), Some("512m"));
+        assert_eq!(tighter.cpus, Some(1.0));
+        assert_eq!(tighter.pids_limit, Some(128));
+        // 上限超え・ネットワーク解放は拒否
+        assert!(bot("model_provider = \"main\"\nmemory_limit = \"4g\"\n").is_err());
+        assert!(bot("model_provider = \"main\"\ncpus = 4.0\n").is_err());
+        assert!(bot("model_provider = \"main\"\npids_limit = 512\n").is_err());
+        assert!(bot("model_provider = \"main\"\nnetwork = \"bridge\"\n").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

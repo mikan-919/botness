@@ -334,6 +334,10 @@ impl Daemon {
             runner_path: self.runner_path.clone(),
             ephemeral: false,
             as_root: cfg.run_as_root,
+            memory_limit: cfg.memory_limit.clone(),
+            cpus: cfg.cpus,
+            pids_limit: cfg.pids_limit,
+            network: cfg.network.clone(),
         }
     }
 
@@ -513,7 +517,8 @@ impl Daemon {
             }
             let entries = self.store.with(|db| db.entries(id))?;
             let (mode, routine_run) = if engine::has_work(&entries) {
-                (Mode::Normal, None)
+                let saved = self.store.with(|db| db.bot(id))?.and_then(|b| b.active_mode).and_then(|m| Mode::parse(&m));
+                (saved.unwrap_or(Mode::Normal), None)
             } else {
                 let next = self.ingest_next(&rt)?;
                 if next.is_some() {
@@ -606,6 +611,7 @@ impl Daemon {
                             continue;
                         }
                     }
+                    self.store.with(|db| db.set_active_mode(id, Some(r.mode.as_str())))?;
                     self.engine.ingest(id, &first.request_id, "schedule", &format!("{}{}", prefix::routine_header(name, r.mode), first.content))?;
                     self.store.with(|db| db.delete_pending(first.msg_id))?;
                     // 一度きりのものは取り込んだら止める

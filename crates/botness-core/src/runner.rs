@@ -237,6 +237,11 @@ pub struct ContainerSpec {
     pub ephemeral: bool,
     /// ベンチマーク用: Docker の既定の権限で起動し、Bot のコマンドを root で実行する
     pub as_root: bool,
+    /// コンテナのリソース・ネットワーク制限
+    pub memory_limit: Option<String>,
+    pub cpus: Option<f64>,
+    pub pids_limit: Option<u64>,
+    pub network: Option<String>,
 }
 
 impl ContainerSpec {
@@ -309,6 +314,64 @@ fn prepare_dirs(spec: &ContainerSpec) -> Result<()> {
     Ok(())
 }
 
+fn docker_run_args(spec: &ContainerSpec, uid: u32, gid: u32) -> Result<Vec<String>> {
+    let mount = |h: &Path, c: &str| format!("{}:{c}", h.display());
+    let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--name".into(), spec.name.clone()];
+    if spec.ephemeral {
+        args.push("--rm".into());
+    }
+    if !spec.as_root {
+        args.extend(["--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=KILL"].map(String::from));
+    } else {
+        args.extend(["-e", "BOTNESS_EXEC_ROOT=1"].map(String::from));
+    }
+    if let Some(m) = &spec.memory_limit {
+        args.push("--memory".into());
+        args.push(m.clone());
+    }
+    if let Some(c) = spec.cpus {
+        args.push("--cpus".into());
+        args.push(format!("{c}"));
+    }
+    if let Some(p) = spec.pids_limit {
+        args.push("--pids-limit".into());
+        args.push(p.to_string());
+    }
+    if let Some(n) = &spec.network {
+        args.push("--network".into());
+        args.push(n.clone());
+    }
+    args.extend(
+        [
+            "--init",
+            "--user",
+            "0:0",
+            "--label",
+            "botness=1",
+            "--entrypoint",
+            "/usr/local/bin/botness-runner",
+        ]
+        .map(String::from),
+    );
+    for (k, v) in [("BOTNESS_HOST_UID", uid), ("BOTNESS_HOST_GID", gid)] {
+        args.push("-e".into());
+        args.push(format!("{k}={v}"));
+    }
+    for (h, c) in [
+        (spec.run_dir.as_path(), "/run/botness"),
+        (spec.workspace.as_path(), "/workspace"),
+        (spec.shared.as_path(), "/shared"),
+        (spec.artifacts.as_path(), "/artifacts"),
+    ] {
+        args.push("-v".into());
+        args.push(mount(&h.canonicalize().unwrap_or_else(|_| h.to_path_buf()), c));
+    }
+    args.push("-v".into());
+    args.push(format!("{}:/usr/local/bin/botness-runner:ro", spec.runner_path.display()));
+    args.push(spec.image.clone());
+    Ok(args)
+}
+
 /// コンテナを起動（既存なら start）して runner に接続する。戻り値は (container_id, client)
 pub async fn ensure_container(spec: &ContainerSpec) -> Result<(String, RunnerClient)> {
     prepare_dirs(spec)?;
@@ -321,44 +384,7 @@ pub async fn ensure_container(spec: &ContainerSpec) -> Result<(String, RunnerCli
         }
         None => {
             let (uid, gid) = host_ids();
-            let mount = |h: &Path, c: &str| format!("{}:{c}", h.display());
-            let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--name".into(), spec.name.clone()];
-            if spec.ephemeral {
-                args.push("--rm".into());
-            }
-            if !spec.as_root {
-                args.extend(["--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=KILL"].map(String::from));
-            } else {
-                args.extend(["-e", "BOTNESS_EXEC_ROOT=1"].map(String::from));
-            }
-            args.extend(
-                [
-                    "--init",
-                    "--user",
-                    "0:0",
-                    "--label",
-                    "botness=1",
-                    "--entrypoint",
-                    "/usr/local/bin/botness-runner",
-                ]
-                .map(String::from),
-            );
-            for (k, v) in [("BOTNESS_HOST_UID", uid), ("BOTNESS_HOST_GID", gid)] {
-                args.push("-e".into());
-                args.push(format!("{k}={v}"));
-            }
-            for (h, c) in [
-                (spec.run_dir.as_path(), "/run/botness"),
-                (spec.workspace.as_path(), "/workspace"),
-                (spec.shared.as_path(), "/shared"),
-                (spec.artifacts.as_path(), "/artifacts"),
-            ] {
-                args.push("-v".into());
-                args.push(mount(&h.canonicalize()?, c));
-            }
-            args.push("-v".into());
-            args.push(format!("{}:/usr/local/bin/botness-runner:ro", spec.runner_path.display()));
-            args.push(spec.image.clone());
+            let args = docker_run_args(spec, uid, gid)?;
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match docker(&refs).await {
                 Ok(id) => id,
@@ -399,5 +425,31 @@ mod tests {
         // テスト実行ファイル自身は動的リンク（gnu）
         assert!(!super::is_static_elf(&std::env::current_exe().unwrap()));
         assert!(!super::is_static_elf(std::path::Path::new("/nonexistent")));
+    }
+
+    #[test]
+    fn docker_run_args_include_resource_and_network_limits() {
+        let spec = super::ContainerSpec {
+            name: "botness-test".into(),
+            image: "ubuntu:24.04".into(),
+            run_dir: "/tmp/r".into(),
+            workspace: "/tmp/w".into(),
+            shared: "/tmp/s".into(),
+            artifacts: "/tmp/a".into(),
+            runner_path: "/tmp/runner".into(),
+            ephemeral: true,
+            as_root: false,
+            memory_limit: Some("2g".into()),
+            cpus: Some(1.5),
+            pids_limit: Some(256),
+            network: Some("none".into()),
+        };
+        let args = super::docker_run_args(&spec, 1000, 1000).unwrap();
+        let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--memory", "2g"));
+        assert!(has_pair("--cpus", "1.5"));
+        assert!(has_pair("--pids-limit", "256"));
+        assert!(has_pair("--network", "none"));
+        assert!(args.iter().any(|a| a == "--cap-drop=ALL"));
     }
 }

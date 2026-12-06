@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS bots (
     container_id    TEXT,
     turn_count      INTEGER NOT NULL DEFAULT 0,
     shared_seen_id  INTEGER NOT NULL DEFAULT 0,
+    active_mode     TEXT,
     updated_at      INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS context_entries (
@@ -194,6 +195,7 @@ pub struct BotRow {
     pub container_id: Option<String>,
     pub turn_count: u64,
     pub shared_seen_id: i64,
+    pub active_mode: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -382,6 +384,8 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.execute_batch(SCHEMA)?;
+        // 既存の DB に active_mode 列が無ければ足す（すでにあれば無視）
+        let _ = conn.execute("ALTER TABLE bots ADD COLUMN active_mode TEXT", []);
         Ok(Store { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -435,7 +439,7 @@ impl Db<'_> {
         Ok(self
             .0
             .query_row(
-                "SELECT bot_id, name, status, model_id, context_window, container_id, turn_count, shared_seen_id FROM bots WHERE bot_id = ?1",
+                "SELECT bot_id, name, status, model_id, context_window, container_id, turn_count, shared_seen_id, active_mode FROM bots WHERE bot_id = ?1",
                 [bot_id],
                 |r| {
                     Ok(BotRow {
@@ -447,10 +451,16 @@ impl Db<'_> {
                         container_id: r.get(5)?,
                         turn_count: r.get::<_, i64>(6)? as u64,
                         shared_seen_id: r.get(7)?,
+                        active_mode: r.get(8)?,
                     })
                 },
             )
             .optional()?)
+    }
+
+    pub fn set_active_mode(&self, bot_id: &str, mode: Option<&str>) -> Result<()> {
+        self.0.execute("UPDATE bots SET active_mode = ?2, updated_at = ?3 WHERE bot_id = ?1", params![bot_id, mode, now_ms()])?;
+        Ok(())
     }
 
     pub fn bot_ids(&self) -> Result<Vec<String>> {
