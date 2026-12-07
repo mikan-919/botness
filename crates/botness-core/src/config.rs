@@ -146,6 +146,38 @@ impl Home {
     pub fn bots_dir(&self) -> PathBuf {
         self.root.join("bots")
     }
+    pub fn groups_dir(&self) -> PathBuf {
+        self.root.join("groups")
+    }
+    /// ワーカーグループ（groups/<g>/bot.toml に workers = N）のメンバー `<g>-1`〜`<g>-N`。グループでなければ None
+    pub fn group_members(&self, group: &str) -> Option<Vec<String>> {
+        if !valid_bot_id(group) {
+            return None;
+        }
+        let t: toml::Table = toml::from_str(&std::fs::read_to_string(self.groups_dir().join(group).join("bot.toml")).ok()?).ok()?;
+        let n = t.get("workers")?.as_integer().filter(|n| *n > 0)?;
+        Some((1..=n).map(|i| format!("{group}-{i}")).collect())
+    }
+    /// ワーカーグループの各メンバーの bots/<g>-<i>/ を作り、共有するファイルをグループへのシンボリックリンクにする。
+    /// すでにあるファイルは触らない（メンバーごとに上書きできる）。routines は共有しない（同じ時刻に N 台が起きるため）。
+    /// ponytail: workers を減らしても余ったメンバーは消さない（タイムラインを失うので）。消すときは人が bots/<g>-<i> を片付ける
+    pub fn sync_groups(&self) -> std::io::Result<()> {
+        for e in std::fs::read_dir(self.groups_dir()).into_iter().flatten().flatten() {
+            let Some(g) = e.file_name().to_str().map(String::from) else { continue };
+            let Some(members) = self.group_members(&g) else { continue };
+            for m in members {
+                let dir = self.bot_dir(&m);
+                std::fs::create_dir_all(&dir)?;
+                for f in ["bot.toml", "SOUL.md", "AGENTS.md", "MEMORY.md", "skills"] {
+                    let link = dir.join(f);
+                    if link.symlink_metadata().is_err() {
+                        std::os::unix::fs::symlink(Path::new("../../groups").join(&g).join(f), &link)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn bot_dir(&self, bot: &str) -> PathBuf {
         self.bots_dir().join(bot)
     }
@@ -443,6 +475,10 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
             return Err(format!("bad bot_id `{id}`: only [a-z0-9_-] allowed"));
         }
         let mut own: toml::Table = read_toml(&home.bot_dir(id).join("bot.toml"), true)?;
+        // ワーカーグループの bot.toml は全メンバーで共有するので、名前は bot_id にする（name は一意）
+        if own.remove("workers").is_some() {
+            own.remove("name");
+        }
         if let Some(p) = own.remove("extends") {
             let p = p.as_str().ok_or("bot.toml: extends must be a string")?;
             let profile = g.profiles.get(p).ok_or_else(|| format!("profile `{p}` not defined in config.toml"))?;
@@ -938,5 +974,32 @@ mod policy_tests {
         assert_eq!(proj.scripts[0].description, "Dev server");
         assert_eq!(proj.scripts[1].name, "test");
         assert_eq!(proj.scripts[1].cmd, "cargo test");
+    }
+
+    #[test]
+    fn worker_group_expands_into_bots_sharing_soul_and_memory() {
+        let home = Home::new(std::env::temp_dir().join(format!("botness-group-test-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&home.root);
+        let g = home.groups_dir().join("web");
+        std::fs::create_dir_all(&g).unwrap();
+        std::fs::write(home.config_toml(), "[providers.a]\nkind = \"openai_compat\"\n").unwrap();
+        std::fs::write(g.join("bot.toml"), "workers = 2\nname = \"web\"\nmodel_provider = \"a\"\n").unwrap();
+        std::fs::write(g.join("SOUL.md"), "frontend worker").unwrap();
+        // web-2 は自分の AGENTS.md を持っている（上書き）
+        std::fs::create_dir_all(home.bot_dir("web-2")).unwrap();
+        std::fs::write(home.bot_dir("web-2").join("AGENTS.md"), "own").unwrap();
+        home.sync_groups().unwrap();
+        home.sync_groups().unwrap(); // 2 回目は何もしない
+        assert_eq!(home.group_members("web"), Some(vec!["web-1".into(), "web-2".into()]));
+        assert_eq!(home.group_members("web-1"), None);
+        assert_eq!(home.list_bots(), vec!["web-1", "web-2"]);
+        assert_eq!(std::fs::read_to_string(home.bot_dir("web-2").join("SOUL.md")).unwrap(), "frontend worker");
+        assert_eq!(std::fs::read_to_string(home.bot_dir("web-2").join("AGENTS.md")).unwrap(), "own");
+        // MEMORY.md はまだ無いが、メンバーが書くとグループのファイルになり全員に見える
+        std::fs::write(home.bot_dir("web-1").join("MEMORY.md"), "learned").unwrap();
+        assert_eq!(std::fs::read_to_string(home.bot_dir("web-2").join("MEMORY.md")).unwrap(), "learned");
+        // 名前は一意でなければならないので bot_id になる
+        assert_eq!(load_bot(&home, Some("web-1")).unwrap().name, "web-1");
+        std::fs::remove_dir_all(&home.root).unwrap();
     }
 }

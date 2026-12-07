@@ -101,18 +101,28 @@ pub fn deliver_mention(store: &Store, host: &dyn Host, from: &str, key: &str, ta
 }
 
 /// 人間の PostGroupMessage。宛先が無ければエラー
-pub fn post_group_message(store: &Store, host: &dyn Host, request_id: &str, content: &str) -> Result<Vec<String>> {
-    let targets = deliver_human_mentions(store, host, request_id, content, None)?;
+pub fn post_group_message(store: &Store, host: &dyn Host, request_id: &str, content: &str, members: &dyn Fn(&str) -> Option<Vec<String>>) -> Result<Vec<String>> {
+    let targets = deliver_human_mentions(store, host, request_id, content, None, members)?;
     if targets.is_empty() {
         anyhow::bail!("no registered @bot_id in the message");
     }
     Ok(targets)
 }
 
-/// 人間の発言中の @bot に届ける。via は人間が直接話しかけている Bot で、そちらには本文が別に届くので除く
-pub fn deliver_human_mentions(store: &Store, host: &dyn Host, request_id: &str, content: &str, via: Option<&str>) -> Result<Vec<String>> {
+/// 人間の発言中の @bot に届ける。via は人間が直接話しかけている Bot で、そちらには本文が別に届くので除く。
+/// ワーカーグループ宛て（@web）は空いているメンバー 1 台に届ける
+pub fn deliver_human_mentions(store: &Store, host: &dyn Host, request_id: &str, content: &str, via: Option<&str>, members: &dyn Fn(&str) -> Option<Vec<String>>) -> Result<Vec<String>> {
     let registered = store.with(|db| db.bot_ids())?;
-    let targets: Vec<String> = parse_mentions(content).into_iter().filter(|m| registered.contains(m) && Some(m.as_str()) != via).collect();
+    let mut targets: Vec<String> = Vec::new();
+    for m in parse_mentions(content) {
+        let m = match members(&m) {
+            Some(ms) => pick_member(store, &ms)?,
+            None => m,
+        };
+        if registered.contains(&m) && Some(m.as_str()) != via && !targets.contains(&m) {
+            targets.push(m);
+        }
+    }
     let header = match via {
         Some(b) => format!("[the human mentioned you in a message to @{b}]"),
         None => "[group message from the human]".to_string(),
@@ -128,6 +138,16 @@ pub fn deliver_human_mentions(store: &Store, host: &dyn Host, request_id: &str, 
     Ok(targets)
 }
 
+
+/// グループ宛てのメンションを届けるメンバー: 空いている（idle）最初のメンバー。全員ふさがっていれば最初のメンバー（後で読む）
+pub fn pick_member(store: &Store, members: &[String]) -> Result<String> {
+    for m in members {
+        if store.with(|db| db.bot(m))?.is_some_and(|b| b.status == botness_protocol::BotStatus::Idle) {
+            return Ok(m.clone());
+        }
+    }
+    members.first().cloned().ok_or_else(|| anyhow::anyhow!("the group has no workers"))
+}
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -155,7 +175,8 @@ pub fn task_message(t: &SharedTask) -> String {
 /// 人の承認の段は人が答えるまで待つので、リースで取り返さない（1 年）
 const HUMAN_GATE_LEASE_MS: i64 = 365 * 24 * 3600 * 1000;
 
-pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) -> Result<Vec<(String, String, i64)>> {
+/// members はワーカーグループ名をメンバーの bot_id に引く（グループでなければ None）。グループ宛てのタスクは空いているメンバーが取る
+pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool, members: &dyn Fn(&str) -> Option<Vec<String>>) -> Result<Vec<(String, String, i64)>> {
     let now = now_ms();
     store.with(|db| db.expire_leases(now))?;
     let all = store.with(|db| db.shared_tasks(None))?;
@@ -171,8 +192,8 @@ pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) 
                 let waiting = all.iter().filter(|x| x.status == "open" && x.depends_on.contains(&failed.task_id)).count();
                 let item = store.with(|db| {
                     db.create_item(
-                        // 人の承認の段が止められたときは、その手順を作った Bot に知らせる
-                        failed.target_bot.strip_prefix("human:").unwrap_or(&failed.target_bot),
+                        // 人の承認の段が止められたときは、その手順を作った Bot に知らせる。グループ宛てなら取ったメンバーに
+                        failed.target_bot.strip_prefix("human:").or(failed.claimed_by.as_deref()).unwrap_or(&failed.target_bot),
                         "ask",
                         false,
                         &format!("{} failed", failed.scope),
@@ -208,13 +229,15 @@ pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool) 
             }
             continue;
         }
-        if !t.depends_on.iter().all(|d| status(d) == Some("done")) || busy.contains(&t.target_bot) || !is_idle(&t.target_bot) {
+        if !t.depends_on.iter().all(|d| status(d) == Some("done")) {
             continue;
         }
-        let Some(attempt) = store.with(|db| db.claim_shared_task(&t.task_id, &t.target_bot, LEASE_MS))? else { continue };
-        store.with(|db| db.push_pending(&t.target_bot, &format!("shared_task:{}:{attempt}", t.task_id), "shared_task", &task_message(t)))?;
-        busy.push(t.target_bot.clone());
-        started.push((t.target_bot.clone(), t.task_id.clone(), attempt));
+        let candidates = members(&t.target_bot).unwrap_or_else(|| vec![t.target_bot.clone()]);
+        let Some(bot) = candidates.into_iter().find(|b| !busy.contains(b) && is_idle(b)) else { continue };
+        let Some(attempt) = store.with(|db| db.claim_shared_task(&t.task_id, &bot, LEASE_MS))? else { continue };
+        store.with(|db| db.push_pending(&bot, &format!("shared_task:{}:{attempt}", t.task_id), "shared_task", &task_message(t)))?;
+        busy.push(bot.clone());
+        started.push((bot, t.task_id.clone(), attempt));
     }
     Ok(started)
 }
@@ -257,7 +280,7 @@ mod tests {
             })
             .unwrap();
         // 前の段が終わるまでは聞かない
-        dispatch(&s, &host, &|_| false).unwrap();
+        dispatch(&s, &host, &|_| false, &|_| None).unwrap();
         assert!(s.with(|db| db.open_items(None)).unwrap().is_empty());
         s.with(|db| {
             let at = db.claim_shared_task(&dep, "a", 1000)?.unwrap();
@@ -265,7 +288,7 @@ mod tests {
         })
         .unwrap();
         for _ in 0..3 {
-            dispatch(&s, &host, &|_| true).unwrap();
+            dispatch(&s, &host, &|_| true, &|_| None).unwrap();
         }
         let items = s.with(|db| db.open_items(None)).unwrap();
         assert_eq!(items.len(), 1, "{items:?}");
@@ -293,7 +316,7 @@ mod tests {
             .unwrap();
         // 何度ディスパッチしても、失敗した側の Bot に 1 件だけ
         for _ in 0..3 {
-            assert!(dispatch(&s, &host, &|_| true).unwrap().is_empty());
+            assert!(dispatch(&s, &host, &|_| true, &|_| None).unwrap().is_empty());
         }
         let items = s.with(|db| db.open_items(None)).unwrap();
         assert_eq!(items.len(), 1, "{items:?}");
@@ -301,12 +324,12 @@ mod tests {
         assert!(items[0].payload["question"].as_str().unwrap().contains("2 task(s)"));
         // Dismiss しても、同じ失敗についてはもう出さない
         s.with(|db| db.resolve_item(&items[0].item_id, "dismissed", None)).unwrap();
-        dispatch(&s, &host, &|_| true).unwrap();
+        dispatch(&s, &host, &|_| true, &|_| None).unwrap();
         assert!(s.with(|db| db.open_items(None)).unwrap().is_empty());
         assert!(s.with(|db| db.failure_notified(&dep, a)).unwrap());
         // やり直すと open に戻り、もう一度ディスパッチされる
         assert!(s.with(|db| db.reopen_shared_task(&dep)).unwrap());
-        let started = dispatch(&s, &host, &|_| true).unwrap();
+        let started = dispatch(&s, &host, &|_| true, &|_| None).unwrap();
         assert_eq!(started.iter().map(|(b, t, _)| (b.as_str(), t.as_str())).collect::<Vec<_>>(), vec![("fe", dep.as_str())]);
     }
 
@@ -337,5 +360,26 @@ mod tests {
         assert_eq!(s.with(|db| db.pending("b")).unwrap().len(), 1);
         assert!(deliver_mention(&s, &host, "a", "call_3", "a", "me").is_err(), "no self-mention");
         assert!(deliver_mention(&s, &host, "a", "call_4", "zz", "who").is_err(), "unknown bot");
+    }
+
+    #[test]
+    fn group_task_goes_to_an_idle_member() {
+        use crate::channel::ChannelHost;
+        let s = Store::open_in_memory().unwrap();
+        let host = ChannelHost { channels: vec![] };
+        let (t1, t2, t3) = s
+            .with(|db| {
+                db.upsert_bot("web-1", "web-1", "p", "m", 1)?;
+                db.upsert_bot("web-2", "web-2", "p", "m", 1)?;
+                Ok((db.create_shared_task("web", "a", "p", &[])?, db.create_shared_task("web", "b", "p", &[])?, db.create_shared_task("web", "c", "p", &[])?))
+            })
+            .unwrap();
+        let members = |g: &str| (g == "web").then(|| vec!["web-1".to_string(), "web-2".to_string()]);
+        // web-1 は作業中。空いている web-2 が 1 件だけ取り、残りは待つ
+        let started = dispatch(&s, &host, &|b| b != "web-1", &members).unwrap();
+        assert_eq!(started.iter().map(|(b, t, _)| (b.as_str(), t.as_str())).collect::<Vec<_>>(), vec![("web-2", t1.as_str())]);
+        assert_eq!(s.with(|db| db.shared_task(&t1)).unwrap().unwrap().claimed_by.as_deref(), Some("web-2"));
+        let started = dispatch(&s, &host, &|_| true, &members).unwrap();
+        assert_eq!(started.iter().map(|(b, t, _)| (b.as_str(), t.as_str())).collect::<Vec<_>>(), vec![("web-1", t2.as_str()), ("web-2", t3.as_str())]);
     }
 }

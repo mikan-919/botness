@@ -180,7 +180,10 @@ async fn run() -> Result<()> {
         }
     }
 
-    // 既存 Bot の取り込みと再開
+    // ワーカーグループのメンバーを bots/ に展開してから、既存 Bot を取り込んで再開する
+    if let Err(e) = home.sync_groups() {
+        eprintln!("botnessd: groups: {e}");
+    }
     for id in home.list_bots() {
         let d = d.clone();
         tokio::spawn(async move {
@@ -742,7 +745,7 @@ impl Daemon {
                 _ = tokio::time::sleep(Duration::from_millis(delm::SWEEP_MS)) => {}
             }
             let d = self.clone();
-            match delm::dispatch(&self.store, self.engine.host.as_ref(), &move |b| d.is_idle(b)) {
+            match delm::dispatch(&self.store, self.engine.host.as_ref(), &move |b| d.is_idle(b), &|g| self.home.group_members(g)) {
                 Ok(started) => {
                     for (bot, task, attempt) in &started {
                         eprintln!("botnessd: shared task {task} (attempt {attempt}) → {bot}");
@@ -1111,10 +1114,10 @@ impl Daemon {
                 }
                 self.kick(&bot_id);
                 // 本文中の @bot にも届ける（添付の中身の @ は拾わないよう、展開前の本文で探す）
-                delm::deliver_human_mentions(&self.store, self.engine.host.as_ref(), &request_id, &content, Some(&bot_id))?;
+                delm::deliver_human_mentions(&self.store, self.engine.host.as_ref(), &request_id, &content, Some(&bot_id), &|g| self.home.group_members(g))?;
             }
             TuiToDaemon::PostGroupMessage { request_id, content } => {
-                delm::post_group_message(&self.store, self.engine.host.as_ref(), &request_id, &content)?;
+                delm::post_group_message(&self.store, self.engine.host.as_ref(), &request_id, &content, &|g| self.home.group_members(g))?;
             }
             TuiToDaemon::ResolveItem { item_id, decision } => {
                 self.engine.resolve_item(&item_id, decision)?;
@@ -1283,7 +1286,7 @@ impl Daemon {
                 .await?;
                 // この Bot が受けた shared task の受け渡し場所（新しい順）
                 let art = self.home.artifacts();
-                let mut tasks: Vec<_> = self.store.with(|db| db.shared_tasks(None))?.into_iter().filter(|t| t.target_bot == bot_id).collect();
+                let mut tasks: Vec<_> = self.store.with(|db| db.shared_tasks(None))?.into_iter().filter(|t| t.target_bot == bot_id || t.claimed_by.as_deref() == Some(bot_id.as_str())).collect();
                 tasks.reverse();
                 let artifacts = tasks
                     .into_iter()

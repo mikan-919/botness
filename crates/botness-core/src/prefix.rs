@@ -108,6 +108,12 @@ pub fn system_prompt(home: &Home, bot_id: &str, name: &str, condense: bool) -> S
     let dir = home.bot_dir(bot_id);
     let base = if condense { BASE.replacen("\nA reply without tool calls", &format!("\n{CONDENSE}A reply without tool calls"), 1) } else { BASE.to_string() };
     let mut s = format!("{base}\n\nYour bot_id is `{bot_id}` (name: {name}).");
+    if let Some((g, members)) = bot_id.rsplit_once('-').and_then(|(g, _)| Some((g, home.group_members(g)?))).filter(|(_, m)| m.iter().any(|m| m == bot_id)) {
+        s.push_str(&format!(
+            "\nYou are one of the workers of the group `{g}` ({}). Tasks and mentions sent to `{g}` go to whichever worker is idle. SOUL.md, AGENTS.md, MEMORY.md and skills are shared with the other workers, and they may change MEMORY.md while you work: call read_memory right before update_memory and keep what they added.",
+            members.join(", ")
+        ));
+    }
     for (title, file, note) in [
         ("AGENTS.md (absolute rules from the human; you cannot edit this)", "AGENTS.md", ""),
         ("SOUL.md (your role and collaboration style; change it only via propose_soul_edit)", "SOUL.md", ""),
