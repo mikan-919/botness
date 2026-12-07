@@ -65,6 +65,12 @@ impl Host for DaemonHost {
 const SUBAGENTS_SHOWN: usize = 8;
 /// wake がエラーで終わったときに自分でやり直す回数
 const WORK_RETRIES: u32 = 5;
+/// 自動で増やしたワーカーを休止させるまでの無操作時間（分）
+const SCALED_IDLE_STOP_MINUTES: u64 = 10;
+/// 自動で増やしてから次に増やせるまでの間隔
+const SCALE_COOLDOWN: Duration = Duration::from_secs(60);
+/// 自己修復の確認間隔
+const HEAL_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 struct Worker {
@@ -100,6 +106,8 @@ struct Daemon {
     push: Option<Arc<push::Push>>,
     /// daemon 起動時刻（Health の稼働時間用）
     started_at: std::time::Instant,
+    /// ワーカーグループを最後に自動で増やした時刻。増やした Bot が起ききる前に続けて増やさないため
+    scaled_at: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 #[tokio::main]
@@ -150,6 +158,7 @@ async fn run() -> Result<()> {
         terms: Arc::default(),
         push: push.clone(),
         started_at: std::time::Instant::now(),
+        scaled_at: Mutex::default(),
     });
 
     let _ = std::fs::remove_file(home.daemon_sock());
@@ -213,6 +222,7 @@ async fn run() -> Result<()> {
     tokio::spawn(d.clone().heartbeats());
     tokio::spawn(d.clone().scheduler());
     tokio::spawn(d.clone().hibernator());
+    tokio::spawn(d.clone().healer());
 
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -702,7 +712,10 @@ impl Daemon {
                 let idle_mins = {
                     let g = slot.rt.lock().await;
                     match g.as_ref() {
-                        Some(rt) if rt.cfg.container.is_none() && rt.shared_task.lock().unwrap().is_none() => rt.cfg.idle_stop_minutes,
+                        // 自動で増やしたワーカー（workers を超えた分）は、指定が無くても 10 分で休止させる（縮小）
+                        Some(rt) if rt.cfg.container.is_none() && rt.shared_task.lock().unwrap().is_none() => {
+                            rt.cfg.idle_stop_minutes.or_else(|| self.home.group_of(&slot.id).filter(|(_, i, min)| i > min).map(|_| SCALED_IDLE_STOP_MINUTES))
+                        }
                         _ => None,
                     }
                 };
@@ -756,6 +769,84 @@ impl Daemon {
                     }
                 }
                 Err(e) => self.error("dispatch", &e),
+            }
+            if let Err(e) = self.autoscale() {
+                self.error("autoscale", &e);
+            }
+        }
+    }
+
+    /// ワーカーグループの自動拡大（HPA 相当）: 始められるグループ宛てのタスクが残っていて、空いているメンバーがいなければ 1 台足す。
+    /// 縮小は休止（hibernator）で行う。休止中のメンバーは空き扱いなので、増やす前にそちらが起こされる。
+    /// ponytail: 待ちタスク数に関係なく 1 分に 1 台ずつ。急に大量に積まれる使い方なら、待ち数に応じてまとめて増やす
+    fn autoscale(self: &Arc<Self>) -> Result<()> {
+        let tasks = self.store.with(|db| db.shared_tasks(None))?;
+        let done = |id: &str| tasks.iter().any(|t| t.task_id == id && t.status == "done");
+        for g in self.home.groups() {
+            let ready = tasks.iter().any(|t| t.target_bot == g && t.status == "open" && t.depends_on.iter().all(|d| done(d)));
+            let members = self.home.group_members(&g).unwrap_or_default();
+            if !ready || members.iter().any(|m| self.is_idle(m)) {
+                continue;
+            }
+            if self.scaled_at.lock().unwrap().get(&g).is_some_and(|t| t.elapsed() < SCALE_COOLDOWN) {
+                continue;
+            }
+            let Some(id) = self.home.scale_up_group(&g)? else { continue };
+            self.scaled_at.lock().unwrap().insert(g.clone(), std::time::Instant::now());
+            eprintln!("botnessd: scaling group {g} up: {id}");
+            let d = self.clone();
+            tokio::spawn(async move {
+                match d.register(&id, true).await {
+                    Ok(()) => d.emit(d.snapshot()),
+                    Err(e) => d.error(&format!("start {id}"), &e),
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// 自己修復: 動いているはずの Bot の runner に応答が無ければ（コンテナが落ちた・消された）、コンテナを起動し直す。
+    /// 起動に失敗して Error のままの Bot もやり直す。失敗が続けば間隔を 30 秒から倍々（上限 8 分）に空ける
+    async fn healer(self: Arc<Self>) {
+        let mut backoff: HashMap<String, (u32, std::time::Instant)> = HashMap::new();
+        loop {
+            tokio::time::sleep(HEAL_INTERVAL).await;
+            let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap().values().cloned().collect();
+            for slot in slots {
+                if slot.worker.lock().unwrap().running {
+                    continue;
+                }
+                let status = self.store.with(|db| Ok(db.bot(&slot.id)?.map(|b| b.status))).ok().flatten();
+                if matches!(status, None | Some(BotStatus::Stopped) | Some(BotStatus::Sleeping)) {
+                    continue;
+                }
+                let rt = slot.rt.lock().await.clone();
+                let healthy = match &rt {
+                    Some(rt) => rt.runner.ping().await.is_ok(),
+                    // 起動していないのは、起動に失敗したときだけ直す
+                    None => status != Some(BotStatus::Error),
+                };
+                if healthy {
+                    backoff.remove(&slot.id);
+                    continue;
+                }
+                if backoff.get(&slot.id).is_some_and(|(_, next)| std::time::Instant::now() < *next) {
+                    continue;
+                }
+                let Ok(cfg) = config::load_bot(&self.home, Some(&slot.id)) else { continue };
+                eprintln!("botnessd: {} is not responding; restarting its container", slot.id);
+                slot.rt.lock().await.take();
+                match self.start_inner(&slot, cfg, true).await {
+                    Ok(()) => {
+                        backoff.remove(&slot.id);
+                        self.emit(self.snapshot());
+                    }
+                    Err(e) => {
+                        self.error(&format!("heal {}", slot.id), &e);
+                        let n = backoff.get(&slot.id).map_or(0, |(n, _)| *n) + 1;
+                        backoff.insert(slot.id.clone(), (n, std::time::Instant::now() + HEAL_INTERVAL * (1 << (n - 1).min(4))));
+                    }
+                }
             }
         }
     }
