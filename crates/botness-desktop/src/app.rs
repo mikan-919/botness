@@ -1880,6 +1880,8 @@ impl Render for BotnessApp {
                 let main_area = if let Some(sp) = split_pane {
                     let avail = (f32::from(view.width) - 232. - side_w).max(400.);
                     let left_w = (avail * self.split_ratio).clamp(260., (avail - 260.).max(260.));
+                    // メイン Bot のツールバーが右ペインの Swap / × に重ならないよう、右ペイン分だけ左へ寄せる
+                    side_w += (avail - left_w).max(0.);
                     let split_handle = div()
                         .id("split-resize")
                         .w(px(5.))
