@@ -250,12 +250,36 @@ impl ContainerSpec {
     }
 }
 
+fn container_cli() -> String {
+    std::env::var("BOTNESS_CONTAINER_RUNTIME").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "docker".into())
+}
+
 async fn docker(args: &[&str]) -> Result<String> {
-    let out = tokio::process::Command::new("docker").args(args).output().await.context("run docker")?;
+    let cli = container_cli();
+    let out = tokio::process::Command::new(&cli).args(args).output().await.with_context(|| format!("run {cli}"))?;
     if !out.status.success() {
-        bail!("docker {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
+        bail!("{cli} {}: {}", args.first().unwrap_or(&""), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `docker info` の出力から rootless Docker / Podman / Docker Desktop (macOS) などの UID 互換モード要否を判定する
+pub fn is_compat_runtime_info(info: &str) -> bool {
+    let lc = info.to_ascii_lowercase();
+    lc.contains("rootless") || lc.contains("docker desktop") || lc.contains("orbstack") || lc.contains("colima") || lc.contains("podman")
+}
+
+async fn detect_compat_uid() -> bool {
+    if std::env::var("BOTNESS_COMPAT_UID").as_deref() == Ok("1") {
+        return true;
+    }
+    if std::env::var("BOTNESS_COMPAT_UID").as_deref() == Ok("0") {
+        return false;
+    }
+    if cfg!(target_os = "macos") || container_cli().to_ascii_lowercase().contains("podman") {
+        return true;
+    }
+    docker(&["info", "-f", "{{.SecurityOptions}} {{.OperatingSystem}}"]).await.map(|s| is_compat_runtime_info(&s)).unwrap_or(false)
 }
 
 pub fn host_ids() -> (u32, u32) {
@@ -314,7 +338,7 @@ fn prepare_dirs(spec: &ContainerSpec) -> Result<()> {
     Ok(())
 }
 
-fn docker_run_args(spec: &ContainerSpec, uid: u32, gid: u32) -> Result<Vec<String>> {
+fn docker_run_args(spec: &ContainerSpec, uid: u32, gid: u32, compat_uid: bool) -> Result<Vec<String>> {
     let mount = |h: &Path, c: &str| format!("{}:{c}", h.display());
     let mut args: Vec<String> = vec!["run".into(), "-d".into(), "--name".into(), spec.name.clone()];
     if spec.ephemeral {
@@ -324,6 +348,9 @@ fn docker_run_args(spec: &ContainerSpec, uid: u32, gid: u32) -> Result<Vec<Strin
         args.extend(["--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=KILL"].map(String::from));
     } else {
         args.extend(["-e", "BOTNESS_EXEC_ROOT=1"].map(String::from));
+    }
+    if compat_uid {
+        args.extend(["-e", "BOTNESS_COMPAT_UID=1"].map(String::from));
     }
     if let Some(m) = &spec.memory_limit {
         args.push("--memory".into());
@@ -384,7 +411,8 @@ pub async fn ensure_container(spec: &ContainerSpec) -> Result<(String, RunnerCli
         }
         None => {
             let (uid, gid) = host_ids();
-            let args = docker_run_args(spec, uid, gid)?;
+            let compat = detect_compat_uid().await;
+            let args = docker_run_args(spec, uid, gid, compat)?;
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match docker(&refs).await {
                 Ok(id) => id,
@@ -444,12 +472,17 @@ mod tests {
             pids_limit: Some(256),
             network: Some("none".into()),
         };
-        let args = super::docker_run_args(&spec, 1000, 1000).unwrap();
+        let args = super::docker_run_args(&spec, 1000, 1000, true).unwrap();
         let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
         assert!(has_pair("--memory", "2g"));
         assert!(has_pair("--cpus", "1.5"));
         assert!(has_pair("--pids-limit", "256"));
         assert!(has_pair("--network", "none"));
+        assert!(has_pair("-e", "BOTNESS_COMPAT_UID=1"));
         assert!(args.iter().any(|a| a == "--cap-drop=ALL"));
+        assert!(super::is_compat_runtime_info("[name=seccomp name=rootless] Ubuntu 24.04"));
+        assert!(super::is_compat_runtime_info("Docker Desktop"));
+        assert!(super::is_compat_runtime_info("OrbStack"));
+        assert!(!super::is_compat_runtime_info("[name=seccomp] NixOS 26.05"));
     }
 }

@@ -53,7 +53,7 @@ SHARED TASKS
 | 項目 | 内容 |
 | --- | --- |
 | OS | Linux（x86_64）。WSL2 上の NixOS で動作を確認しています |
-| Docker | rootful の Docker。UID を書き換える rootless Docker、Podman、Docker Desktop for Mac は想定していません（[隔離の仕組み](#隔離の仕組み)） |
+| Docker | rootful の Docker を推奨（UID 降格による厳格な隔離）。rootless Docker・Podman（`BOTNESS_CONTAINER_RUNTIME=podman`）・Docker Desktop / OrbStack / Colima では自動で UID 互換モード（`BOTNESS_COMPAT_UID=1`）にフォールバックします |
 | ビルド | Nix（`nix develop` で Rust と musl ターゲットが入ります）、または Rust と `x86_64-unknown-linux-musl` ターゲット |
 | LLM | OpenAI 互換の Chat Completions API、Anthropic Messages API、Google Gemini API のいずれか |
 | デスクトップアプリ（任意） | Vulkan が使える X11 または Wayland の環境（[デスクトップアプリ](#デスクトップアプリ)） |

@@ -66,11 +66,18 @@ Most coding-agent UIs treat agents as short-lived chat threads wrapped in Electr
 
 ### Requirements
 
-- **Linux (`x86_64`)** with rootful Docker (tested on NixOS / WSL2; macOS/rootless support is not yet implemented)
-- **Nix** (`nix develop`) or Rust with the `x86_64-unknown-linux-musl` target
+- **Docker** (Linux rootful Docker for strict UID isolation; automatic compatibility mode for rootless Docker, Podman via `BOTNESS_CONTAINER_RUNTIME=podman`, and Docker Desktop / OrbStack / Colima)
 - Any **OpenAI-compatible**, **Anthropic**, or **Google Gemini** endpoint
 
-### 1. Build
+### 1. Install (or build from source)
+
+**Prebuilt static binaries (Linux `x86_64`):**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mikan-919/botness/main/scripts/install.sh | sh
+```
+
+**Or build from source** (Nix or Rust with `x86_64-unknown-linux-musl`):
 
 ```sh
 git clone https://github.com/mikan-919/botness.git

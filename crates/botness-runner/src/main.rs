@@ -26,6 +26,8 @@ const RO_ID: u32 = 10004;
 struct Ids {
     host_gid: u32,
     exec_uid: u32,
+    /// rootless Docker / Podman / Docker Desktop (macOS) 向けの UID 互換モード
+    compat: bool,
 }
 
 struct Snapshot {
@@ -62,27 +64,35 @@ fn main() {
     let host_gid = env_u32("BOTNESS_HOST_GID");
     // ベンチマーク用の使い捨てコンテナ（BOTNESS_EXEC_ROOT=1）では、タスクが root を前提にするので root で実行する
     let root = std::env::var("BOTNESS_EXEC_ROOT").as_deref() == Ok("1");
-    let exec_uid = if root { 0 } else if host_uid == 10002 { 10003 } else { 10002 };
-    let ids = Ids { host_gid: if root { 0 } else { host_gid }, exec_uid };
+    let compat = std::env::var("BOTNESS_COMPAT_UID").as_deref() == Ok("1");
+    let exec_uid = if root || compat { 0 } else if host_uid == 10002 { 10003 } else { 10002 };
+    let ids = Ids { host_gid: if root || compat { 0 } else { host_gid }, exec_uid, compat };
     unsafe { libc::umask(0o002) };
 
     // /workspace は EXEC_UID:HOST_GID 2775。HOME はその下に置く
     let home = format!("{WORKSPACE}/.botness-home");
     for dir in [WORKSPACE, home.as_str()] {
         let _ = std::fs::create_dir_all(dir);
-        // CAP_FOWNER が無いので、chown してから所有者の fsuid で chmod する
-        chown(dir, exec_uid, host_gid);
-        as_exec_user(ids, || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o2775)))
-            .unwrap_or_else(|e| eprintln!("botness-runner: chmod {dir}: {e}"));
+        if !compat {
+            // CAP_FOWNER が無いので、chown してから所有者の fsuid で chmod する
+            chown(dir, exec_uid, host_gid);
+            as_exec_user(ids, || std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o2775)))
+                .unwrap_or_else(|e| eprintln!("botness-runner: chmod {dir}: {e}"));
+        }
     }
     // ホストの利用者が置いたファイルも Bot が書けるよう、グループを HOST_GID にして g+w を付ける
-    share_tree(Path::new(WORKSPACE), host_gid);
+    if !compat {
+        share_tree(Path::new(WORKSPACE), host_gid);
+    }
 
     let _ = std::fs::remove_file(SOCKET);
     let listener = UnixListener::bind(SOCKET).unwrap_or_else(|e| panic!("bind {SOCKET}: {e}"));
-    std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(0o600)).expect("chmod socket");
-    chown(SOCKET, host_uid, host_gid);
-    eprintln!("botness-runner: listening on {SOCKET} (exec uid {exec_uid}, gid {host_gid})");
+    // compat 時は親の /run/botness がホスト側 0700 で保護されているため、0660 でホスト側から接続できるようにする
+    std::fs::set_permissions(SOCKET, std::fs::Permissions::from_mode(if compat { 0o660 } else { 0o600 })).expect("chmod socket");
+    if !compat {
+        chown(SOCKET, host_uid, host_gid);
+    }
+    eprintln!("botness-runner: listening on {SOCKET} (exec uid {exec_uid}, gid {}, compat={compat})", ids.host_gid);
 
     // 孤児プロセスの回収はコンテナの init（docker run --init）に任せる
 
@@ -274,6 +284,7 @@ fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: b
         .env_remove("BOTNESS_HOST_UID")
         .env_remove("BOTNESS_HOST_GID")
         .env_remove("BOTNESS_EXEC_ROOT")
+        .env_remove("BOTNESS_COMPAT_UID")
         .env("HOME", format!("{WORKSPACE}/.botness-home"))
         .env("USER", "bot")
         // 所有者の異なるリポジトリで git が dubious ownership を出さないようにする
@@ -281,15 +292,23 @@ fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: b
         .env("GIT_CONFIG_KEY_0", "safe.directory")
         .env("GIT_CONFIG_VALUE_0", "*")
         .envs(env);
+    let compat = ids.compat;
     unsafe {
         c.pre_exec(move || {
             // 新しいプロセスグループにしてタイムアウト時にまとめて kill する
-            if libc::setsid() < 0
-                || libc::setgroups(0, std::ptr::null()) != 0
-                || libc::setgid(gid) != 0
-                || libc::setuid(uid) != 0
-                || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-            {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if !compat {
+                if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            } else if read_only {
+                // 互換モードでも読取専用ルーチンでは可能な限り非特権 UID へ降格を試みる
+                let _ = libc::setgid(RO_ID);
+                let _ = libc::setuid(RO_ID);
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
             libc::umask(umask);
@@ -362,6 +381,9 @@ fn finish(id: u64, w: &Writer, state: &Arc<Mutex<State>>, snap: Snapshot) {
 type FsResult<T> = Result<T, (ErrorCode, String)>;
 
 fn as_exec_user<T>(ids: Ids, f: impl FnOnce() -> T) -> T {
+    if ids.compat {
+        return f();
+    }
     // setfsuid はスレッド単位。0 以外にすると DAC_OVERRIDE などのファイル系 capability も外れる
     unsafe {
         libc::setfsgid(ids.host_gid);
