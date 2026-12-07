@@ -297,15 +297,21 @@ impl Llm {
             }
             let (mut r, ended) = match once {
                 Ok(x) => x,
-                // ストリームの途中のエラー（"failed upstream; retry shortly" など）は、間を空けて送り直す
-                Err(e) if e.downcast_ref::<StreamError>().is_some() && stream_errors < STREAM_ERROR_RETRIES => {
-                    stream_errors += 1;
+                // ストリームの途中のエラー（"failed upstream; retry shortly" など）は、間を空けて送り直す。
+                // 続くならプロバイダの障害として、空の応答と同じく全員で待つ（エラーにすると作業とタスクを失う）
+                Err(e) if e.downcast_ref::<StreamError>().is_some() => {
                     round -= 1;
-                    let pause = Duration::from_secs(5 << stream_errors.min(4));
-                    tracing_warn(&format!("{e} (retry {stream_errors}/{STREAM_ERROR_RETRIES} in {pause:?})"));
-                    tokio::select! {
-                        _ = tokio::time::sleep(pause) => {}
-                        _ = cancel.cancelled() => return Err(Cancelled.into()),
+                    if stream_errors < STREAM_ERROR_RETRIES {
+                        stream_errors += 1;
+                        let pause = Duration::from_secs(5 << stream_errors.min(4));
+                        tracing_warn(&format!("{e} (retry {stream_errors}/{STREAM_ERROR_RETRIES} in {pause:?})"));
+                        tokio::select! {
+                            _ = tokio::time::sleep(pause) => {}
+                            _ = cancel.cancelled() => return Err(Cancelled.into()),
+                        }
+                    } else {
+                        let (tries, pause) = self.outage_failed();
+                        tracing_warn(&format!("{e}; {} looks down ({tries} in a row), next try in {pause:?}", self.base_url));
                     }
                     continue;
                 }
