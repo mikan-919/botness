@@ -186,10 +186,27 @@ impl RunnerClient {
         timeout_ms: u64,
         read_only: bool,
         env: Vec<(String, String)>,
+        on_output: impl FnMut(StreamKind, &str),
+        cancel: &CancellationToken,
+    ) -> Result<ExecResult> {
+        self.exec_as(id, cmd, cwd, timeout_ms, read_only, false, env, on_output, cancel).await
+    }
+
+    /// exec をコンテナ内の root で実行できるようにしたもの（read_only が優先）
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_as(
+        &self,
+        id: u64,
+        cmd: &str,
+        cwd: Option<&str>,
+        timeout_ms: u64,
+        read_only: bool,
+        root: bool,
+        env: Vec<(String, String)>,
         mut on_output: impl FnMut(StreamKind, &str),
         cancel: &CancellationToken,
     ) -> Result<ExecResult> {
-        let mut rx = self.request(id, HostToRunner::ExecStart { id, cmd: cmd.into(), cwd: cwd.map(Into::into), timeout_ms, read_only, env }).await?;
+        let mut rx = self.request(id, HostToRunner::ExecStart { id, cmd: cmd.into(), cwd: cwd.map(Into::into), timeout_ms, read_only, env, root }).await?;
         let (mut stdout, mut stderr) = (String::new(), String::new());
         let mut cancel_sent = false;
         let r = loop {
@@ -242,6 +259,8 @@ pub struct ContainerSpec {
     pub cpus: Option<f64>,
     pub pids_limit: Option<u64>,
     pub network: Option<String>,
+    /// 追加のバインドマウント（docker -v と同じ "host:container[:ro]"。先頭の ~/ はホームに展開する）
+    pub mounts: Vec<String>,
 }
 
 impl ContainerSpec {
@@ -393,6 +412,13 @@ fn docker_run_args(spec: &ContainerSpec, uid: u32, gid: u32, compat_uid: bool) -
         args.push("-v".into());
         args.push(mount(&h.canonicalize().unwrap_or_else(|_| h.to_path_buf()), c));
     }
+    for m in &spec.mounts {
+        args.push("-v".into());
+        args.push(match (m.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => format!("{}/{rest}", Path::new(&home).display()),
+            _ => m.clone(),
+        });
+    }
     args.push("-v".into());
     args.push(format!("{}:/usr/local/bin/botness-runner:ro", spec.runner_path.display()));
     args.push(spec.image.clone());
@@ -471,9 +497,11 @@ mod tests {
             cpus: Some(1.5),
             pids_limit: Some(256),
             network: Some("none".into()),
+            mounts: vec!["/etc/gitconfig:/etc/gitconfig:ro".into()],
         };
         let args = super::docker_run_args(&spec, 1000, 1000, true).unwrap();
         let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("-v", "/etc/gitconfig:/etc/gitconfig:ro"));
         assert!(has_pair("--memory", "2g"));
         assert!(has_pair("--cpus", "1.5"));
         assert!(has_pair("--pids-limit", "256"));

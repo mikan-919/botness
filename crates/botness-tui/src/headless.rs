@@ -215,6 +215,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, 
                 cpus: cfg.cpus,
                 pids_limit: cfg.pids_limit,
                 network: cfg.network.clone(),
+                mounts: cfg.mounts.clone(),
             };
             (Store::open(&t.join("botness.db"))?, spec)
         }
@@ -238,6 +239,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, 
                 cpus: cfg.cpus,
                 pids_limit: cfg.pids_limit,
                 network: cfg.network.clone(),
+                mounts: cfg.mounts.clone(),
             };
             (Store::open(&home.db())?, spec)
         }

@@ -1092,6 +1092,8 @@ mod tests {
             network: None,
             permission_mode: "ask".into(),
             idle_stop_minutes: None,
+            mounts: vec![],
+            allow_root: true,
             approval: Approval::default(),
         };
         let rt = BotRt {

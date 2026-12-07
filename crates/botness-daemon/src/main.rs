@@ -344,6 +344,7 @@ impl Daemon {
             cpus: cfg.cpus,
             pids_limit: cfg.pids_limit,
             network: cfg.network.clone(),
+            mounts: cfg.mounts.clone(),
         }
     }
 

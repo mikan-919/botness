@@ -382,6 +382,9 @@ pub struct BotToml {
     pub permission_mode: Option<String>,
     /// 指定した分数だけアイドル状態が続いたらコンテナを自動休止し、次の仕事で自動復帰する（0 または省略で無効）
     pub idle_stop_minutes: Option<u64>,
+    /// コンテナに足すバインドマウント（docker -v の形式、例 "~/.gitconfig:/etc/gitconfig:ro"）。コンテナを作り直すと効く
+    #[serde(default)]
+    pub mounts: Vec<String>,
     #[serde(default)]
     pub approval: Approval,
 }
@@ -411,6 +414,9 @@ pub struct BotConfig {
     pub permission_mode: String,
     /// アイドル自動休止（分）。None または Some(0) なら無効
     pub idle_stop_minutes: Option<u64>,
+    pub mounts: Vec<String>,
+    /// bash の root（apt など）を使えるか。[policy] forbid_root で false
+    pub allow_root: bool,
     pub approval: Approval,
 }
 
@@ -576,6 +582,8 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         network,
         permission_mode,
         idle_stop_minutes,
+        mounts: bot.mounts,
+        allow_root: !p.forbid_root,
         approval,
     })
 }

@@ -135,7 +135,9 @@ fn handle(msg: HostToRunner, w: &Writer, state: &Arc<Mutex<State>>, ids: Ids) {
             let s = state.lock().unwrap();
             send(w, &RunnerToHost::Pong { id, active_execs: s.active.keys().copied().collect(), completed_execs: s.completed.iter().map(|c| c.id).collect() });
         }
-        HostToRunner::ExecStart { id, cmd, cwd, timeout_ms, read_only, env } => {
+        HostToRunner::ExecStart { id, cmd, cwd, timeout_ms, read_only, env, root } => {
+            // root: apt などのため UID 0 で動かす（GID はそのままにして、作ったファイルをホストのグループで書けるようにする）
+            let ids = if root && !read_only { Ids { exec_uid: 0, ..ids } } else { ids };
             let dup = {
                 let s = state.lock().unwrap();
                 s.active.contains_key(&id) || s.completed.iter().any(|c| c.id == id)

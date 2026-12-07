@@ -80,8 +80,8 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "fs_write" => def("fs_write", "Create a file or overwrite a whole file.", obj(json!({"path": s, "content": s}), &["path", "content"])),
         "bash" => def(
             "bash",
-            "Run a shell command in your container (cwd defaults to your working directory, /workspace unless the human focused you elsewhere). Processes it leaves running are killed when the command ends. Set background true for long commands (builds, test suites, servers you only need to finish): it returns at once with an id, you keep working, and a message with the exit code and output arrives when it finishes (default timeout 1 hour).",
-            obj(json!({"cmd": s, "cwd": s, "timeout_ms": i, "background": {"type": "boolean"}}), &["cmd"]),
+            "Run a shell command in your container (cwd defaults to your working directory, /workspace unless the human focused you elsewhere). Processes it leaves running are killed when the command ends. Set background true for long commands (builds, test suites, servers you only need to finish): it returns at once with an id, you keep working, and a message with the exit code and output arrives when it finishes (default timeout 1 hour). Set root true to run as root in the container, only for system changes such as `apt-get install -y git gh`; files it creates in /workspace are owned by root.",
+            obj(json!({"cmd": s, "cwd": s, "timeout_ms": i, "background": {"type": "boolean"}, "root": {"type": "boolean"}}), &["cmd"]),
         ),
         "load_skill" => def("load_skill", "Load the full text of a skill from the catalog in your system prompt.", obj(json!({"name": s}), &["name"])),
         "search_history" => def("search_history", "Full-text search over your whole timeline, including superseded and compacted entries.", obj(json!({"query": s, "limit": i}), &["query"])),
@@ -614,6 +614,9 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let nested = ctx.nested;
             let focus = ctx.base();
             let cwd = a["cwd"].as_str().map_or(focus.clone(), |c| norm_path(&focus, c));
+            let root = a["root"].as_bool() == Some(true);
+            anyhow::ensure!(!root || ctx.bot.cfg.allow_root, "root is forbidden by [policy] forbid_root in config.toml");
+            anyhow::ensure!(!root || !ro, "root is not available in plan mode");
             // バックグラウンド: すぐ返し、終わったら結果を pending_messages に積んで Bot を起こす。
             // ponytail: 実行中の記録は持たないので、botnessd を再起動すると結果は届かない。要るなら tasks に記録して recover で拾う
             if a["background"].as_bool() == Some(true) {
@@ -623,7 +626,7 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
                 let secrets = ctx.home.secrets(bot_id);
                 let id = next_id();
                 tokio::spawn(async move {
-                    let r = runner.exec(id, &cmd, Some(&cwd), timeout, ro, secrets.clone(), |_, _| {}, &CancellationToken::new()).await;
+                    let r = runner.exec_as(id, &cmd, Some(&cwd), timeout, ro, root, secrets.clone(), |_, _| {}, &CancellationToken::new()).await;
                     let body = match r {
                         Ok(r) => redact(&bash_output(&r, ro, false).content, &secrets),
                         Err(e) => format!("failed to run: {e:#}"),
@@ -641,12 +644,13 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let r = ctx
                 .bot
                 .runner
-                .exec(
+                .exec_as(
                     ctx.exec_id,
                     cmd,
                     Some(&cwd),
                     timeout,
                     ro,
+                    root,
                     secrets.clone(),
                     |_, chunk| {
                         if !nested {

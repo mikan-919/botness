@@ -65,6 +65,9 @@ pub enum HostToRunner {
         /// コマンドに足す環境変数（Bot の秘密の値など）。古い runner は無視する
         #[serde(default)]
         env: Vec<(String, String)>,
+        /// コンテナ内の root で実行する（apt などシステムへの導入用）。read_only が優先。古い runner は無視する
+        #[serde(default)]
+        root: bool,
     },
     ExecCancel { id: u64 },
     ExecFetch { id: u64 },

@@ -421,7 +421,7 @@ deny_tools = ["github_comment"]        # どの Bot も使えないツール（g
 ask_tools = ["slack_*", "mcp__*"]      # 必ず人の承認を求めるツール（approval.allow より強い）
 allowed_providers = ["openai_main"]    # 使ってよいプロバイダ
 allowed_images = ["ubuntu:*"]          # 使ってよい Docker イメージ（末尾の * で前方一致）
-forbid_root = true                     # run_as_root を禁じる
+forbid_root = true                     # run_as_root と bash の root を禁じる
 forbid_unattended = true               # unattended を禁じる
 forbid_network = true                  # 全 Bot のコンテナを --network=none に固定する
 max_memory = "4g"                      # コンテナのメモリ上限（Bot 側でこれより大きくできない）
@@ -461,6 +461,7 @@ memory_limit = "2g"              # 省略可。コンテナのメモリ上限（
 cpus = 2.0                       # 省略可。コンテナの CPU 上限（--cpus）
 pids_limit = 256                 # 省略可。コンテナのプロセス数上限（--pids-limit）
 network = "none"                 # 省略可。コンテナのネットワーク（"none" や "bridge"。"host" は不可）
+mounts = ["~/.gitconfig:/etc/gitconfig:ro"]  # 省略可。追加のバインドマウント（docker -v の形式、先頭の ~/ はホーム）。コンテナを作り直すと効く
 
 [approval]
 mcp_default = "ask"              # MCP ツールの既定: "ask" | "allow" | "deny"
@@ -670,7 +671,7 @@ git log botness/coder/feature-x
 ## 隔離の仕組み
 
 - コンテナは `--user 0:0 --cap-drop=ALL` に `SETUID`、`SETGID`、`CHOWN`、`DAC_OVERRIDE`、`KILL` だけを足して起動し、runner が root として常駐します。`KILL` は設計書に無い追加で、別 UID で動く子プロセスをタイムアウトや中断で止めるために必要です。
-- `bash` はホストの UID と重ならない `EXEC_UID`（10002、ホストが 10002 なら 10003）とホストの GID で実行し、`PR_SET_NO_NEW_PRIVS` を付けます。`/workspace`、`/shared`、`/artifacts` はグループ書込可なので、ホストの利用者と Bot の両方が読み書きできます。runner は起動時に、`/workspace` 以下のファイルをホストの GID・グループ書込可にそろえます（所有者は変えません）。
+- `bash` はホストの UID と重ならない `EXEC_UID`（10002、ホストが 10002 なら 10003）とホストの GID で実行し、`PR_SET_NO_NEW_PRIVS` を付けます。`/workspace`、`/shared`、`/artifacts` はグループ書込可なので、ホストの利用者と Bot の両方が読み書きできます。runner は起動時に、`/workspace` 以下のファイルをホストの GID・グループ書込可にそろえます（所有者は変えません）。bash ツールに `root: true` を付けたコマンドは UID 0（GID はホストのまま）で実行するので、`apt-get install` などでコンテナにパッケージを入れられます。plan モードでは使えません。
 - 読取専用の実行は、ホストのグループに属さない `10004:10004` で行うため、書き込みはカーネルが `EACCES` で拒否します。
 - runner のソケットはホスト利用者の `0700` ディレクトリ内に `0600` で置くので、`bash` からは接続できません。
 - コンテナのネットワークは Docker の既定（bridge）で、外部に接続できます。
