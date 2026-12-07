@@ -91,6 +91,8 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
 
 /// ストリームの途中のエラーを送り直す回数（10, 20, 40, 80, 80 秒空ける）
 const STREAM_ERROR_RETRIES: u32 = 5;
+/// 空の応答（プロバイダの障害）を送り直す回数。間隔は outage_pause から倍々（既定 30 秒、上限はその 16 倍）
+const EMPTY_REPLY_RETRIES: u32 = 8;
 /// ストリームが黙り込んだまま進まないときに打ち切る既定の待ち時間（ハング監視）
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -129,6 +131,8 @@ pub struct Llm {
     pub thinking_budget: Option<u32>,
     /// ストリームの次のチャンクが来ないまま打ち切るまでの時間（ハング監視）
     pub stream_idle_timeout: Duration,
+    /// 空の応答（プロバイダの障害）のあと、最初に送り直すまでの間隔。続くたびに倍にする
+    pub outage_pause: Duration,
     http: reqwest::Client,
 }
 
@@ -137,7 +141,7 @@ pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 impl Llm {
     pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
-        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, requests_per_minute: None, thinking_budget: None, stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT, http }
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, requests_per_minute: None, thinking_budget: None, stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT, outage_pause: Duration::from_secs(30), http }
     }
 
     pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
@@ -245,6 +249,7 @@ impl Llm {
     pub async fn complete(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<LlmResponse> {
         let mut round = 0;
         let mut stream_errors = 0;
+        let mut outages = 0u32;
         loop {
             round += 1;
             let (mut r, ended) = match self.complete_once(req, on_delta, cancel).await {
@@ -263,11 +268,25 @@ impl Llm {
                 }
                 Err(e) => return Err(e),
             };
-            // 終わりの合図はあっても中身が空（本文もツール呼び出しも無い）の応答を返すプロバイダがある。
-            // そのまま返すと Bot の作業が黙って終わるので、切れたストリームと同じく送り直す
-            let empty = r.text.trim().is_empty() && r.calls.is_empty();
-            if (ended && !empty) || round >= 3 {
-                r.truncated |= !ended || empty;
+            // 本文も思考もツール呼び出しも無い応答は、プロバイダの障害として扱う。上流が断った要求を、ストリームでは
+            // エラーにせず「出力 0 の正常な応答」の形で返すプロバイダがある（crowllm の無料枠）。すぐ送り直すと失敗する要求で
+            // 1 分あたりの枠と課金を使い切るので、会話には何も足さず、間を空けて送り直す。続くならエラーにして作業を止める
+            if r.text.trim().is_empty() && r.calls.is_empty() && r.thinking.trim().is_empty() {
+                outages += 1;
+                round -= 1;
+                if outages > EMPTY_REPLY_RETRIES {
+                    bail!("the model provider returned {EMPTY_REPLY_RETRIES} empty replies in a row; it is probably down or rejecting this request");
+                }
+                let pause = self.outage_pause * (1 << (outages - 1).min(4));
+                tracing_warn(&format!("LLM returned an empty reply (provider outage?); retry {outages}/{EMPTY_REPLY_RETRIES} in {pause:?}"));
+                tokio::select! {
+                    _ = tokio::time::sleep(pause) => {}
+                    _ = cancel.cancelled() => return Err(Cancelled.into()),
+                }
+                continue;
+            }
+            if ended || round >= 3 {
+                r.truncated |= !ended;
                 // 引数の途中で切れた呼び出しは JSON として読めず文字列のまま残る。実行すると壊れた引数でツールが失敗し、
                 // Bot が「長い引数は切れる」と思い込むので、捨てて続きを促す（engine が truncated を見て注記を入れる）
                 if !ended {
@@ -1107,6 +1126,54 @@ mod tests {
         assert!(r.truncated, "a reply that never finished is reported as cut");
         assert!(r.calls.is_empty(), "the call with half-written arguments is not executed: {:?}", r.calls);
         assert_eq!(r.finish_reason, None, "no finish reason, so the engine tells the bot it was a dropped connection, not a length limit");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_replies_wait_and_retry_then_give_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // 上流が断った要求を「出力 0 の正常な応答」で返すプロバイダ。ok_after 回目からは返事をする
+        async fn serve(ok_after: usize) -> (String, std::sync::Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            let n = std::sync::Arc::new(AtomicUsize::new(0));
+            let count = n.clone();
+            let srv = tokio::spawn(async move {
+                loop {
+                    let Ok((mut c, _)) = l.accept().await else { break };
+                    let i = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = c.read(&mut buf).await;
+                        let sse = if i >= ok_after {
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"back\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                        } else {
+                            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7000,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n"
+                        };
+                        let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", sse.len());
+                        let _ = c.write_all(format!("{head}{sse}").as_bytes()).await;
+                    });
+                }
+            });
+            (base, n, srv)
+        }
+        let msgs = [Msg::User("go".into())];
+        let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false };
+        // 3 回空のあとに戻れば、その返事を受け取る（間は空けるが、会話には何も足さない）
+        let (base, n, srv) = serve(4).await;
+        let mut llm = Llm::new(Kind::OpenAi, base, None);
+        llm.outage_pause = Duration::from_millis(5);
+        let r = llm.complete(&req, &mut |_, _| {}, &CancellationToken::new()).await.unwrap();
+        assert_eq!((r.text.as_str(), r.truncated, n.load(Ordering::SeqCst)), ("back", false, 4));
+        srv.abort();
+        // ずっと空なら、決まった回数で諦めてエラーにする
+        let (base, n, srv) = serve(usize::MAX).await;
+        let mut llm = Llm::new(Kind::OpenAi, base, None);
+        llm.outage_pause = Duration::from_millis(1);
+        let e = llm.complete(&req, &mut |_, _| {}, &CancellationToken::new()).await.unwrap_err();
+        assert!(e.to_string().contains("empty replies"), "{e}");
+        assert_eq!(n.load(Ordering::SeqCst), EMPTY_REPLY_RETRIES as usize + 1);
         srv.abort();
     }
 }
