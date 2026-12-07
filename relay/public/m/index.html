@@ -11,57 +11,122 @@
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
 <style>
-:root{--bg:#f7f6f3;--card:#fff;--text:#1c1b19;--muted:#6b6862;--line:#e2dfd8;--accent:#b7791f;--danger:#b4372f;color-scheme:light dark}
-@media (prefers-color-scheme:dark){:root{--bg:#1c1b19;--card:#262522;--text:#ecebe7;--muted:#9a978f;--line:#3a3833;--accent:#e0a043;--danger:#e06c62}}
+:root{--bg:#f7f6f3;--card:#fff;--text:#1c1b19;--muted:#6b6862;--line:#e2dfd8;--accent:#b7791f;--danger:#b4372f;--green:#2d7a47;--add:#e8f5ec;--del:#fbeaea;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#1c1b19;--card:#262522;--text:#ecebe7;--muted:#9a978f;--line:#3a3833;--accent:#e0a043;--danger:#e06c62;--green:#7fc490;--add:#13261a;--del:#2b1518}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 system-ui,sans-serif;-webkit-tap-highlight-color:transparent;
  padding:env(safe-area-inset-top) max(16px,env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) max(16px,env(safe-area-inset-left))}
-main{max-width:40rem;margin:0 auto}
-header{display:flex;align-items:center;gap:.5rem;padding:.8rem 0}
-header h1{font-size:1.1rem;margin:0;flex:1}
-h2{font-size:.85rem;color:var(--muted);font-weight:600;margin:1.4rem 0 .5rem}
-#status{color:var(--danger);font-size:.85rem;min-height:1em}
+main{max-width:42rem;margin:0 auto}
+header{display:flex;align-items:center;gap:.5rem;padding:.75rem 0 .4rem}
+header h1{font-size:1.1rem;margin:0;flex:1;display:flex;align-items:center;gap:.45rem}
+.dot{width:8px;height:8px;border-radius:99px;display:inline-block;background:var(--muted)}
+.dot.ok{background:var(--green)}.dot.run{background:var(--accent);animation:pulse 1.2s infinite}.dot.err{background:var(--danger)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+nav.tabs{display:flex;gap:.35rem;border-bottom:1px solid var(--line);margin:.3rem 0 .9rem;padding-bottom:.45rem}
+nav.tabs button{min-height:38px;padding:0 .85rem;font-size:.88rem;border-color:transparent;background:transparent;color:var(--muted);position:relative}
+nav.tabs button.on{background:var(--card);border-color:var(--line);color:var(--text);font-weight:600}
+.badge{display:inline-block;margin-left:.35rem;padding:0 .4rem;border-radius:99px;font-size:.72rem;background:var(--accent);color:#1c1b19;font-weight:700}
+h2{font-size:.82rem;color:var(--muted);font-weight:600;margin:1.2rem 0 .45rem;display:flex;align-items:center;justify-content:space-between}
+#status{color:var(--danger);font-size:.84rem;min-height:1.1em;margin-bottom:.3rem}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.9rem;margin-bottom:.7rem;display:flex;flex-direction:column;gap:.55rem}
 .card.busy{opacity:.5;pointer-events:none}
-.lead{font-size:.8rem;color:var(--accent)}
+.lead{font-size:.8rem;color:var(--accent);font-weight:600}
 .main{font-weight:500;overflow-wrap:anywhere}
 .detail{font-size:.85rem;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere;margin:0;max-height:12rem;overflow:auto}
-pre.detail{font-size:.75rem}
+pre.detail{font-size:.75rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 .opts{display:flex;flex-direction:column;gap:.4rem}
 .opts label{display:flex;gap:.6rem;align-items:center;padding:.55rem .7rem;border:1px solid var(--line);border-radius:8px}
 .opts label:has(input:checked){border-color:var(--accent)}
 .opts input{accent-color:var(--accent);width:1.1rem;height:1.1rem;margin:0}
-textarea,input[type=url],input[type=text],select{width:100%;font:inherit;font-size:16px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.55rem .7rem}
-.bar{display:flex;flex-wrap:wrap;gap:.4rem}
-button{font:inherit;font-size:.9rem;min-height:44px;padding:0 1rem;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text);touch-action:manipulation}
-button.primary{background:var(--accent);border-color:var(--accent);color:#1c1b19}
+textarea,input[type=url],input[type=text],input[type=password],select{width:100%;font:inherit;font-size:16px;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.55rem .7rem}
+.bar{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center}
+.botbar{display:flex;gap:.45rem;align-items:center;margin-bottom:.5rem}
+.botbar select{flex:1;min-width:0}
+.pill{font-size:.76rem;padding:.2rem .55rem;border-radius:99px;border:1px solid var(--line);background:var(--card);color:var(--muted);white-space:nowrap}
+.pill.plan{color:var(--green);border-color:var(--green)}
+.pill.auto{color:var(--accent);border-color:var(--accent)}
+button{font:inherit;font-size:.88rem;min-height:42px;padding:0 .9rem;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text);touch-action:manipulation;cursor:pointer}
+button.sm{min-height:34px;padding:0 .65rem;font-size:.8rem}
+button.primary{background:var(--accent);border-color:var(--accent);color:#1c1b19;font-weight:600}
 button.danger{color:var(--danger)}
 button.quiet{border-color:transparent;color:var(--muted);margin-left:auto}
-button:disabled{opacity:.6}
-#empty{color:var(--muted);font-size:.9rem}
+button:disabled{opacity:.55}
+#empty,.muted{color:var(--muted);font-size:.88rem}
 form{display:flex;flex-direction:column;gap:.5rem}
-#log{display:flex;flex-direction:column;gap:.6rem}
-.msg{padding:.6rem .8rem;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.95rem}
-.msg.you{align-self:flex-end;max-width:85%;background:var(--card);border:1px solid var(--line)}
+#log{display:flex;flex-direction:column;gap:.55rem}
+.msg{padding:.6rem .8rem;border-radius:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:.94rem}
+.msg.you{align-self:flex-end;max-width:86%;background:var(--card);border:1px solid var(--line)}
 .msg.bot{align-self:stretch}
+.msg.live{border:1px dashed var(--accent);background:var(--card)}
 .msg .src{display:block;font-size:.72rem;color:var(--muted);margin-bottom:.2rem}
+.ev{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:.65rem .8rem;margin-bottom:.5rem;cursor:pointer}
+.ev-head{display:flex;justify-content:space-between;font-size:.76rem;color:var(--muted);margin-bottom:.2rem}
+.ev-body{font-size:.9rem;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.diff-box{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:auto;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;max-height:70vh}
+.diff-line{padding:0 .6rem;white-space:pre}
+.diff-add{background:var(--add);color:var(--green)}
+.diff-del{background:var(--del);color:var(--danger)}
+.diff-hunk{color:var(--accent);padding-top:.35rem;font-weight:600}
+.diff-meta{color:var(--muted);font-weight:600;border-top:1px solid var(--line);padding:.35rem .6rem}
 </style>
 </head>
 <body>
 <main>
-<header><h1>botness</h1><button id="push" hidden></button></header>
+<header>
+  <h1><span id="cdot" class="dot"></span>botness</h1>
+  <button id="push" class="sm" hidden></button>
+</header>
 <div id="status"></div>
 <section id="pair" hidden>
-<form id="pairform"><label for="link">ペアリングのリンク</label><input id="link" type="url" required autocomplete="off"><button class="primary">ペアリング</button></form>
+  <form id="pairform">
+    <label for="link">ペアリングのリンク</label>
+    <input id="link" type="url" required autocomplete="off">
+    <button class="primary">ペアリング</button>
+  </form>
 </section>
 <section id="app" hidden>
-<h2>判断待ち</h2>
-<div id="items"></div>
-<p id="empty">ありません</p>
-<h2>メッセージ</h2>
-<form id="msgform"><select id="bot"></select><textarea id="msg" rows="3"></textarea><div class="bar"><button type="button" id="mic" hidden>話して入力</button><button class="primary">送信</button></div></form>
-<h2>会話</h2>
-<div id="log"></div>
+  <nav class="tabs">
+    <button type="button" id="tab-chat" class="on">チャット<span id="badge-wait" class="badge" hidden></span></button>
+    <button type="button" id="tab-events">出来事</button>
+    <button type="button" id="tab-diff">差分</button>
+  </nav>
+
+  <div id="pane-chat">
+    <div id="wait-section">
+      <h2>判断待ち</h2>
+      <div id="items"></div>
+      <p id="empty">ありません</p>
+    </div>
+    <h2>メッセージ</h2>
+    <div class="botbar">
+      <select id="bot"></select>
+      <button type="button" id="modebtn" class="sm pill" title="実行権限モード切替">Ask</button>
+      <button type="button" id="stopbtn" class="sm danger" hidden>停止</button>
+    </div>
+    <form id="msgform">
+      <textarea id="msg" rows="3" placeholder="Bot へメッセージを送る…"></textarea>
+      <div class="bar">
+        <button type="button" id="mic" class="sm" hidden>話して入力</button>
+        <button type="button" id="attach" class="sm">添付</button>
+        <input type="file" id="filein" hidden>
+        <button type="button" id="steer" class="sm" hidden>割り込み</button>
+        <button class="primary" style="margin-left:auto">送信</button>
+      </div>
+    </form>
+    <h2>会話<span id="botstate" class="muted"></span></h2>
+    <div id="log"></div>
+  </div>
+
+  <div id="pane-events" hidden>
+    <h2>全 Bot の出来事<button type="button" id="ev-refresh" class="sm">更新</button></h2>
+    <div id="events"></div>
+  </div>
+
+  <div id="pane-diff" hidden>
+    <h2>未コミットの変更<button type="button" id="diff-refresh" class="sm">更新</button></h2>
+    <div class="botbar"><select id="repo"></select></div>
+    <div id="diff"></div>
+  </div>
 </section>
 </main>
 <script type="module" src="app.js"></script>

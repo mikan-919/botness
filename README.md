@@ -20,22 +20,23 @@ No disposable chat sessions. Every bot gets a persistent Docker container, a dur
 
 Most coding-agent UIs treat agents as short-lived chat threads wrapped in Electron. **botness** is built around a different model: **long-lived bots that live in their own persistent environments**, wake up on messages, schedules, or webhooks, coordinate with each other, and pause cleanly whenever they need human approval.
 
-- **Native Rust + GPUI Desktop App (Not Electron):** Fast, low-memory UI powered by [GPUI](https://www.gpui.rs/) with Zed-style diffs (dual gutter, intra-line highlights, Unified/Split toggle, inline line-comment review), 2-bot split panes, inline model switching, `/` slash commands, a built-in container terminal drawer, and 5 color themes (`Graphite`, `Slate`, `Grove`, `Ocean`, `Ember`).
-- **Host / Container Isolation by Default:** The host daemon (`botnessd`) owns LLM API calls, SQLite state, MCP servers, and secrets. The container only runs a static musl binary (`botness-runner`) for file operations and `bash`. API keys never enter the container.
-- **Durable Execution & Crash Recovery:** Every LLM turn and tool execution is journaled to SQLite (WAL + FTS5) before execution. If `botnessd` restarts mid-command, it reattaches via `ExecFetch` and resumes without losing state—including read-only routine modes (`look_around`, `memory_upkeep`).
+- **Native Rust + GPUI Desktop App (Not Electron):** Fast, low-memory UI powered by [GPUI](https://www.gpui.rs/) with Zed-style diffs (dual gutter, intra-line highlights, Unified/Split toggle, inline line-comment review), 2-bot split panes, inline model & permission-mode switching, `/` slash commands (`/mode`, `/checkpoint`, `/rewind`, `/stash`, `/handoff`, `/health`), per-bot persistent drafts & prompt stash, 1-click `.botness/project.toml` scripts, live MCP Diagnostics, a built-in container terminal drawer, and 5 color themes (`Graphite`, `Slate`, `Grove`, `Ocean`, `Ember`).
+- **Host / Container Isolation & Kernel-Enforced Plan Mode:** The host daemon (`botnessd`) owns LLM API calls, SQLite state, MCP servers, and secrets. The container only runs a static musl binary (`botness-runner`) for file operations and `bash`. Switching a bot to `plan` mode drops `bash` to kernel UID `10004:10004` (OS-enforced read-only sandbox) and disables mutating tools and worktree subagents. Idle containers can auto-hibernate (`idle_stop_minutes`) and transparently wake on work.
+- **Durable Execution, Checkpoints & Hang Recovery:** Every LLM turn and tool execution is journaled to SQLite (WAL + FTS5) before execution. If `botnessd` restarts mid-command, it reattaches via `ExecFetch`; stalled LLM streams trigger a configurable hang watchdog (`stream_idle_timeout_secs`) and recover cleanly. Automatic checkpoints before human turns let you `/rewind` timeline state—and optionally git working trees—at any time.
 - **Clean Context Engine:** Hash-anchored file edits (`LINE:HASH` verified by `botness-runner` to prevent stale edits), automatic **Supersede** (replacing stale file reads and long outputs with 1-line stubs retrievable via `read_history`), parallel read-only tool execution, and self-managed `condense` + automatic compaction.
-- **Approve from Anywhere (E2EE Relay + Mobile PWA):** When a bot hits an approval gate or `ask_user`, it pauses with zero memory overhead and sends a Web Push notification to your phone via an end-to-end encrypted (Noise protocol) Cloudflare Workers relay.
+- **Approve & Drive from Anywhere (E2EE Relay + Mobile PWA):** When a bot hits an approval gate, `request_secret` (masked input), or `ask_user`, it pauses with zero memory overhead and sends a Web Push notification to your phone via an end-to-end encrypted (Noise protocol) Cloudflare Workers relay. The mobile PWA supports live streaming output, Stop/Steer/Mode controls, file/photo attachments over E2EE, an all-bots Events feed, and an uncommitted Diff viewer.
 
 ## How it compares
 
 | Capability | Typical Chat / Agent GUIs | botness |
 | --- | --- | --- |
-| **Runtime model** | Disposable chat sessions | Long-lived bots (`1 bot = 1 persistent container + 1 timeline`) |
-| **Desktop UI** | Electron / Web | Native Rust + GPUI (Linux & Windows) + Mobile PWA |
-| **Secret boundary** | Often shares host shell / env | Host-only LLM, MCP & secrets; static musl runner in container |
-| **Crash recovery** | Restart from scratch | Durable SQLite journal + container `ExecFetch` reattach |
+| **Runtime model** | Disposable chat sessions | Long-lived bots (`1 bot = 1 persistent container + 1 timeline`, auto-hibernates when idle) |
+| **Desktop & Mobile UI** | Electron / Web | Native Rust + GPUI (Linux & Windows) + full-featured E2EE Mobile PWA |
+| **Secret & Plan boundary** | Often shares host shell / prompt-only plan mode | Host-only LLM, MCP & secrets; kernel UID `10004` read-only `plan` mode |
+| **Crash recovery & Rewind** | Restart from scratch | Durable SQLite journal + `ExecFetch` reattach + stream hang watchdog + timeline/git checkpoints |
 | **Context hygiene** | Truncation / blind compaction | Hash-anchored edits + immediate Supersede + FTS5 `read_history` |
-| **Multi-bot coordination** | Manual tabs | Dependency-aware `shared_tasks`, shared board, `@bot` mentions, human approval gates |
+| **Project & PR workflows** | Ad-hoc | `.botness/project.toml` scripts & `worktree_setup`, `github_review` inline PR comments, `asked_by` attribution |
+| **Multi-bot coordination** | Manual tabs | Dependency-aware `shared_tasks`, shared board, `@bot` mentions, `/handoff`, human approval gates |
 | **Container policy** | Ad-hoc | Central `[policy]` caps (`max_memory`, `max_cpus`, `max_pids`, `forbid_network`, `deny_tools`, `ask_tools`) |
 
 ## Architecture
@@ -120,7 +121,7 @@ mkdir ws && printf 'def add(a, b):\n    return a - b\n' > ws/calc.py
 mkdir -p ~/.botness/bots/coder
 printf 'name = "coder"\nmax_steps_per_wake = 50\n' > ~/.botness/bots/coder/bot.toml
 
-# Start the daemon
+# Start the daemon (or register as a systemd user service: botness service install)
 ./target/release/botnessd
 
 # Connect with the TUI or native GPUI desktop app
@@ -128,7 +129,7 @@ printf 'name = "coder"\nmax_steps_per_wake = 50\n' > ~/.botness/bots/coder/bot.t
 ./target/release/botness-desktop
 ```
 
-Run `botness doctor` at any time to verify config, Docker, runner binary, daemon, relay, and provider connectivity.
+Run `botness doctor` (or `botness ctl health`) at any time to verify config, Docker, runner binary, daemon protocol compatibility, live MCP server health, relay, and provider connectivity.
 
 ## Built-in Benchmarking (A/B Evaluation)
 

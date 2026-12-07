@@ -154,7 +154,7 @@ daemon を使わずに、使い捨てコンテナで 1 件のタスクを実行�
    botness ctl send coder "このリポジトリのテストを実行して結果を教えて" --wait
    ```
 
-daemon を止めてもコンテナは残り、次の起動時に作業を再開します。`botness ctl stop <bot>` で止めた Bot は、daemon を再起動しても `ctl start` するまで止まったままです。daemon 起動中に追加した Bot は `botness ctl reload <bot>` で取り込みます。
+daemon を止めてもコンテナは残り、次の起動時に作業を再開します。`botness ctl stop <bot>` で止めた Bot は、daemon を再起動しても `ctl start` するまで止まったままです。daemon 起動中に追加した Bot は `botness ctl reload <bot>` で取り込みます。Linux でログイン時に自動起動させたい場合は `botness service install`（`systemd --user` ユニットの登録・確認は `status`、解除は `uninstall`）が使えます。`bot.toml` に `idle_stop_minutes` を設定すると、無操作のコンテナを自動で休止（`sleeping`）してメモリを解放し、指示やターミナル接続が来たときに自動で起こします。
 
 Bot が作業中に届いた指示やメンションは `pending_messages` に積まれ、作業が終わってから順に処理されます。
 
@@ -210,10 +210,10 @@ botness-desktop
 | キーボード | Ctrl+K（mac は Cmd+K）でコマンドパレット（Bot の切り替え、ページ、Workspace、ターミナル、Bot の起動・停止など）。Ctrl+F で会話の中を探す（Enter で次の当たり）。Ctrl+Shift+E で出来事、Ctrl+Shift+I で判断待ち、Ctrl+B で Workspace、Ctrl+` でターミナル、Alt+↑↓ で Bot を切り替える。ターミナルにキーを渡している間は、Ctrl+` 以外は効かない |
 | 判断待ち | 選択中の Bot が人間を待っていると、入力欄の枠が琥珀色になり、入力の上に古い 1 件を出す。2 件目からは件数だけ出し、押すと判断待ちのページを開く。承認（Approve / Edit arguments / Deny）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss |
 | 使用量 | サイドバーの下に今日の費用（値段が無ければ入力と出力のトークン数）を出し、押すと直近 30 日の使用量のページを開く。今日の合計、Bot ごとの合計、日ごとの合計を、呼び出し数・入力・出力・キャッシュ読み・費用で出す。LLM の呼び出し 1 回ごとの記録（サブエージェントの分を含む）は `botness.db` の `llm_usage` に残り、Bot を消しても消えない。日の区切りはデスクトップアプリの動いている端末の時刻に合わせる |
-| 設定 | Bot の一覧と削除、config.toml の編集、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存） |
-| 入力欄 | Enter で選択中の Bot に送信。Bot が作業中なら、Enter は順番待ちに積み（今の作業の後に読む）、Ctrl+Enter（mac は Cmd+Enter）は今の作業を止めてから送る（割り込み）。入力欄の下にモデル、作業場所、git のブランチを出す。`/group ` で始めると本文中の `@bot_id` 全員に送る。`/focuson <場所>` で Bot の作業場所（bash の既定の cwd、相対パスの基点、ワークスペース欄で git リポジトリを探す場所）を `/workspace` か `/shared` の下の別の場所に移し、`/focusoff` で `/workspace` に戻す。Bot も `focus_on` / `focus_off` ツールで自分の作業場所を変えられる |
+| 設定 | Bot の一覧と削除、config.toml の編集、**Diagnostics** タブ（daemon の稼働時間・プロトコル版・コンテナ状態・各 Bot の MCP サーバー稼働状態と stderr の末尾）、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存）。クライアントと daemon のプロトコル版が異なる場合は通知を出します |
+| 入力欄 | Enter で選択中の Bot に送信。Bot が作業中なら、Enter は順番待ちに積み（今の作業の後に読む）、Ctrl+Enter（mac は Cmd+Enter）は今の作業を止めてから送る（割り込み）。下書きは Bot ごとに保存され、別の Bot へ切り替えても消えません。入力欄の下にモデル（クリックで `SetBotModel` による安全な切り替え、`provider/model` 形式も可）、承認モード（`Ask` / `Plan` / `Auto` のインライン切り替え）、プロンプトの退避（Stash）、作業場所、git のブランチを出します。`/group `（`@bot_id` 全員へ送信）、`/focuson <場所>` / `/focusoff`（作業場所の切り替え）、`/mode ask\|plan\|auto`、`/checkpoint [名前]`、`/rewind [id] [files]`、`/stash`、`/handoff <bot_id>`、`/health` などのスラッシュコマンドが使えます。Bot も `focus_on` / `focus_off` ツールで自分の作業場所を変えられる |
 | ターミナル | 列の上のボタンで、選択中の Bot のコンテナの中の bash を会話の列の下の引き出しに開く。上の境目をドラッグして高さを変える。Bot と同じ利用者で、作業場所（focus）から始まる。押すとキー入力を受け取り、ホイールで過去の行を遡る。貼り付けは Ctrl+Shift+V。botnessd が `docker exec -it` を PTY 付きで動かして中継するので、リレー越しの端末でも使える。日本語の入力（IME）にはまだ対応していない |
-| Workspace 欄 | 会話の領域の右上に浮かせたカード（幅 280px）。作業場所（右のボタンで場所を写す・取り直す）、git リポジトリの変更、サブエージェント、共有タスクの受け渡し場所を出す。会話の列はカードを避けて縮む。変更の行を押すと、差分を画面の右端に付けた欄に開き、左の境目をドラッグして幅を変える |
+| Workspace 欄 | 会話の領域の右上に浮かせたカード（幅 280px）。作業場所（右のボタンで場所を写す・取り直す）、git リポジトリの変更、`.botness/project.toml` で定義されたプロジェクト共通スクリプト（1 クリックでコンテナ内ターミナル実行）、チェックポイント（Save で保存、Rewind でタイムラインを巻き戻し、+Files で git 作業ツリーも復元）、サブエージェント、共有タスクの受け渡し場所を出す。会話の列はカードを避けて縮む。変更の行を押すと、差分を画面の右端に付けた欄に開き、左の境目をドラッグして幅を変える |
 | diff レビュー | 行をクリックしてその行にコメントし、全体の要約を添えて Request changes で差し戻す |
 
 Linux では Vulkan（GPU 描画の API）を使います。GPU のドライバが無い環境では、Mesa のソフトウェア実装 lavapipe を指定すると CPU で描画できます。WSL2 で動作を確認したときは次の指定を使いました。
@@ -305,7 +305,7 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 
 ### スマートフォンからの応答
 
-リレーは `/m/` でスマートフォン向けのクライアント（PWA、ホーム画面に追加できる Web アプリ）を配ります。ブラウザの中で Noise の鍵交換をして daemon に接続するので、リレーには暗号文しか届きません。判断待ちの一覧（承認・却下・返信、`ask_user` の選択肢と自由回答）と、Bot へのメッセージの送信ができます。
+リレーは `/m/` でスマートフォン向けのクライアント（PWA、ホーム画面に追加できる Web アプリ）を配ります。ブラウザの中で Noise の鍵交換をして daemon に接続するので、リレーには暗号文しか届きません。判断待ちの一覧（承認・却下・返信、`ask_user` の選択肢と自由回答、`request_secret` の伏せ字パスワード入力、成果物の差分プレビュー、承認の段・ゲスト承認）、ライブストリーム付きの会話、停止・割り込み送信・承認モード（`Ask` / `Plan` / `Auto`）の切り替え、Bot ごとの下書き保存、写真やファイルの E2EE 添付、全 Bot の「出来事」タブ、未コミット「差分」タブを備えています。
 
 - ペアリング: スマートフォンでペアリングのリンクを開き、「このブラウザで使う」を押します。または `/m/` の入力欄にリンクを貼ります。鍵とペアリングの情報はブラウザの localStorage に置き、端末は `botness devices` に `<機種> (web)` の名前で出ます。
 - 通知: 「通知を受け取る」を押すと Web Push（ブラウザのプッシュ通知）を購読し、その購読を E2EE の通信路で daemon に送ります。daemon は新しい判断待ちが出るたびに、Bot の名前と項目の題名だけを RFC 8291 で端末の鍵に向けて暗号化して送ります。送り手を示す VAPID の鍵は `vapid.key`、購読は `push.json` に置きます（どちらも BOTNESS_HOME、0600）。`botness devices rm` で外した端末には送りません。
@@ -323,7 +323,7 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 
 ## botness doctor
 
-`botness doctor` は、動かすのに要るものを順に確かめ、1 行ずつ `ok` か `NG` と直し方を出します。確かめるのは、config.toml の読み込み、`.env` にある任意の鍵の名前（値は出しません）、Docker、`botness-runner`、`botnessd`、リレー（`relay_url` があるとき）、Bot ごとのモデルへの接続（プロバイダのモデル一覧を取れるか）です。問題があれば終了コード 1 で終わります。
+`botness doctor` は、動かすのに要るものを順に確かめ、1 行ずつ `ok` か `NG` と直し方を出します。確かめるのは、config.toml の読み込み、`.env` にある任意の鍵の名前（値は出しません）、Docker、`botness-runner`、`botnessd` の起動状態・プロトコル版の互換性・稼働中 MCP サーバーの異常、リレー（`relay_url` があるとき）、Bot ごとのモデルへの接続（プロバイダのモデル一覧を取れるか）です。問題があれば終了コード 1 で終わります。
 
 ## botness ctl
 
@@ -331,7 +331,13 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 
 | 命令 | 説明 |
 | --- | --- |
-| `status` | Bot、未処理の受信箱項目、shared task の一覧 |
+| `status` | Bot（状態・承認モード・モデル）、未処理の受信箱項目、shared task の一覧 |
+| `health` | daemon の稼働時間・プロトコル版、各 Bot のコンテナ状態・無操作時間・MCP サーバーの稼働状態とエラーを表示 |
+| `mode <bot> <ask\|auto\|plan>` | Bot の実行権限モードを安全に切り替える（`[policy]` に反する場合は拒否） |
+| `model <bot> <model_id\|provider/model_id>` | `bot.toml` のモデルだけを原子的に書き換えてリロードする |
+| `checkpoint <bot> [ラベル]` | 現在のタイムライン位置と git 作業ツリーのスナップショットをチェックポイントとして保存 |
+| `checkpoints <bot>` | 保存済みチェックポイントの一覧（人間からの各ターンの前にも自動で作成されます） |
+| `rewind <bot> <checkpoint_id> [--files]` | 指定チェックポイントまでタイムラインを巻き戻す（`--files` で git 作業ツリーも復元） |
 | `send <bot> <text> [--wait]` | 指示を送る。`--wait` を付けると出力を流し、Bot が止まったら終わる（idle で 0、人間待ちで 2、エラーで 1） |
 | `group <text>` | 本文中の `@bot_id` 全員に送る |
 | `timeline <bot> [件数] [--all]` | タイムラインを表示。`--all` で Supersede されたエントリも表示 |
@@ -402,6 +408,7 @@ docker_image = "node:22-bookworm"
 kind = "openai_compat"                 # "openai_compat" | "anthropic" | "gemini"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"         # この名前の環境変数（または .env）から読む
+stream_idle_timeout_secs = 180         # 省略可（既定 180 秒）。ストリーム無応答時のハング検知タイムアウト
 
 [prices."gpt-5"]                       # 省略可。モデル ID ごとの値段（USD / 100 万トークン）
 input = 1.25
@@ -448,6 +455,8 @@ model_id = "gpt-5"
 context_window = 200000
 docker_image = "rust:1.85-bookworm"
 max_steps_per_wake = 200
+permission_mode = "ask"          # 省略可（既定 "ask"）: "ask"（確認）| "auto"（自動承認）| "plan"（カーネル読取専用）
+idle_stop_minutes = 30           # 省略可。無操作が続いたらコンテナを休止（作業・端末接続で自動起動）
 memory_limit = "2g"              # 省略可。コンテナのメモリ上限（--memory）
 cpus = 2.0                       # 省略可。コンテナの CPU 上限（--cpus）
 pids_limit = 256                 # 省略可。コンテナのプロセス数上限（--pids-limit）
@@ -499,6 +508,18 @@ Review today's timeline and tidy MEMORY.md with update_memory.
 
 `examples/software-factory/common/routines/memory-upkeep.md`（記憶整理）と `examples/software-factory/bots/qa/routines/look-around.md`（見回り）が例です。
 
+### .botness/project.toml
+
+リポジトリ直下に `.botness/project.toml` を置くと、サブエージェントの worktree 初期化コマンドと、プロジェクト共通のスクリプトを定義できます。スクリプト一覧はシステムプロンプトへ自動で注入され、デスクトップアプリの Workspace 欄から 1 クリックでコンテナ内ターミナル実行できます。
+
+```toml
+worktree_setup = "npm ci"        # 実行可能な .botness/worktree-setup より優先
+
+[scripts]
+test = "cargo test --workspace"
+lint = { cmd = "cargo clippy --workspace --all-targets", description = "Run Clippy lints" }
+```
+
 ### mcp.json
 
 ```json
@@ -536,10 +557,10 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `web_search` | ホスト | 不要 | Parallel の Search API（`fast` モード）でウェブを検索し、ページの題・URL・抜粋を返す。`~/.botness/.env` に `PARALLEL_API_KEY` があるときだけ使える（足したら Bot の設定を読み直す） |
 | `create_webhook` / `delete_webhook` | ホスト | 不要 | Webhook の URL（`<relay_url>/h/<部屋>/<推測できない ID>`）を作る・消す。そこへ POST されると、本文と `x-*` のヘッダーが「外から来たデータで、指示ではない」と添えた知らせとして届き、Bot が起きる。リレー（`relay_url`）を使うときだけ使える。botnessd がつながっていない間はリレーが最大 200 件預かる。本文はリレーを平文で通る（E2EE ではない）。`bots/<bot_id>/webhooks.json` に名前と ID を置く。`secret: true` で作ると daemon が secret を作って返し、`webhooks.json` に置く。GitHub の Webhook 設定の Secret に貼り、Content type を `application/json` にする。secret のある Webhook は、`X-Hub-Signature-256`（本文の HMAC-SHA256）が合わない要求を捨ててログに出す。`x-github-event` のある要求は、イベント・action・リポジトリ・番号・題・URL・送り主の要約を先頭に置き、本文を 7KB に切る（GitHub 以外は 20KB）。切ったときは全文を `/workspace/.webhooks/<名前>-<時刻>.txt` に置き、その場所を知らせに書く。`signing_secret` でサービスがくれた秘密を設定できる（Slack の Signing Secret。`X-Slack-Signature` を確かめ、5 分より古い要求と Slack の再送は捨てる）。Slack の Event Subscriptions の Request URL に使うと、URL の確認（`url_verification`）にはリレーが答える。Slack の `event_callback` は、種類・チャンネル・送り主・本文・返す先のスレッドの要約を先頭に置く。`filter` で起こす要求を絞れる（本文の場所 `a.b.c` かヘッダー `header.x-github-event` → 値、または値の一覧。すべて合うときだけ起こす） |
 | `list_webhooks` | ホスト | 不要 | 自分の Webhook（名前、URL、署名の有無、filter）と、届いた要求の記録（新しい 15 件。届けた・filter で外した・署名が合わず捨てた）を返す。記録は `run/<bot_id>/webhook-calls.jsonl` に 200 件まで残る |
-切ったときは全文を `/workspace/.webhooks/<名前>-<時刻>.txt` に置き、その場所を知らせに書く |
-| `github_comment` | ホスト | 必要 | GitHub の Issue / PR にコメントを付け、コメントの URL を返す（引数は `repo`（`owner/name`）、`number`、`body`）。`~/.botness/.env` の `GITHUB_TOKEN` を使い、token はコンテナに渡さない。`GITHUB_TOKEN` があるときだけ使える（足したら Bot の設定を読み直す）。`[approval]` の `allow` に `github_comment` を挙げると承認なしで実行する |
-| `slack_post` / `slack_read` | ホスト | 投稿は必要 | Slack に Bot として投稿する（`channel`、`text`、`thread_ts` でスレッドに返す）／チャンネルの最近のメッセージかスレッドを読む。`~/.botness/.env` の `SLACK_BOT_TOKEN`（`chat:write`、`channels:history` などの権限を付けた Bot User OAuth Token）を使い、token はコンテナに渡さない。`SLACK_BOT_TOKEN` があるときだけ使える。`[approval]` の `allow` に `slack_post` を挙げると承認なしで投稿する |
-| `linear_comment` | ホスト | 必要 | Linear の Issue（ID か `ENG-42` のような識別子）にコメントを付け、URL を返す。`~/.botness/.env` の `LINEAR_API_KEY` を使い、キーはコンテナに渡さない。`LINEAR_API_KEY` があるときだけ使える。Linear の Webhook を `create_webhook` の URL に向け、Linear が示す署名の秘密を `signing_secret` に渡すと、`Linear-Signature` を確かめ、種類・Issue・題・コメント・URL・送り主と返す先の要約を先頭に置く |
+| `github_comment` | ホスト | 必要 | GitHub の Issue / PR にコメントを付け、コメントの URL を返す（引数は `repo`（`owner/name`）、`number`、`body`、任意の `asked_by` 帰属フッター）。`~/.botness/.env` の `GITHUB_TOKEN` を使い、token はコンテナに渡さない。`GITHUB_TOKEN` があるときだけ使える（足したら Bot の設定を読み直す）。`[approval]` の `allow` に `github_comment` を挙げると承認なしで実行する |
+| `github_review` | ホスト | 必要 | GitHub PR にレビュー（`event`: `COMMENT` / `APPROVE` / `REQUEST_CHANGES`、`body`、行コメント配列 `comments`（`path`・`line`・`body`）、任意の `commit_id` と `asked_by`）を投稿する。`~/.botness/.env` の `GITHUB_TOKEN` を使い、承認待ちを経由する |
+| `slack_post` / `slack_read` | ホスト | 投稿は必要 | Slack に Bot として投稿する（`channel`、`text`、`thread_ts` でスレッドに返す、任意の `asked_by`）／チャンネルの最近のメッセージかスレッドを読む。`~/.botness/.env` の `SLACK_BOT_TOKEN`（`chat:write`、`channels:history` などの権限を付けた Bot User OAuth Token）を使い、token はコンテナに渡さない。`SLACK_BOT_TOKEN` があるときだけ使える。`[approval]` の `allow` に `slack_post` を挙げると承認なしで投稿する |
+| `linear_comment` | ホスト | 必要 | Linear の Issue（ID か `ENG-42` のような識別子）にコメントを付け、URL を返す（任意の `asked_by` 対応）。`~/.botness/.env` の `LINEAR_API_KEY` を使い、キーはコンテナに渡さない。`LINEAR_API_KEY` があるときだけ使える。Linear の Webhook を `create_webhook` の URL に向け、Linear が示す署名の秘密を `signing_secret` に渡すと、`Linear-Signature` を確かめ、種類・Issue・題・コメント・URL・送り主と返す先の要約を先頭に置く |
 | `load_skill` | ホスト | 不要 | Skill の本文を読み込む |
 | `search_history` / `read_history` | ホスト | 不要 | 全タイムラインの全文検索、元の内容の取得 |
 | `read_memory` / `update_memory` | ホスト | 不要 | MEMORY.md の読み書き（書く前に版を保存） |
@@ -557,7 +578,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `suggest` | ホスト | 待たない | `look_around` のルーチンでだけ使える提案の登録 |
 | `mcp__*` | ホスト | `mcp_default` | MCP ツール |
 
-`look_around` と `memory_upkeep` のルーチン、読取専用のサブエージェントでは、MCP ツールを公開せず、`bash` をカーネルで書込禁止にした状態で実行します。
+`permission_mode = "plan"`、`look_around` と `memory_upkeep` のルーチン、読取専用のサブエージェントでは、MCP ツールを公開せず、`bash` をカーネルで書込禁止（UID `10004:10004`）にした状態で実行します。`plan` モードでは書込系の `subagent` や `worktree` 作成も拒否します。
 
 ## Bot 間の協調
 
