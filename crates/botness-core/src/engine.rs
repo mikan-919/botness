@@ -134,6 +134,10 @@ fn unanswered(entries: &[Entry]) -> Option<(Entry, Vec<ToolCall>)> {
 const TRUNCATED_NOTE: &str = "[botness] Your previous reply was cut off by the output token limit before you finished. \
 Continue from where you stopped. Keep your thinking short, and if you were about to call a tool, call it now.";
 
+/// 考えている途中でプロバイダに切られた（思考だけが届いた）ときに入れるメモ。送り直しても同じだけ考えて切られるので、短く考えるよう促す
+const THINKING_CUT_NOTE: &str = "[botness] The model provider cut off your reply while you were still thinking (it stops each reply after about 30 seconds), so nothing you planned was received. \
+Keep your thinking short: decide the very next step and call a tool right away. Split big work into small steps (write a file in parts, one feature at a time).";
+
 /// 応答がプロバイダとの通信の途中で切れた（終わりの合図が来なかった）ときに入れるメモ。上限のせいではないことをはっきり伝える
 const CUT_NOTE: &str = "[botness] Your previous reply did not arrive: the connection to the model provider dropped before it finished. \
 This was a network problem, not a length limit, so long tool arguments (whole files) are fine. Send your next step again.";
@@ -896,7 +900,13 @@ impl Engine {
         } else if r.truncated {
             // 出力の上限で止まったのか、プロバイダとの通信が途中で切れたのかで伝え方を変える。
             // 通信の切れを上限と伝えると、Bot は長い引数を避けて細切れに書くようになる
-            Some(if matches!(r.finish_reason.as_deref(), Some("length" | "max_tokens" | "MAX_TOKENS")) { TRUNCATED_NOTE } else { CUT_NOTE })
+            Some(if matches!(r.finish_reason.as_deref(), Some("length" | "max_tokens" | "MAX_TOKENS")) {
+                TRUNCATED_NOTE
+            } else if r.text.trim().is_empty() && !r.thinking.trim().is_empty() {
+                THINKING_CUT_NOTE
+            } else {
+                CUT_NOTE
+            })
         } else if bot.shared_task.lock().unwrap().is_some() && bot.task_summary.lock().unwrap().is_none() {
             // 最後にツールを使ってから（または新しい依頼が届いてから）入れた確認の数。
             // BLOCKED で始まる応答か、上限に達したら終わりとして受け取る

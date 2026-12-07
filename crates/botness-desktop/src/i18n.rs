@@ -264,6 +264,7 @@ const JA: &[(&str, &str)] = &[
     ("Stopped without a tool call; asked to continue or call finish_task", "ツールを呼ばずに止まったため、続けるか finish_task を呼ぶよう促しました"),
     ("Reply was cut off by the output limit; asked to continue", "出力の上限で返事が切れたため、続けるよう促しました"),
     ("Connection to the model dropped mid-reply; asked to send it again", "モデルとの通信が返事の途中で切れたため、送り直すよう促しました"),
+    ("The provider cut the reply mid-thought; asked to think briefly and act", "考えている途中でプロバイダに切られたため、短く考えてすぐ動くよう促しました"),
     // ツール（進行中）
     ("Running", "実行中"),
     // 実行中のコマンドの行の後ろに付ける（「npm test を実行中」）
