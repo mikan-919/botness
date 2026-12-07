@@ -269,13 +269,17 @@ impl Engine {
         }
         if guard.is_none() {
             let container = self.home.container_name(bot.cfg.container.as_deref().unwrap_or(id));
-            *guard = Some(crate::acp::Conn::start(&container, cmd, &self.home.focus(id), read_only, &secrets).await?);
+            let url = self.host.mcp_url(id);
+            *guard = Some(crate::acp::Conn::start(&container, cmd, &self.home.focus(id), read_only, &secrets, url.as_deref()).await?);
         }
         let conn = guard.as_mut().unwrap();
         // 新しいセッションの最初には、人の決めた規則・役割・記憶を前置きする（エージェントは botness のシステムプロンプトを持たない）
         if !conn.primed {
             let dir = self.home.bot_dir(id);
             let mut pre = format!("[botness] You are the bot `{id}` ({}), running in a container. Your files are under /workspace.", bot.cfg.name);
+            if conn.has_tools {
+                pre.push_str(" The MCP server `botness` gives you the tools for working with the other bots: create_shared_task (queue work for a bot or a worker group), mention, publish_fact, expand (read hand-off files in /artifacts), read_memory / update_memory, and finish_task (call it when a shared task you were given is done).");
+            }
             for (title, file) in [("AGENTS.md (rules from the human)", "AGENTS.md"), ("SOUL.md (your role)", "SOUL.md"), ("MEMORY.md (your notes)", "MEMORY.md")] {
                 let body = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
                 if !body.trim().is_empty() {
@@ -352,8 +356,9 @@ impl Engine {
         let shown = if text.is_empty() { format!("[the agent stopped: {stop}]") } else { text.clone() };
         self.insert(id, &NewEntry::new(turn, "assistant", json!({"text": shown, "tool_calls": [], "harness": bot.cfg.harness})))?;
         // ACP エージェントは finish_task を持たないので、返答を shared task の要約にする（BLOCKED: で始まれば失敗）
+        // finish_task（MCP ブリッジ経由）で要約が入っていれば、そちらを使う
         if bot.shared_task.lock().unwrap().is_some() && stop == "end_turn" {
-            *bot.task_summary.lock().unwrap() = Some(shown.clone());
+            bot.task_summary.lock().unwrap().get_or_insert_with(|| shown.clone());
         }
         Ok(WakeEnd::Done(shown))
     }

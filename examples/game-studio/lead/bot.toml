@@ -1,0 +1,6 @@
+name = "lead"
+# 計画と統合は Claude Code（ACP）。ワーカーへの仕事の受け渡しは botness の MCP ブリッジ経由の create_shared_task で行う
+harness = "acp:claude"
+docker_image = "node:22-bookworm"
+permission_mode = "auto"
+max_steps_per_wake = 80

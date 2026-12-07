@@ -1,6 +1,0 @@
-name = "release"
-model_provider = "local"
-model_id = "inkling-2-mini"
-docker_image = "node:22-bookworm"
-max_steps_per_wake = 100
-

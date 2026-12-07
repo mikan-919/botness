@@ -34,11 +34,13 @@ pub struct Conn {
     pub read_only: bool,
     /// このセッションに AGENTS.md などの前置きを送ったか
     pub primed: bool,
+    /// botness の協調ツール（MCP ブリッジ）を渡せたか
+    pub has_tools: bool,
 }
 
 impl Conn {
     /// コンテナ内でエージェントを起動し、initialize と session/new を済ませる
-    pub async fn start(container: &str, cmd: &str, cwd: &str, read_only: bool, env: &[(String, String)]) -> Result<Conn> {
+    pub async fn start(container: &str, cmd: &str, cwd: &str, read_only: bool, env: &[(String, String)], mcp_url: Option<&str>) -> Result<Conn> {
         let mut c = tokio::process::Command::new(crate::runner::container_cli());
         c.args(["exec", "-i"]);
         for (k, v) in env {
@@ -68,8 +70,8 @@ impl Conn {
                 }
             }
         });
-        let mut conn = Conn { child, stdin, out, stderr, next_id: 0, session: String::new(), read_only, primed: false };
-        conn.call(
+        let mut conn = Conn { child, stdin, out, stderr, next_id: 0, session: String::new(), read_only, primed: false, has_tools: false };
+        let init = conn.call(
             "initialize",
             json!({
                 "protocolVersion": 1,
@@ -78,7 +80,13 @@ impl Conn {
             }),
         )
         .await?;
-        let r = conn.call("session/new", json!({"cwd": cwd, "mcpServers": []})).await?;
+        // botness の協調ツールは HTTP の MCP サーバーとして渡す（エージェントが HTTP の MCP に対応しているときだけ）
+        let servers = match mcp_url {
+            Some(url) if init["agentCapabilities"]["mcpCapabilities"]["http"] == true => json!([{"type": "http", "name": "botness", "url": url, "headers": []}]),
+            _ => json!([]),
+        };
+        conn.has_tools = servers.as_array().is_some_and(|a| !a.is_empty());
+        let r = conn.call("session/new", json!({"cwd": cwd, "mcpServers": servers})).await?;
         conn.session = r["sessionId"].as_str().ok_or_else(|| anyhow!("session/new returned no sessionId"))?.to_string();
         Ok(conn)
     }
@@ -162,6 +170,80 @@ pub fn permission_tool_call(params: &Value) -> &Value {
     } else {
         &params["subject"]["toolCall"]
     }
+}
+
+/// MCP ブリッジで ACP エージェントに見せる botness のツール（Bot 間の協調と記憶）
+pub const BRIDGED_TOOLS: [&str; 8] = ["create_shared_task", "mention", "finish_task", "publish_fact", "publish_correction", "expand", "read_memory", "update_memory"];
+
+/// MCP ブリッジの URL に入れる Bot ごとのトークン（daemon の秘密と bot_id から作る。別の Bot の URL は作れない）
+pub fn bridge_token(secret: &str, bot_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("{secret}\0{bot_id}")).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// MCP（JSON-RPC）の 1 メッセージを処理する。通知なら None（HTTP では 202 を返す）。
+/// 承認の要るツールは、ここでは人に聞けないので断る
+pub async fn bridge_rpc(
+    home: &crate::config::Home,
+    store: &crate::store::Store,
+    host: &std::sync::Arc<dyn crate::channel::Host>,
+    bot: &crate::engine::BotRt,
+    msg: &Value,
+) -> Option<Value> {
+    use crate::tools::{self, Policy, ToolCtx, ToolMode};
+    let id = msg.get("id")?.clone();
+    let mode = if bot.cfg.permission_mode == "plan" { ToolMode::Plan } else { ToolMode::Normal };
+    let result = match msg["method"].as_str().unwrap_or("") {
+        "initialize" => Ok(json!({
+            "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "botness", "version": env!("CARGO_PKG_VERSION")},
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => {
+            let defs = tools::defs(mode, bot);
+            let list: Vec<Value> = defs
+                .iter()
+                .filter(|d| BRIDGED_TOOLS.contains(&d.name.as_str()))
+                .map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.schema}))
+                .collect();
+            Ok(json!({"tools": list}))
+        }
+        "tools/call" => {
+            let name = msg["params"]["name"].as_str().unwrap_or("");
+            let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
+            let visible = tools::defs(mode, bot).iter().any(|d| d.name == name) && BRIDGED_TOOLS.contains(&name);
+            let out = if !visible {
+                tools::ToolOutput::error(format!("unknown tool `{name}`"))
+            } else if tools::policy(&bot.cfg, name, &args) != Policy::Allow {
+                tools::ToolOutput::error(format!("`{name}` needs the human's approval, which is not available through this bridge"))
+            } else {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let call_id = format!("mcp-{}", crate::runner::next_id());
+                let ctx = ToolCtx {
+                    home,
+                    store,
+                    host,
+                    bot,
+                    mode,
+                    exec_id: crate::runner::next_id(),
+                    expected_sha: None,
+                    cancel: &cancel,
+                    call_id: &call_id,
+                    entry_seq: 0,
+                    nested: false,
+                    cwd: None,
+                };
+                tools::execute(&ctx, name, &args).await
+            };
+            Ok(json!({"content": [{"type": "text", "text": out.content}], "isError": out.is_error}))
+        }
+        m => Err(json!({"code": -32601, "message": format!("method not found: {m}")})),
+    };
+    Some(match result {
+        Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+        Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": e}),
+    })
 }
 
 #[cfg(test)]

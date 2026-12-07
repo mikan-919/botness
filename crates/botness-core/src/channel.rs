@@ -68,6 +68,10 @@ pub trait Host: Send + Sync {
     fn webhook_base(&self) -> Option<String> {
         None
     }
+    /// ACP エージェントに渡す、この Bot 用の MCP ブリッジの URL（botness の協調ツールを使わせる）。無ければ None
+    fn mcp_url(&self, _bot_id: &str) -> Option<String> {
+        None
+    }
 }
 
 /// チャネル群へ配るだけの Host（ヘッドレス用。daemon は独自に実装する）

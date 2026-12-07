@@ -1,7 +1,0 @@
-name = "qa"
-model_provider = "local"
-model_id = "inkling-2-mini"
-# Node.js too, so QA can run both backend and frontend test suites
-docker_image = "node:22-bookworm"
-max_steps_per_wake = 120
-

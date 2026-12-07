@@ -44,6 +44,9 @@ struct DaemonHost {
     ctl: mpsc::UnboundedSender<Ctl>,
     /// Webhook の URL の頭（リレーを使うときだけ）
     webhook_base: Option<String>,
+    /// MCP ブリッジの URL の頭（http://<gateway>:<port>/mcp）と、Bot ごとのトークンを作る秘密
+    mcp_base: Option<String>,
+    mcp_secret: String,
 }
 
 impl Host for DaemonHost {
@@ -58,6 +61,9 @@ impl Host for DaemonHost {
     }
     fn webhook_base(&self) -> Option<String> {
         self.webhook_base.clone()
+    }
+    fn mcp_url(&self, bot_id: &str) -> Option<String> {
+        self.mcp_base.as_ref().map(|b| format!("{b}/{bot_id}/{}", botness_core::acp::bridge_token(&self.mcp_secret, bot_id)))
     }
 }
 
@@ -142,7 +148,17 @@ async fn run() -> Result<()> {
         None => None,
     };
     let webhook_base = relay.as_ref().map(|r| format!("{}/h/{}", r.url, botness_relay::room_of(&r.secret)));
-    let host = Arc::new(DaemonHost { tui: TuiChannel { tx: events.clone() }, ctl: ctl_tx, webhook_base });
+    // ACP エージェントに botness の協調ツールを渡す MCP ブリッジ。コンテナから届くブリッジのゲートウェイでだけ待ち受ける
+    let bridge = match bridge_listener().await {
+        Ok(b) => Some(b),
+        Err(e) => {
+            eprintln!("botnessd: MCP bridge for ACP agents is off: {e:#}");
+            None
+        }
+    };
+    let mcp_secret = random_hex()?;
+    let mcp_base = bridge.as_ref().and_then(|l| l.local_addr().ok()).map(|a| format!("http://{a}/mcp"));
+    let host = Arc::new(DaemonHost { tui: TuiChannel { tx: events.clone() }, ctl: ctl_tx, webhook_base, mcp_base, mcp_secret: mcp_secret.clone() });
     let tracer = Tracer::append_file(&home.traces().join("botnessd.jsonl")).ok().map(Arc::new);
     let engine = Engine { home: home.clone(), store: store.clone(), host, tracer };
     let d = Arc::new(Daemon {
@@ -223,6 +239,10 @@ async fn run() -> Result<()> {
     tokio::spawn(d.clone().scheduler());
     tokio::spawn(d.clone().hibernator());
     tokio::spawn(d.clone().healer());
+    if let Some(l) = bridge {
+        eprintln!("botnessd: MCP bridge for ACP agents on {}", l.local_addr()?);
+        tokio::spawn(d.clone().mcp_bridge(l, mcp_secret));
+    }
 
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -781,6 +801,19 @@ impl Daemon {
     /// 縮小は休止（hibernator）で行う。休止中のメンバーは空き扱いなので、増やす前にそちらが起こされる。
     /// ponytail: 待ちタスク数に関係なく 1 分に 1 台ずつ。急に大量に積まれる使い方なら、待ち数に応じてまとめて増やす
     fn autoscale(self: &Arc<Self>) -> Result<()> {
+        // 新しく置いたグループや増やした workers を、daemon を起動し直さずに取り込む
+        self.home.sync_groups()?;
+        for m in self.home.groups().iter().flat_map(|g| self.home.group_members(g).unwrap_or_default()) {
+            if self.slot(&m).is_none() {
+                eprintln!("botnessd: registering group member {m}");
+                let d = self.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = d.register(&m, true).await {
+                        d.error(&format!("start {m}"), &e);
+                    }
+                });
+            }
+        }
         let tasks = self.store.with(|db| db.shared_tasks(None))?;
         let done = |id: &str| tasks.iter().any(|t| t.task_id == id && t.status == "done");
         for g in self.home.groups() {
@@ -1774,3 +1807,92 @@ fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+
+/// 32 バイトの乱数の 16 進表記
+fn random_hex() -> Result<String> {
+    let mut b = [0u8; 32];
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// MCP ブリッジの待ち受け。コンテナから届く Docker の bridge ネットワークのゲートウェイ（例 172.17.0.1）の空きポートに開く
+async fn bridge_listener() -> Result<TcpListener> {
+    let out = tokio::process::Command::new(runner::container_cli())
+        .args(["network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"])
+        .output()
+        .await?;
+    let gw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    anyhow::ensure!(out.status.success() && !gw.is_empty(), "no gateway for the bridge network");
+    Ok(TcpListener::bind((gw.as_str(), 0)).await?)
+}
+
+impl Daemon {
+    /// MCP ブリッジ（streamable HTTP の POST だけ）。パスは /mcp/<bot_id>/<token>
+    async fn mcp_bridge(self: Arc<Self>, l: TcpListener, secret: String) {
+        let secret = Arc::new(secret);
+        loop {
+            let Ok((s, _)) = l.accept().await else { continue };
+            let (d, secret) = (self.clone(), secret.clone());
+            tokio::spawn(async move {
+                if let Err(e) = d.mcp_conn(s, &secret).await {
+                    eprintln!("botnessd: MCP bridge: {e:#}");
+                }
+            });
+        }
+    }
+
+    async fn mcp_conn(&self, s: tokio::net::TcpStream, secret: &str) -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let mut r = BufReader::new(s);
+        loop {
+            let mut line = String::new();
+            if r.read_line(&mut line).await? == 0 {
+                return Ok(());
+            }
+            let mut parts = line.split_whitespace();
+            let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).await? == 0 || h.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("content-length") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            anyhow::ensure!(len <= 4 << 20, "request too large");
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).await?;
+            let bot = path.strip_prefix("/mcp/").and_then(|p| p.split_once('/')).filter(|(b, t)| *t == botness_core::acp::bridge_token(secret, b)).map(|(b, _)| b.to_string());
+            let rt = match &bot {
+                Some(b) => match self.slot(b) {
+                    Some(slot) => slot.rt.lock().await.clone(),
+                    None => None,
+                },
+                None => None,
+            };
+            let (status, reply) = match (method.as_str(), rt) {
+                (_, None) => ("404 Not Found", None),
+                ("POST", Some(rt)) => match serde_json::from_slice::<serde_json::Value>(&body) {
+                    Ok(msg) => match botness_core::acp::bridge_rpc(&self.home, &self.store, &self.engine.host, &rt, &msg).await {
+                        Some(v) => ("200 OK", Some(v.to_string())),
+                        None => ("202 Accepted", None),
+                    },
+                    Err(_) => ("400 Bad Request", None),
+                },
+                // サーバーからの通知の流れ（GET の SSE）は持たない
+                _ => ("405 Method Not Allowed", None),
+            };
+            let body = reply.unwrap_or_default();
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len());
+            let s = r.get_mut();
+            s.write_all(head.as_bytes()).await?;
+            s.write_all(body.as_bytes()).await?;
+            s.flush().await?;
+        }
+    }
+}

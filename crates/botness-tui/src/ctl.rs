@@ -16,6 +16,7 @@ pub const USAGE: &str = "usage: botness ctl <command>
   resolve <item> approve | deny [reason] | reply <text> | dismiss | edit <json>
                  | changes <summary> [path:line:comment ...]
   start|stop|cancel|reload <bot>
+  delete <bot>                   stop the bot, remove its container and move its files to trash/
   mode <bot> <ask|auto|plan>     switch a bot's permission mode (bounded by [policy])
   model <bot> [provider/]model   switch a bot's model (and optional provider)
   checkpoint <bot> [label]       create a timeline + git snapshot checkpoint
@@ -118,12 +119,13 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             c.send(&TuiToDaemon::ResolveItem { item_id: item.to_string(), decision }).await?;
             wait_ack(&mut c, Duration::from_secs(5)).await
         }
-        [cmd @ ("start" | "stop" | "cancel" | "reload"), bot] => {
+        [cmd @ ("start" | "stop" | "cancel" | "reload" | "delete"), bot] => {
             let bot_id = bot.to_string();
             let m = match *cmd {
                 "start" => TuiToDaemon::StartBot { bot_id },
                 "stop" => TuiToDaemon::StopBot { bot_id },
                 "cancel" => TuiToDaemon::CancelBot { bot_id },
+                "delete" => TuiToDaemon::DeleteBot { bot_id },
                 _ => TuiToDaemon::ReloadBot { bot_id },
             };
             c.send(&TuiToDaemon::Subscribe { bot_id: None }).await?;
