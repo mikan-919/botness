@@ -114,6 +114,8 @@ struct Daemon {
     started_at: std::time::Instant,
     /// ワーカーグループを最後に自動で増やした時刻。増やした Bot が起ききる前に続けて増やさないため
     scaled_at: Mutex<HashMap<String, std::time::Instant>>,
+    /// 登録中のグループのメンバー（同じメンバーを二重に登録しないため）
+    registering: Mutex<std::collections::HashSet<String>>,
 }
 
 #[tokio::main]
@@ -175,6 +177,7 @@ async fn run() -> Result<()> {
         push: push.clone(),
         started_at: std::time::Instant::now(),
         scaled_at: Mutex::default(),
+        registering: Mutex::default(),
     });
 
     let _ = std::fs::remove_file(home.daemon_sock());
@@ -804,13 +807,15 @@ impl Daemon {
         // 新しく置いたグループや増やした workers を、daemon を起動し直さずに取り込む
         self.home.sync_groups()?;
         for m in self.home.groups().iter().flat_map(|g| self.home.group_members(g).unwrap_or_default()) {
-            if self.slot(&m).is_none() {
+            // 登録中のものは飛ばす（ディスパッチャは出来事のたびにも起きるので、登録が終わる前に次の見回りが来る）
+            if self.slot(&m).is_none() && self.registering.lock().unwrap().insert(m.clone()) {
                 eprintln!("botnessd: registering group member {m}");
                 let d = self.clone();
                 tokio::spawn(async move {
                     if let Err(e) = d.register(&m, true).await {
                         d.error(&format!("start {m}"), &e);
                     }
+                    d.registering.lock().unwrap().remove(&m);
                 });
             }
         }

@@ -20,3 +20,10 @@
 
 - **daemon の入れ替え手順。** デスクトップアプリが同梱の daemon を入れ直す仕組み（`.bundle`）と、手でビルドしたものを入れる手順がぶつかる。`botness self-update` のような入口がほしい。
 - **共有ボードと完了済みタスクの片付け。** `ctl delete` で Bot は消せるが、shared task と shared context の履歴は DB に残る。`ctl prune` のようなものがほしい。
+
+## 動かしてみて気づいたこと
+
+- **ACP の Bot に、使っていないモデル名が出る。** `ctl status` やデスクトップアプリでは、harness が ACP の Bot にも config.toml の `[defaults]` のモデル名が出る。harness 名（`acp:claude`）を出したい。
+- **エージェントの認証の入口。** `claude setup-token` では、途中でブラウザに出る認証コードと、最後にターミナルに出るトークンを取り違えやすい（実際に取り違えて 401 になった）。`botness auth <bot> claude` のように、入れた値をその場で試して、だめなら理由を返す入口がほしい。
+- **止めた Bot のコンテナで調べものをする手段。** `ctl stop` はコンテナも止めるので、中で `docker exec` して調べるには `docker start` が要る。`ctl exec <bot> <cmd>`（Bot と同じ UID で 1 回だけ実行）があると楽。
+- **daemon の起動のしかた。** WSL では、デスクトップアプリが daemon を起動して、アプリを閉じると止める。手で入れ替えた daemon は、起動したシェルと一緒に止まることがあった。`systemd-run --user` で切り離して動かした。デスクトップアプリから起動した daemon と、サービスとして登録した daemon のどちらを使うかを決める仕組みがほしい。
