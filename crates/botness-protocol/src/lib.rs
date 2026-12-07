@@ -225,6 +225,9 @@ pub struct BotSummary {
     /// Bot を動かす仕組み（"builtin" か "acp:<agent>"）。ACP の Bot では model_id を使わない
     #[serde(default)]
     pub harness: String,
+    /// 属しているワーカーグループの名前（groups/<名前>/）。グループに属していなければ空
+    #[serde(default)]
+    pub group: String,
 }
 
 /// `.botness/project.toml` で定義されたプロジェクト共通スクリプト

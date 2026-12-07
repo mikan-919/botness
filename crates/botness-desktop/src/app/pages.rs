@@ -129,6 +129,49 @@ impl BotnessApp {
         div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
     }
 
+    /// ワーカーグループの見出しの行。押すとメンバーを畳む・開く。作業中の台数と全体の台数、判断待ちの数を出す
+    fn group_row(&self, rix: usize, name: String, members: &[usize], cx: &mut Context<Self>) -> AnyElement {
+        let open = !self.collapsed_groups.contains(&name);
+        let bots: Vec<&botness_protocol::BotSummary> = members.iter().filter_map(|i| self.model.bots.get(*i)).collect();
+        let running = bots.iter().filter(|b| b.status == BotStatus::Running).count();
+        let blocking: usize = bots.iter().map(|b| b.open_blocking_items).sum();
+        // 見出しの状態は、いちばん目を引くもの（エラー > 判断待ち > 作業中 > 休止・待機）
+        let status = [BotStatus::Error, BotStatus::WaitingItem, BotStatus::Running]
+            .into_iter()
+            .find(|s| bots.iter().any(|b| b.status == *s))
+            .unwrap_or(if bots.iter().all(|b| b.status == BotStatus::Sleeping) { BotStatus::Sleeping } else { BotStatus::Idle });
+        let key = format!("group-{name}");
+        let toggle = name.clone();
+        h_flex()
+            .id(("group", rix))
+            .mx_2()
+            .px_2()
+            .h(px(BOT_ROW))
+            .gap_2()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(pal::HOVER)))
+            .child(div().w(px(20.)).flex_none().flex().justify_center().child(ico(Ico::Users, c(pal::FAINT))))
+            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::MUTED)).child(name))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(if running > 0 { c(pal::AMBER) } else { c(pal::FAINT) })
+                    .child(format!("{running}/{}", bots.len())),
+            )
+            .when(blocking > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(blocking.to_string())))
+            .child(status_dot(("group-dot", rix), status))
+            .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.collapsed_groups.remove(&toggle) {
+                    this.collapsed_groups.insert(toggle.clone());
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dock = self.render_task_dock(cx);
         let selected = self.model.selected.clone();
@@ -150,23 +193,31 @@ impl BotnessApp {
                 )
                 .child(div().pl(px(14.)).text_xs().text_color(c(pal::MUTED)).child(tf("from {who}", &[("who", &self.model.name_of(&i.bot_id))])))
                 .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx)))
-        });
-        let bots = self.model.bots.iter().enumerate().map(|(ix, b)| {
+        })
+        .collect::<Vec<_>>();
+        let bot_row = |ix: usize, nested: bool, cx: &mut Context<Self>| -> AnyElement {
+            let b = &self.model.bots[ix];
             let id = b.bot_id.clone();
             let split_id = id.clone();
             let is_sel = selected.as_deref() == Some(id.as_str());
             let is_split = self.split_bot.as_deref() == Some(id.as_str());
+            // グループのメンバーは見出しの下に字下げし、名前の共通部分（arcade-）を省いて番号だけにする
+            let label = match b.bot_id.strip_prefix(&format!("{}-", b.group)).filter(|_| nested) {
+                Some(n) => format!("#{n}"),
+                None => b.name.clone(),
+            };
             h_flex()
                 .id(("bot", ix))
                 .mx_2()
-                .px_2()
+                .pl(px(if nested { 24. } else { 8. }))
+                .pr_2()
                 .h(px(BOT_ROW))
                 .gap_2()
                 .rounded(px(6.))
                 .cursor_pointer()
                 .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.))
-                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(b.name.clone()))
+                .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, if nested { 16. } else { 20. }))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(label))
                 .when(!is_sel, |d| {
                     d.child(
                         div()
@@ -185,7 +236,15 @@ impl BotnessApp {
                 .when(b.open_blocking_items > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(format!("{}", b.open_blocking_items))))
                 .child(status_dot(("dot", ix), b.status))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
-        });
+                .into_any_element()
+        };
+        let mut bots: Vec<AnyElement> = vec![];
+        for (rix, row) in crate::model::side_rows(&self.model.bots, &self.collapsed_groups).into_iter().enumerate() {
+            bots.push(match row {
+                crate::model::SideRow::Bot { ix, nested } => bot_row(ix, nested, cx),
+                crate::model::SideRow::Group { name, members } => self.group_row(rix, name, &members, cx),
+            });
+        }
         let conn = match &self.model.conn {
             Conn::Connected => None,
             Conn::Connecting => Some(t("Connecting to botnessd…").to_string()),

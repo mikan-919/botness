@@ -117,6 +117,44 @@ pub enum Activity {
     Waiting,
 }
 
+/// サイドバーの Bot 一覧の 1 行。どの行も同じ高さ（選んだ行の背景を行の位置から決めるため）
+#[derive(Debug, Clone, PartialEq)]
+pub enum SideRow {
+    /// bots の ix 番目。nested ならワーカーグループのメンバーとして字下げする
+    Bot { ix: usize, nested: bool },
+    /// ワーカーグループの見出し。members は bots の添字
+    Group { name: String, members: Vec<usize> },
+}
+
+/// Bot 一覧を、ワーカーグループを見出しにまとめた並びにする。グループは最初のメンバーの位置に置き、閉じたグループのメンバーは出さない
+pub fn side_rows(bots: &[BotSummary], collapsed: &HashSet<String>) -> Vec<SideRow> {
+    let mut rows = vec![];
+    let mut placed: HashSet<&str> = HashSet::new();
+    for (ix, b) in bots.iter().enumerate() {
+        if b.group.is_empty() {
+            rows.push(SideRow::Bot { ix, nested: false });
+            continue;
+        }
+        if !placed.insert(b.group.as_str()) {
+            continue;
+        }
+        let members: Vec<usize> = bots.iter().enumerate().filter(|(_, m)| m.group == b.group).map(|(i, _)| i).collect();
+        rows.push(SideRow::Group { name: b.group.clone(), members: members.clone() });
+        if !collapsed.contains(&b.group) {
+            rows.extend(members.into_iter().map(|ix| SideRow::Bot { ix, nested: true }));
+        }
+    }
+    rows
+}
+
+/// 選んでいる Bot の行の位置。閉じたグループのメンバーなら、そのグループの見出しの位置
+pub fn side_selected(rows: &[SideRow], bots: &[BotSummary], selected: Option<&str>) -> Option<usize> {
+    let sel = bots.iter().position(|b| Some(b.bot_id.as_str()) == selected)?;
+    rows.iter()
+        .position(|r| matches!(r, SideRow::Bot { ix, .. } if *ix == sel))
+        .or_else(|| rows.iter().position(|r| matches!(r, SideRow::Group { members, .. } if members.contains(&sel))))
+}
+
 /// 流れてくる文を足し、cap バイトを超えたら前半を捨てて末尾の半分だけ残す
 fn push_tail(s: &mut String, chunk: &str, cap: usize) {
     s.push_str(chunk);
@@ -559,7 +597,7 @@ mod tests {
     use serde_json::json;
 
     fn bot(id: &str) -> BotSummary {
-        BotSummary { bot_id: id.into(), name: id.into(), status: BotStatus::Idle, model_id: "m".into(), open_blocking_items: 0, color: None, icon: None, permission_mode: "ask".into(), provider_name: String::new(), harness: String::new() }
+        BotSummary { bot_id: id.into(), name: id.into(), status: BotStatus::Idle, model_id: "m".into(), open_blocking_items: 0, color: None, icon: None, permission_mode: "ask".into(), provider_name: String::new(), harness: String::new(), group: String::new() }
     }
     fn entry(seq: u64, role: &str, payload: serde_json::Value) -> TimelineEntry {
         TimelineEntry { seq, turn: 1, role: role.into(), payload, lifecycle: json!("Active"), created_at: 0 }
@@ -610,6 +648,26 @@ mod tests {
         assert!(m.touched);
         // 再度の Snapshot では選択を保つ
         assert!(matches!(&m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] })[..], [TuiToDaemon::GetUsage { .. }]));
+    }
+
+    #[test]
+    fn sidebar_groups_workers_under_a_header() {
+        let mut bots = vec![bot("arcade-1"), bot("arcade-2"), bot("lead"), bot("arcade-3")];
+        for i in [0, 1, 3] {
+            bots[i].group = "arcade".into();
+        }
+        let none = HashSet::new();
+        let rows = side_rows(&bots, &none);
+        let g = SideRow::Group { name: "arcade".into(), members: vec![0, 1, 3] };
+        let nested = |ix| SideRow::Bot { ix, nested: true };
+        assert_eq!(rows, vec![g.clone(), nested(0), nested(1), nested(3), SideRow::Bot { ix: 2, nested: false }], "members follow their header, even arcade-3");
+        assert_eq!(side_selected(&rows, &bots, Some("arcade-3")), Some(3));
+        // 閉じると見出しだけになり、選んでいるメンバーの背景は見出しに置く
+        let closed = HashSet::from(["arcade".to_string()]);
+        let rows = side_rows(&bots, &closed);
+        assert_eq!(rows, vec![g, SideRow::Bot { ix: 2, nested: false }]);
+        assert_eq!(side_selected(&rows, &bots, Some("arcade-2")), Some(0));
+        assert_eq!(side_selected(&rows, &bots, Some("lead")), Some(1));
     }
 
     #[test]

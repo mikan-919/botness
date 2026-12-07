@@ -299,6 +299,8 @@ pub struct BotnessApp {
     /// サイドバーで選んでいる Bot の行と、前に選んでいた行・切り替えた時刻（背景を滑らせる）
     sel_ix: Option<usize>,
     sel_from: Option<(Option<usize>, std::time::Instant)>,
+    /// サイドバーで閉じているワーカーグループ
+    collapsed_groups: HashSet<String>,
     /// 伸ばしながら出す中身の、前に描いたときの高さ（key ごと）
     heights: std::rc::Rc<std::cell::RefCell<HashMap<String, f32>>>,
     /// 作業の枠ごとのスクロール状態（キーはまとまりの先頭の seq）
@@ -572,6 +574,7 @@ impl BotnessApp {
             term_closing: None,
             sel_ix: None,
             sel_from: None,
+            collapsed_groups: HashSet::new(),
             heights: Default::default(),
             placeholder_for: None,
             mention: None,
@@ -2198,7 +2201,9 @@ impl Render for BotnessApp {
             })
             .into_any_element();
         // サイドバーで選んだ Bot が変わったら、背景を前の行から滑らせる
-        let sel_ix = self.model.selected.as_ref().and_then(|s| self.model.bots.iter().position(|b| &b.bot_id == s));
+        // 位置はワーカーグループの見出しを含めた並びで数える
+        let rows = crate::model::side_rows(&self.model.bots, &self.collapsed_groups);
+        let sel_ix = crate::model::side_selected(&rows, &self.model.bots, self.model.selected.as_deref());
         if sel_ix != self.sel_ix {
             self.sel_from = Some((self.sel_ix, std::time::Instant::now()));
             self.sel_ix = sel_ix;
