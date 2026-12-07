@@ -131,6 +131,16 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     created_at         INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS llm_usage_at ON llm_usage(created_at);
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_id       TEXT PRIMARY KEY,
+    bot_id              TEXT NOT NULL REFERENCES bots(bot_id),
+    entry_seq           INTEGER NOT NULL,
+    turn                INTEGER NOT NULL,
+    label               TEXT NOT NULL,
+    repo_snapshots_json TEXT NOT NULL,
+    created_at          INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS checkpoints_bot ON checkpoints(bot_id, created_at DESC);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -196,6 +206,18 @@ pub struct BotRow {
     pub turn_count: u64,
     pub shared_seen_id: i64,
     pub active_mode: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointRow {
+    pub checkpoint_id: String,
+    pub bot_id: String,
+    pub entry_seq: u64,
+    pub turn: u64,
+    pub label: String,
+    pub repo_snapshots_json: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +439,7 @@ impl Db<'_> {
             "DELETE FROM bot_items WHERE bot_id = ?1",
             "DELETE FROM tasks WHERE bot_id = ?1",
             "DELETE FROM schedules WHERE bot_id = ?1",
+            "DELETE FROM checkpoints WHERE bot_id = ?1",
             "DELETE FROM shared_tasks WHERE target_bot = ?1 AND status IN ('open', 'claimed')",
             "DELETE FROM bots WHERE bot_id = ?1",
         ] {
@@ -439,7 +462,7 @@ impl Db<'_> {
         Ok(self
             .0
             .query_row(
-                "SELECT bot_id, name, status, model_id, context_window, container_id, turn_count, shared_seen_id, active_mode FROM bots WHERE bot_id = ?1",
+                "SELECT bot_id, name, status, model_id, context_window, container_id, turn_count, shared_seen_id, active_mode, updated_at FROM bots WHERE bot_id = ?1",
                 [bot_id],
                 |r| {
                     Ok(BotRow {
@@ -452,6 +475,7 @@ impl Db<'_> {
                         turn_count: r.get::<_, i64>(6)? as u64,
                         shared_seen_id: r.get(7)?,
                         active_mode: r.get(8)?,
+                        updated_at: r.get(9)?,
                     })
                 },
             )
@@ -946,7 +970,7 @@ impl Db<'_> {
                 out.push(ActivityEvent { at, bot_id, kind: format!("resolved:{status}"), title, text: String::new(), item_id: Some(item_id), seq: None });
             }
         }
-        out.sort_by(|a, b| b.at.cmp(&a.at));
+        out.sort_by_key(|a| std::cmp::Reverse(a.at));
         out.truncate(limit);
         Ok(out)
     }
@@ -975,6 +999,106 @@ impl Db<'_> {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(v)
+    }
+
+    // ----- checkpoints -----
+
+    /// 現在のタイムライン位置と git スナップショットを保存する。最大 50 件を残し古いものを間引く
+    pub fn create_checkpoint(&self, bot_id: &str, label: &str, repo_snapshots_json: &str) -> Result<CheckpointRow> {
+        let id = new_id("cp-");
+        let (seq, turn): (i64, i64) = self.0.query_row(
+            "SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(turn), 0) FROM context_entries WHERE bot_id = ?1",
+            [bot_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let now = now_ms();
+        self.0.execute(
+            "INSERT INTO checkpoints (checkpoint_id, bot_id, entry_seq, turn, label, repo_snapshots_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, bot_id, seq, turn, label, repo_snapshots_json, now],
+        )?;
+        self.0.execute(
+            "DELETE FROM checkpoints WHERE bot_id = ?1 AND checkpoint_id NOT IN (
+                SELECT checkpoint_id FROM checkpoints WHERE bot_id = ?1 ORDER BY created_at DESC LIMIT 50
+            )",
+            [bot_id],
+        )?;
+        Ok(CheckpointRow {
+            checkpoint_id: id,
+            bot_id: bot_id.into(),
+            entry_seq: seq as u64,
+            turn: turn as u64,
+            label: label.into(),
+            repo_snapshots_json: repo_snapshots_json.into(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_checkpoints(&self, bot_id: &str, limit: usize) -> Result<Vec<CheckpointRow>> {
+        let mut st = self.0.prepare(
+            "SELECT checkpoint_id, bot_id, entry_seq, turn, label, repo_snapshots_json, created_at
+             FROM checkpoints WHERE bot_id = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let v = st
+            .query_map(params![bot_id, limit as i64], |r| {
+                Ok(CheckpointRow {
+                    checkpoint_id: r.get(0)?,
+                    bot_id: r.get(1)?,
+                    entry_seq: r.get::<_, i64>(2)? as u64,
+                    turn: r.get::<_, i64>(3)? as u64,
+                    label: r.get(4)?,
+                    repo_snapshots_json: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    pub fn checkpoint(&self, bot_id: &str, checkpoint_id: &str) -> Result<Option<CheckpointRow>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT checkpoint_id, bot_id, entry_seq, turn, label, repo_snapshots_json, created_at
+                 FROM checkpoints WHERE bot_id = ?1 AND checkpoint_id = ?2",
+                params![bot_id, checkpoint_id],
+                |r| {
+                    Ok(CheckpointRow {
+                        checkpoint_id: r.get(0)?,
+                        bot_id: r.get(1)?,
+                        entry_seq: r.get::<_, i64>(2)? as u64,
+                        turn: r.get::<_, i64>(3)? as u64,
+                        label: r.get(4)?,
+                        repo_snapshots_json: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// タイムラインを `target_seq` まで巻き戻す。以降の履歴・FTS・未解決項目・タスク・待機メッセージを片付け、turn_count を復元する
+    pub fn rewind_to_seq(&self, bot_id: &str, target_seq: u64) -> Result<()> {
+        let seq = target_seq as i64;
+        self.0.execute("DELETE FROM context_entries_fts WHERE bot_id = ?1 AND seq > ?2", params![bot_id, seq])?;
+        self.0.execute("DELETE FROM context_entries WHERE bot_id = ?1 AND seq > ?2", params![bot_id, seq])?;
+        self.0.execute("DELETE FROM tasks WHERE bot_id = ?1 AND entry_seq > ?2", params![bot_id, seq])?;
+        self.0.execute(
+            "UPDATE bot_items SET status = 'dismissed', resolved_at = ?3 WHERE bot_id = ?1 AND status = 'open' AND (entry_seq IS NULL OR entry_seq > ?2)",
+            params![bot_id, seq, now_ms()],
+        )?;
+        self.0.execute("DELETE FROM pending_messages WHERE bot_id = ?1", [bot_id])?;
+        self.0.execute("DELETE FROM checkpoints WHERE bot_id = ?1 AND entry_seq > ?2", params![bot_id, seq])?;
+        let turn: i64 = self.0.query_row(
+            "SELECT COALESCE(MAX(turn), 0) FROM context_entries WHERE bot_id = ?1",
+            [bot_id],
+            |r| r.get(0),
+        )?;
+        self.0.execute(
+            "UPDATE bots SET turn_count = ?2, active_mode = NULL, updated_at = ?3 WHERE bot_id = ?1",
+            params![bot_id, turn, now_ms()],
+        )?;
+        Ok(())
     }
 }
 
@@ -1077,6 +1201,30 @@ mod tests {
             let att2 = db.claim_shared_task(&t, "a", 120_000)?.unwrap();
             assert!(!db.finish_shared_task(&t, att, "done")?, "stale attempt must be fenced");
             assert!(db.finish_shared_task(&t, att2, "done")?);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn checkpoints_create_list_and_rewind_timeline_cleanly() {
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            db.upsert_bot("a", "a", "p", "m", 1000)?;
+            db.insert_entry("a", &NewEntry::new(1, "user", json!({"text": "turn 1"})))?;
+            db.insert_entry("a", &NewEntry::new(1, "assistant", json!({"text": "ok 1"})))?;
+            let cp = db.create_checkpoint("a", "after turn 1", r#"[{"repo":".","head":"abc"}]"#)?;
+            assert_eq!((cp.entry_seq, cp.turn), (2, 1));
+            db.insert_entry("a", &NewEntry::new(2, "user", json!({"text": "wrong path"})))?;
+            db.insert_entry("a", &NewEntry::new(2, "assistant", json!({"text": "oops"})))?;
+            let item = db.create_item("a", "approval", true, "bad call", &json!({}), Some(4), Some("c4"), None)?;
+            assert_eq!(db.entries("a")?.len(), 4);
+            assert_eq!(db.list_checkpoints("a", 10)?.len(), 1);
+            db.rewind_to_seq("a", cp.entry_seq)?;
+            assert_eq!(db.entries("a")?.len(), 2);
+            assert_eq!(db.search("a", "wrong", 10)?.len(), 0);
+            assert_eq!(db.item(&item.item_id)?.unwrap().status, "dismissed");
+            assert_eq!(db.bot("a")?.unwrap().turn_count, 1);
             Ok(())
         })
         .unwrap();

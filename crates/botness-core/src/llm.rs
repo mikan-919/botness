@@ -91,6 +91,8 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
 
 /// ストリームの途中のエラーを送り直す回数（10, 20, 40, 80, 80 秒空ける）
 const STREAM_ERROR_RETRIES: u32 = 5;
+/// ストリームが黙り込んだまま進まないときに打ち切る既定の待ち時間（ハング監視）
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// ストリームの途中でプロバイダが返したエラー（HTTP は 200 のまま、SSE の中に error が来る）。
 /// 上流の一時的な失敗であることが多いので、complete で送り直す
@@ -125,6 +127,8 @@ pub struct Llm {
     pub requests_per_minute: Option<u32>,
     /// Provider::thinking_budget（anthropic のみ。拡張思考に使うトークン数）
     pub thinking_budget: Option<u32>,
+    /// ストリームの次のチャンクが来ないまま打ち切るまでの時間（ハング監視）
+    pub stream_idle_timeout: Duration,
     http: reqwest::Client,
 }
 
@@ -133,7 +137,7 @@ pub type OnDelta<'a> = &'a mut (dyn FnMut(DeltaKind, &str) + Send);
 impl Llm {
     pub fn new(kind: Kind, base_url: impl Into<String>, api_key: Option<String>) -> Llm {
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(30)).build().expect("http client");
-        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, requests_per_minute: None, thinking_budget: None, http }
+        Llm { kind, base_url: base_url.into().trim_end_matches('/').to_string(), api_key, tool_history_as_text: false, max_tokens: None, dump_dir: None, requests_per_minute: None, thinking_budget: None, stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT, http }
     }
 
     pub fn from_provider(p: &Provider, env: &HashMap<String, String>) -> Llm {
@@ -161,6 +165,9 @@ impl Llm {
         llm.dump_dir = env.get("BOTNESS_LLM_DUMP").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
         llm.requests_per_minute = p.requests_per_minute.filter(|n| *n > 0);
         llm.thinking_budget = p.thinking_budget.filter(|n| *n >= 1024);
+        if let Some(secs) = p.stream_idle_timeout_secs.filter(|&s| s > 0) {
+            llm.stream_idle_timeout = Duration::from_secs(secs);
+        }
         llm
     }
 
@@ -270,7 +277,7 @@ impl Llm {
     async fn complete_once(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<(LlmResponse, bool)> {
         let started = Instant::now();
         let dump = self.dump_dir.as_ref().map(|d| {
-            let _ = std::fs::create_dir_all(&d);
+            let _ = std::fs::create_dir_all(d);
             d.join(format!("{}-{}", crate::store::now_ms(), req.model.replace(['/', ':'], "_")))
         });
         if let Some(p) = &dump {
@@ -285,7 +292,21 @@ impl Llm {
             self.wait_for_slot(cancel).await?;
             attempt += 1;
             let sent = tokio::select! {
-                r = self.build(req).send() => r,
+                r = tokio::time::timeout(self.stream_idle_timeout, self.build(req).send()) => match r {
+                    Ok(res) => res,
+                    Err(_) => {
+                        if attempt >= 6 {
+                            bail!("LLM request timed out waiting for response headers ({:?})", self.stream_idle_timeout);
+                        }
+                        tracing_warn(&format!("LLM response headers stalled for {:?}; retrying in {wait:?}", self.stream_idle_timeout));
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = cancel.cancelled() => return Err(Cancelled.into()),
+                        }
+                        wait = (wait * 2).min(Duration::from_secs(60));
+                        continue;
+                    }
+                },
                 _ = cancel.cancelled() => return Err(Cancelled.into()),
             };
             let (retryable, retry_after) = match sent {
@@ -329,7 +350,12 @@ impl Llm {
         let mut done = false;
         loop {
             let chunk = tokio::select! {
-                c = stream.next() => c,
+                c = tokio::time::timeout(self.stream_idle_timeout, stream.next()) => match c {
+                    Ok(item) => item,
+                    Err(_) => {
+                        return Err(StreamError(format!("stream stalled (no data for {:?})", self.stream_idle_timeout)).into());
+                    }
+                },
                 _ = cancel.cancelled() => return Err(Cancelled.into()),
             };
             let Some(chunk) = chunk else { break };
@@ -1001,5 +1027,52 @@ mod tests {
         assert_eq!(m[2]["content"].as_array().unwrap().len(), 2);
         assert!(m[0]["content"][0].get("cache_control").is_some(), "prefix mark");
         assert!(m[2]["content"][1].get("cache_control").is_some(), "rolling mark");
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_triggers_hang_watchdog_and_recovers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = l.accept().await else { break };
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = c.read(&mut buf).await;
+                    if n == 0 {
+                        // ヘッダーと最初のチャンクだけ返してから黙り込ませる（ハング監視の発火を確認）
+                        let _ = c.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\nc\r\n: keepalive\n\r\n").await;
+                        let _ = c.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else {
+                        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let _ = c
+                            .write_all(
+                                format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}", sse.len())
+                                    .as_bytes(),
+                            )
+                            .await;
+                        let _ = c.flush().await;
+                    }
+                });
+            }
+        });
+        let mut llm = Llm::new(Kind::OpenAi, base, None);
+        llm.stream_idle_timeout = Duration::from_millis(150);
+        let msgs = [Msg::User("ping".into())];
+        let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false };
+        let cancel = CancellationToken::new();
+        // 1 回目の complete_once はハング監視で StreamError を返し、2 回目で回復する
+        let first = llm.complete_once(&req, &mut |_, _| {}, &cancel).await;
+        assert!(first.is_err() && first.unwrap_err().downcast_ref::<StreamError>().is_some());
+        let (second, ended) = llm.complete_once(&req, &mut |_, _| {}, &cancel).await.unwrap();
+        assert!(ended && second.text == "recovered");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        srv.abort();
     }
 }

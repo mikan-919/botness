@@ -4,6 +4,7 @@ mod ctl;
 mod doctor;
 mod headless;
 mod repo;
+mod service;
 mod tui;
 
 const USAGE: &str = "usage:
@@ -15,6 +16,7 @@ const USAGE: &str = "usage:
   botness pair <link>          pair this machine with a daemon through the relay
   botness devices [rm <key>]   list or remove paired devices
   botness share <bot>          print a guest link that shows only that bot's conversation
+  botness service install|uninstall|status   manage botnessd as a systemd --user service
   botness doctor               check the setup (config, Docker, runner, daemon, relay, each bot's model)";
 
 #[tokio::main]
@@ -28,6 +30,7 @@ async fn main() {
         "run" => headless::main(args).await,
         "ctl" => ctl::main(args).await,
         "repo" => repo::main(args),
+        "service" => service::main(args),
         "doctor" => doctor::main().await,
         "pair" if !args.is_empty() => pair_this(&args[0]).await,
         "pair" | "devices" | "share" => ctl::main(std::iter::once(cmd.clone()).chain(args).collect()).await,

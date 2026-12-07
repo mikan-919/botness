@@ -98,6 +98,8 @@ struct Daemon {
     terms: Arc<term::Terms>,
     /// Web Push（relay_url を指定したときだけ）
     push: Option<Arc<push::Push>>,
+    /// daemon 起動時刻（Health の稼働時間用）
+    started_at: std::time::Instant,
 }
 
 #[tokio::main]
@@ -147,6 +149,7 @@ async fn run() -> Result<()> {
         relay: relay.clone(),
         terms: Arc::default(),
         push: push.clone(),
+        started_at: std::time::Instant::now(),
     });
 
     let _ = std::fs::remove_file(home.daemon_sock());
@@ -206,6 +209,7 @@ async fn run() -> Result<()> {
     tokio::spawn(d.clone().dispatcher());
     tokio::spawn(d.clone().heartbeats());
     tokio::spawn(d.clone().scheduler());
+    tokio::spawn(d.clone().hibernator());
 
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -256,6 +260,8 @@ fn summary(home: &Home, store: &Store, id: &str) -> Option<BotSummary> {
                 open_blocking_items: db.open_blocking(id).unwrap_or(0),
                 color: look.as_ref().and_then(|c| c.color.clone()),
                 icon: look.as_ref().and_then(|c| c.icon.clone()),
+                permission_mode: look.as_ref().map(|c| c.permission_mode.clone()).unwrap_or_else(|| "ask".into()),
+                provider_name: look.as_ref().map(|c| c.provider_name.clone()).unwrap_or_default(),
             }))
         })
         .ok()
@@ -313,9 +319,9 @@ impl Daemon {
                 })
                 .clone()
         };
-        // 明示的に止められていた Bot（status = stopped の既存行）以外は起動する
-        let was_stopped = existed.as_ref().is_some_and(|b| b.status == BotStatus::Stopped);
-        if autostart && (!was_stopped || existed.is_none()) {
+        // 明示的に止められていた Bot（stopped）や休止中（sleeping）以外は起動する
+        let stay_down = existed.as_ref().is_some_and(|b| matches!(b.status, BotStatus::Stopped | BotStatus::Sleeping));
+        if autostart && (!stay_down || existed.is_none()) {
             self.start(&slot, cfg).await?;
         }
         Ok(())
@@ -366,6 +372,10 @@ impl Daemon {
     }
 
     async fn start(self: &Arc<Self>, slot: &Arc<Slot>, cfg: BotConfig) -> Result<()> {
+        self.start_inner(slot, cfg, true).await
+    }
+
+    async fn start_inner(self: &Arc<Self>, slot: &Arc<Slot>, cfg: BotConfig, kick_after: bool) -> Result<()> {
         let id = slot.id.clone();
         let spec = self.container_spec(&cfg);
         let (cid, client) = match runner::ensure_container(&spec).await {
@@ -392,9 +402,27 @@ impl Daemon {
         let blocking = self.store.with(|db| db.open_blocking(&id))?;
         self.engine.set_status(&id, if blocking > 0 { BotStatus::WaitingItem } else { BotStatus::Idle })?;
         eprintln!("botnessd: {id} started (container {})", &cid[..12.min(cid.len())]);
-        self.kick(&id);
-        self.dispatch.notify_one();
+        if kick_after {
+            self.kick(&id);
+            self.dispatch.notify_one();
+        }
         Ok(())
+    }
+
+    /// 休止中（Sleeping）の Bot ならコンテナを自動復帰させてランタイムを返す
+    async fn ensure_awake(self: &Arc<Self>, slot: &Arc<Slot>) -> Result<Option<Arc<BotRt>>> {
+        if let Some(rt) = slot.rt.lock().await.clone() {
+            return Ok(Some(rt));
+        }
+        let sleeping = self.store.with(|db| Ok(db.bot(&slot.id)?.map(|b| b.status) == Some(BotStatus::Sleeping)))?;
+        if !sleeping {
+            return Ok(None);
+        }
+        eprintln!("botnessd: waking sleeping bot {}", slot.id);
+        let cfg = config::load_bot(&self.home, Some(&slot.id)).map_err(anyhow::Error::msg)?;
+        self.start_inner(slot, cfg, false).await?;
+        self.emit(self.snapshot());
+        Ok(slot.rt.lock().await.clone())
     }
 
     async fn stop(&self, slot: &Arc<Slot>) -> Result<()> {
@@ -510,13 +538,13 @@ impl Daemon {
     async fn work(self: &Arc<Self>, slot: &Arc<Slot>) -> Result<()> {
         let id = slot.id.as_str();
         loop {
-            let Some(rt) = slot.rt.lock().await.clone() else { return Ok(()) };
+            let Some(rt) = self.ensure_awake(slot).await? else { return Ok(()) };
             if self.store.with(|db| db.open_blocking(id))? > 0 {
                 self.engine.set_status(id, BotStatus::WaitingItem)?;
                 return Ok(());
             }
             let entries = self.store.with(|db| db.entries(id))?;
-            let (mode, routine_run) = if engine::has_work(&entries) {
+            let (mut mode, routine_run) = if engine::has_work(&entries) {
                 let saved = self.store.with(|db| db.bot(id))?.and_then(|b| b.active_mode).and_then(|m| Mode::parse(&m));
                 (saved.unwrap_or(Mode::Normal), None)
             } else {
@@ -535,9 +563,12 @@ impl Daemon {
                     }
                 }
             };
+            if mode == Mode::Normal && rt.cfg.permission_mode == "plan" {
+                mode = Mode::Plan;
+            }
             let cancel = CancellationToken::new();
             *slot.cancel.lock().unwrap() = cancel.clone();
-            let on_wait = if rt.cfg.unattended { OnWait::AutoApprove } else { OnWait::Block };
+            let on_wait = if rt.cfg.unattended || rt.cfg.permission_mode == "auto" { OnWait::AutoApprove } else { OnWait::Block };
             let end = self.engine.wake(&rt, mode, on_wait, &cancel).await;
             // ルーチンで起こした wake の成否を数える（人間待ちと取り消しは数えない）
             if let (Some(name), Ok(WakeEnd::Done(_)) | Err(_)) = (&routine_run, &end) {
@@ -646,7 +677,60 @@ impl Daemon {
             return false;
         }
         let started = slot.rt.try_lock().map(|g| g.is_some()).unwrap_or(false);
-        started && self.store.with(|db| Ok(db.bot(id)?.map(|b| b.status) == Some(BotStatus::Idle) && db.pending(id)?.is_empty())).unwrap_or(false)
+        self.store
+            .with(|db| {
+                let st = db.bot(id)?.map(|b| b.status);
+                let ready = (started && st == Some(BotStatus::Idle)) || st == Some(BotStatus::Sleeping);
+                Ok(ready && db.pending(id)?.is_empty())
+            })
+            .unwrap_or(false)
+    }
+
+    /// idle_stop_minutes を超えてアイドル状態の Bot コンテナを自動休止し、次の仕事が来たら自動復帰させる
+    async fn hibernator(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap().values().cloned().collect();
+            for slot in slots {
+                if slot.worker.lock().unwrap().running || self.terms.has_open_for(&slot.id) {
+                    continue;
+                }
+                let idle_mins = {
+                    let g = slot.rt.lock().await;
+                    match g.as_ref() {
+                        Some(rt) if rt.cfg.container.is_none() && rt.shared_task.lock().unwrap().is_none() => rt.cfg.idle_stop_minutes,
+                        _ => None,
+                    }
+                };
+                let Some(mins) = idle_mins else { continue };
+                let should_sleep = self
+                    .store
+                    .with(|db| {
+                        let Some(b) = db.bot(&slot.id)? else { return Ok(false) };
+                        if b.status != BotStatus::Idle || !db.pending(&slot.id)?.is_empty() || db.open_blocking(&slot.id)? > 0 {
+                            return Ok(false);
+                        }
+                        Ok(now_ms().saturating_sub(b.updated_at) >= (mins as i64) * 60_000)
+                    })
+                    .unwrap_or(false);
+                if !should_sleep {
+                    continue;
+                }
+                let rt = {
+                    let mut g = slot.rt.lock().await;
+                    if slot.worker.lock().unwrap().running || self.terms.has_open_for(&slot.id) {
+                        continue;
+                    }
+                    g.take()
+                };
+                if let Some(rt) = rt {
+                    let _ = runner::stop_container(&self.home.container_name(&rt.cfg.bot_id)).await;
+                    let _ = self.engine.set_status(&slot.id, BotStatus::Sleeping);
+                    eprintln!("botnessd: {} hibernated after {mins}m idle", slot.id);
+                    self.emit(self.snapshot());
+                }
+            }
+        }
     }
 
     /// shared_tasks のディスパッチ（イベント駆動 + 10 秒スイープ）
@@ -965,7 +1049,11 @@ impl Daemon {
                     (_, s) => s,
                 };
                 let _ = tx.send(snap);
-                let _ = tx.send(DaemonToTui::DaemonInfo { host_name: host_name() });
+                let _ = tx.send(DaemonToTui::DaemonInfo {
+                    host_name: host_name(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    protocol_version: botness_protocol::PROTOCOL_VERSION,
+                });
                 if let Some(f) = forward.take() {
                     f.abort();
                 }
@@ -1012,6 +1100,8 @@ impl Daemon {
             }
             TuiToDaemon::SendPrompt { bot_id, request_id, content } => {
                 known(&bot_id)?;
+                // 人の新しい指示の前で、タイムラインが進んでいれば自動でチェックポイントを刻む
+                let _ = self.auto_checkpoint(&bot_id, &content).await;
                 let expanded = attach::expand(&self.home.workspace(&bot_id), &self.home.list_bots(), &content);
                 self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &expanded))?;
                 // 作業中なら次に起きるまで待つので、送信待ちとして見せる（手が空いていればすぐ読むので出さない）
@@ -1156,11 +1246,13 @@ impl Daemon {
             }
             TuiToDaemon::TermOpen { bot_id, term_id, cols, rows } => {
                 use base64::Engine as _;
-                known(&bot_id)?;
+                let slot = known(&bot_id)?;
+                let _ = self.ensure_awake(&slot).await?;
                 let (out, done, id) = (tx.clone(), tx.clone(), term_id.clone());
                 // ponytail: 端末は開いた接続の出力が送れなくなるまで残る。切れたまま出力の無い端末は TermClose まで残る
                 self.terms.open(
                     term_id.clone(),
+                    bot_id.clone(),
                     &self.home.container_name(&bot_id),
                     &self.home.focus(&bot_id),
                     cols,
@@ -1181,7 +1273,13 @@ impl Daemon {
                 known(&bot_id)?;
                 let root = self.home.focus_host(&bot_id);
                 let host_root = root.display().to_string();
-                let repos = tokio::task::spawn_blocking(move || workspace::find_repos(&root).iter().map(|r| workspace::status(&root, r)).collect()).await?;
+                let (repos, project_scripts) = tokio::task::spawn_blocking(move || {
+                    let found = workspace::find_repos(&root);
+                    let repos: Vec<_> = found.iter().map(|r| workspace::status(&root, r)).collect();
+                    let scripts = workspace::project_scripts(&root, &found);
+                    (repos, scripts)
+                })
+                .await?;
                 // この Bot が受けた shared task の受け渡し場所（新しい順）
                 let art = self.home.artifacts();
                 let mut tasks: Vec<_> = self.store.with(|db| db.shared_tasks(None))?.into_iter().filter(|t| t.target_bot == bot_id).collect();
@@ -1222,7 +1320,18 @@ impl Daemon {
                     })
                     .collect();
                 let focus = self.home.focus(&bot_id);
-                let _ = tx.send(DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root: art.display().to_string(), artifacts, focus, subagents });
+                let checkpoints = self.checkpoint_summaries(&bot_id, 15)?;
+                let _ = tx.send(DaemonToTui::Workspace {
+                    bot_id,
+                    host_root,
+                    repos,
+                    artifacts_root: art.display().to_string(),
+                    artifacts,
+                    focus,
+                    subagents,
+                    project_scripts,
+                    checkpoints,
+                });
             }
             TuiToDaemon::CreateGuestLink { bot_id } => {
                 known(&bot_id)?;
@@ -1324,6 +1433,7 @@ impl Daemon {
                     max_tokens: None,
                     requests_per_minute: None,
                     thinking_budget: None,
+                    stream_idle_timeout_secs: None,
                 };
                 let llm = Llm::from_provider(&p, &HashMap::from([(key_env.to_string(), api_key.trim().to_string())]));
                 // 返事に数秒かかるので、ほかの要求を待たせない
@@ -1359,7 +1469,165 @@ impl Daemon {
                 self.create_bot(&bot_id, if name.is_empty() { &bot_id } else { name }, true).await?;
                 let _ = tx.send(self.snapshot());
             }
+            TuiToDaemon::SetBotModel { bot_id, provider, model_id } => {
+                known(&bot_id)?;
+                let model_id = model_id.trim().to_string();
+                anyhow::ensure!(!model_id.is_empty(), "model_id cannot be empty");
+                let path = self.home.bot_dir(&bot_id).join("bot.toml");
+                let old = std::fs::read_to_string(&path)?;
+                let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
+                if let Some(p) = provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    doc["model_provider"] = toml_edit::value(p);
+                }
+                doc["model_id"] = toml_edit::value(&model_id);
+                let toml = doc.to_string();
+                std::fs::write(&path, &toml)?;
+                if let Err(e) = self.reload(&bot_id).await {
+                    std::fs::write(&path, &old)?;
+                    let _ = self.reload(&bot_id).await;
+                    return Err(e.context("model switch rejected"));
+                }
+                self.emit(self.snapshot());
+                let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::SetPermissionMode { bot_id, mode } => {
+                known(&bot_id)?;
+                let mode = mode.trim().to_ascii_lowercase();
+                anyhow::ensure!(matches!(mode.as_str(), "ask" | "auto" | "plan"), "permission mode must be ask, auto, or plan");
+                let path = self.home.bot_dir(&bot_id).join("bot.toml");
+                let old = std::fs::read_to_string(&path)?;
+                let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
+                doc["permission_mode"] = toml_edit::value(&mode);
+                if mode != "auto" {
+                    doc.remove("unattended");
+                }
+                let toml = doc.to_string();
+                std::fs::write(&path, &toml)?;
+                if let Err(e) = self.reload(&bot_id).await {
+                    std::fs::write(&path, &old)?;
+                    let _ = self.reload(&bot_id).await;
+                    return Err(e.context("permission mode change rejected"));
+                }
+                self.emit(self.snapshot());
+                let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::CreateCheckpoint { bot_id, label } => {
+                known(&bot_id)?;
+                let label = label.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Manual checkpoint").to_string();
+                let root = self.home.focus_host(&bot_id);
+                let snaps = tokio::task::spawn_blocking(move || workspace::capture_snapshots(&root)).await?;
+                let json = workspace::snapshots_to_json(&snaps);
+                self.store.with(|db| db.create_checkpoint(&bot_id, &label, &json))?;
+                let checkpoints = self.checkpoint_summaries(&bot_id, 20)?;
+                let _ = tx.send(DaemonToTui::Checkpoints { bot_id, checkpoints });
+            }
+            TuiToDaemon::ListCheckpoints { bot_id } => {
+                known(&bot_id)?;
+                let checkpoints = self.checkpoint_summaries(&bot_id, 30)?;
+                let _ = tx.send(DaemonToTui::Checkpoints { bot_id, checkpoints });
+            }
+            TuiToDaemon::RewindCheckpoint { bot_id, checkpoint_id, restore_files } => {
+                let slot = known(&bot_id)?;
+                let cp = self
+                    .store
+                    .with(|db| db.checkpoint(&bot_id, &checkpoint_id))?
+                    .with_context(|| format!("unknown checkpoint `{checkpoint_id}`"))?;
+                // 実行中なら止めてから巻き戻す
+                slot.cancel.lock().unwrap().cancel();
+                for _ in 0..100 {
+                    if !slot.worker.lock().unwrap().running {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if restore_files {
+                    let snaps = workspace::snapshots_from_json(&cp.repo_snapshots_json);
+                    let root = self.home.focus_host(&bot_id);
+                    tokio::task::spawn_blocking(move || workspace::restore_snapshots(&root, &snaps)).await??;
+                }
+                self.store.tx(|db| db.rewind_to_seq(&bot_id, cp.entry_seq))?;
+                if slot.rt.lock().await.is_some() {
+                    self.engine.set_status(&bot_id, BotStatus::Idle)?;
+                }
+                let entries = self.store.with(|db| db.timeline(&bot_id, None, 200, true))?;
+                let checkpoints = self.checkpoint_summaries(&bot_id, 20)?;
+                let _ = tx.send(DaemonToTui::Rewound { bot_id: bot_id.clone(), checkpoint_id, entry_seq: cp.entry_seq, files_restored: restore_files });
+                let _ = tx.send(DaemonToTui::BotTimeline { bot_id: bot_id.clone(), entries });
+                let _ = tx.send(DaemonToTui::Checkpoints { bot_id, checkpoints });
+                self.emit(self.snapshot());
+            }
+            TuiToDaemon::GetHealth => {
+                let ids = self.store.with(|db| db.bot_ids())?;
+                let now = now_ms();
+                let mut bots = Vec::with_capacity(ids.len());
+                for id in ids {
+                    let Some(row) = self.store.with(|db| db.bot(&id))? else { continue };
+                    let (container_running, mcp_servers, mcp_errors) = match self.slot(&id) {
+                        Some(slot) => match slot.rt.lock().await.clone() {
+                            Some(rt) => (true, rt.mcp.health().await, rt.mcp.errors.clone()),
+                            None => (false, vec![], vec![]),
+                        },
+                        None => (false, vec![], vec![]),
+                    };
+                    let idle_secs = if row.status == BotStatus::Idle { (now.saturating_sub(row.updated_at) / 1000) as u64 } else { 0 };
+                    bots.push(botness_protocol::BotHealth {
+                        bot_id: row.bot_id,
+                        name: row.name,
+                        status: row.status,
+                        container_running,
+                        idle_secs,
+                        mcp_servers,
+                        mcp_errors,
+                    });
+                }
+                let _ = tx.send(DaemonToTui::Health {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    protocol_version: botness_protocol::PROTOCOL_VERSION,
+                    uptime_secs: self.started_at.elapsed().as_secs(),
+                    bots,
+                });
+            }
         }
+        Ok(())
+    }
+
+    fn checkpoint_summaries(&self, bot_id: &str, limit: usize) -> Result<Vec<botness_protocol::CheckpointSummary>> {
+        let rows = self.store.with(|db| db.list_checkpoints(bot_id, limit))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let snaps = workspace::snapshots_from_json(&r.repo_snapshots_json);
+                botness_protocol::CheckpointSummary {
+                    checkpoint_id: r.checkpoint_id,
+                    bot_id: r.bot_id,
+                    entry_seq: r.entry_seq,
+                    turn: r.turn,
+                    label: r.label,
+                    repos: snaps.into_iter().map(|s| s.repo).collect(),
+                    created_at: r.created_at,
+                }
+            })
+            .collect())
+    }
+
+    /// 人の送信直前に自動でチェックポイントを 1 件残す（同じ entry_seq に既にあれば作らない）
+    async fn auto_checkpoint(&self, bot_id: &str, prompt: &str) -> Result<()> {
+        let latest = self.store.with(|db| {
+            let entries = db.timeline(bot_id, None, 1, true)?;
+            let last_seq = entries.last().map_or(0, |e| e.seq);
+            let existing = db.list_checkpoints(bot_id, 1)?;
+            Ok((last_seq, existing.first().map(|c| c.entry_seq)))
+        })?;
+        if latest.0 == 0 || latest.1 == Some(latest.0) {
+            return Ok(());
+        }
+        let first = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let clipped: String = first.chars().take(60).collect();
+        let label = if clipped.is_empty() { "Before turn".into() } else { format!("Before: {clipped}") };
+        let root = self.home.focus_host(bot_id);
+        let snaps = tokio::task::spawn_blocking(move || workspace::capture_snapshots(&root)).await?;
+        let json = workspace::snapshots_to_json(&snaps);
+        self.store.with(|db| db.create_checkpoint(bot_id, &label, &json))?;
         Ok(())
     }
 

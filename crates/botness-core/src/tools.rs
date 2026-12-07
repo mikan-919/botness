@@ -24,6 +24,7 @@ const BACKGROUND_TIMEOUT_MS: u64 = 3_600_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMode {
     Normal,
+    Plan,
     LookAround,
     MemoryUpkeep,
     SubReadOnly,
@@ -32,7 +33,7 @@ pub enum ToolMode {
 
 impl ToolMode {
     pub fn read_only_bash(self) -> bool {
-        matches!(self, ToolMode::LookAround | ToolMode::MemoryUpkeep | ToolMode::SubReadOnly)
+        matches!(self, ToolMode::Plan | ToolMode::LookAround | ToolMode::MemoryUpkeep | ToolMode::SubReadOnly)
     }
 }
 
@@ -108,13 +109,13 @@ fn builtin(name: &str) -> Option<ToolDef> {
         "list_webhooks" => def("list_webhooks", "List your webhooks (name, URL, signed, filter) and the latest requests that reached them: delivered, filtered out, or dropped for a bad signature.", obj(json!({}), &[])),
         "slack_post" => def(
             "slack_post",
-            "Post a message to Slack as the bot (mrkdwn). channel is a channel ID such as C0123 (from a Slack webhook summary or slack_read). thread_ts replies in that thread; use it to answer where you were woken. The human approves each post unless allowed in the bot's approval settings. Returns the message ts.",
-            obj(json!({"channel": s, "text": s, "thread_ts": s}), &["channel", "text"]),
+            "Post a message to Slack as the bot (mrkdwn). channel is a channel ID such as C0123 (from a Slack webhook summary or slack_read). thread_ts replies in that thread; use it to answer where you were woken. Set asked_by (e.g. `alice via Slack`) when acting for someone other than the owner to append an attribution footer. The human approves each post unless allowed in the bot's approval settings. Returns the message ts.",
+            obj(json!({"channel": s, "text": s, "thread_ts": s, "asked_by": s}), &["channel", "text"]),
         ),
         "linear_comment" => def(
             "linear_comment",
-            "Post a Markdown comment on a Linear issue (issue is its ID or identifier such as ENG-42, e.g. from a Linear webhook summary), to answer where you were woken. The human approves each comment unless allowed in the bot's approval settings. Returns the comment URL.",
-            obj(json!({"issue": s, "body": s}), &["issue", "body"]),
+            "Post a Markdown comment on a Linear issue (issue is its ID or identifier such as ENG-42, e.g. from a Linear webhook summary), to answer where you were woken. Set asked_by when acting for someone other than the owner to append an attribution footer. The human approves each comment unless allowed in the bot's approval settings. Returns the comment URL.",
+            obj(json!({"issue": s, "body": s, "asked_by": s}), &["issue", "body"]),
         ),
         "slack_read" => def(
             "slack_read",
@@ -144,8 +145,24 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "github_comment" => def(
             "github_comment",
-            "Post a Markdown comment on a GitHub issue or pull request, e.g. to report a result back where a webhook request came from. repo is owner/name, number the issue or pull request number. The human approves each comment unless allowed in the bot's approval settings. Returns the comment URL.",
-            obj(json!({"repo": s, "number": i, "body": s}), &["repo", "number", "body"]),
+            "Post a Markdown comment on a GitHub issue or pull request, e.g. to report a result back where a webhook request came from. repo is owner/name, number the issue or pull request number. Set asked_by when acting for someone other than the owner to append an attribution footer. The human approves each comment unless allowed in the bot's approval settings. Returns the comment URL.",
+            obj(json!({"repo": s, "number": i, "body": s, "asked_by": s}), &["repo", "number", "body"]),
+        ),
+        "github_review" => def(
+            "github_review",
+            "Submit a GitHub pull request review (COMMENT, APPROVE, or REQUEST_CHANGES) with optional inline line comments. repo is owner/name, number is the PR number. comments is an array of {path, line, side? (RIGHT or LEFT), body}. Set asked_by when acting for someone other than the owner to append an attribution footer. The human approves each review unless allowed in the bot's approval settings. Returns the review URL.",
+            obj(
+                json!({
+                    "repo": s,
+                    "number": i,
+                    "event": {"type": "string", "enum": ["COMMENT", "APPROVE", "REQUEST_CHANGES"]},
+                    "body": s,
+                    "commit_id": s,
+                    "asked_by": s,
+                    "comments": {"type": "array", "items": obj(json!({"path": s, "line": i, "side": {"type": "string", "enum": ["RIGHT", "LEFT"]}, "body": s}), &["path", "line", "body"])}
+                }),
+                &["repo", "number", "event", "body"],
+            ),
         ),
         "preview_port" => def(
             "preview_port",
@@ -216,6 +233,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "submit_deliverable",
             "web_search",
             "github_comment",
+            "github_review",
             "subagent",
             "code_agent",
             "preview_port",
@@ -226,6 +244,24 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "finish_task",
             "expand",
             "apply",
+        ],
+        ToolMode::Plan => &[
+            "fs_read",
+            "view_image",
+            "bash",
+            "load_skill",
+            "search_history",
+            "read_history",
+            "read_memory",
+            "read_routine",
+            "focus_on",
+            "focus_off",
+            "list_webhooks",
+            "slack_read",
+            "condense",
+            "ask_user",
+            "web_search",
+            "subagent",
         ],
         ToolMode::LookAround => &["fs_read", "view_image", "bash", "load_skill", "search_history", "read_history", "read_memory", "web_search", "suggest"],
         ToolMode::MemoryUpkeep => &["fs_read", "bash", "load_skill", "search_history", "read_history", "read_memory", "update_memory"],
@@ -244,7 +280,7 @@ pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
             // PARALLEL_API_KEY が無ければ見せない
             "web_search" if bot.web_search.is_none() => None,
             // GITHUB_TOKEN が無ければ見せない
-            "github_comment" if bot.github.is_none() => None,
+            "github_comment" | "github_review" if bot.github.is_none() => None,
             // SLACK_BOT_TOKEN が無ければ見せない
             "slack_post" | "slack_read" if bot.slack.is_none() => None,
             "linear_comment" if bot.linear.is_none() => None,
@@ -269,7 +305,7 @@ pub fn defs(mode: ToolMode, bot: &BotRt) -> Vec<ToolDef> {
 
 pub fn allowed(mode: ToolMode, bot: &BotRt, name: &str) -> bool {
     (tool_names(mode).contains(&name) && (name != "condense" || bot.opts.condense) && (name != "web_search" || bot.web_search.is_some())
-        && (name != "github_comment" || bot.github.is_some())
+        && (!matches!(name, "github_comment" | "github_review") || bot.github.is_some())
         && (!name.starts_with("slack_") || bot.slack.is_some())
         && (name != "linear_comment" || bot.linear.is_some()))
         || (mode == ToolMode::Normal && bot.mcp.has(name))
@@ -340,7 +376,7 @@ pub fn policy(cfg: &BotConfig, name: &str, args: &Value) -> Policy {
         return Policy::Ask;
     }
     // 外へ書き込むので、allow に挙げていなければ承認を求める
-    if name == "github_comment" || name == "slack_post" || name == "linear_comment" {
+    if matches!(name, "github_comment" | "github_review" | "slack_post" | "linear_comment") {
         return if a.allow.iter().any(|p| glob(p, name)) { Policy::Allow } else { Policy::Ask };
     }
     if !name.starts_with("mcp__") {
@@ -734,7 +770,8 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
         }
         "linear_comment" => {
             let key = ctx.bot.linear.as_deref().ok_or_else(|| anyhow!("LINEAR_API_KEY is not set in ~/.botness/.env"))?;
-            let url = crate::linear::comment(crate::linear::API, key, str_arg(a, "issue")?, str_arg(a, "body")?).await?;
+            let body = with_attribution(str_arg(a, "body")?, a["asked_by"].as_str());
+            let url = crate::linear::comment(crate::linear::API, key, str_arg(a, "issue")?, &body).await?;
             Ok(ToolOutput::text(format!("commented: {url}")))
         }
         "slack_post" | "slack_read" => {
@@ -742,7 +779,8 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let channel = str_arg(a, "channel")?;
             let thread = a["thread_ts"].as_str();
             if name == "slack_post" {
-                let ts = crate::slack::post(crate::slack::API, token, channel, str_arg(a, "text")?, thread).await?;
+                let text = with_attribution(str_arg(a, "text")?, a["asked_by"].as_str());
+                let ts = crate::slack::post(crate::slack::API, token, channel, &text, thread).await?;
                 Ok(ToolOutput::text(format!("posted to {channel} (ts {ts})")))
             } else {
                 let text = crate::slack::read(crate::slack::API, token, channel, thread, a["limit"].as_u64().unwrap_or(30)).await?;
@@ -850,8 +888,30 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
         "github_comment" => {
             let token = ctx.bot.github.as_deref().ok_or_else(|| anyhow!("GITHUB_TOKEN is not set in ~/.botness/.env"))?;
             let n = a["number"].as_u64().ok_or_else(|| anyhow!("missing integer argument `number`"))?;
-            let url = crate::github::comment(crate::github::API, token, str_arg(a, "repo")?, n, str_arg(a, "body")?).await?;
+            let body = with_attribution(str_arg(a, "body")?, a["asked_by"].as_str());
+            let url = crate::github::comment(crate::github::API, token, str_arg(a, "repo")?, n, &body).await?;
             Ok(ToolOutput::text(format!("commented: {url}")))
+        }
+        "github_review" => {
+            let token = ctx.bot.github.as_deref().ok_or_else(|| anyhow!("GITHUB_TOKEN is not set in ~/.botness/.env"))?;
+            let n = a["number"].as_u64().ok_or_else(|| anyhow!("missing integer argument `number`"))?;
+            let body = with_attribution(str_arg(a, "body")?, a["asked_by"].as_str());
+            let comments: Vec<crate::github::ReviewComment> = match a.get("comments") {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| anyhow!("invalid `comments`: {e}"))?,
+                _ => vec![],
+            };
+            let url = crate::github::review(
+                crate::github::API,
+                token,
+                str_arg(a, "repo")?,
+                n,
+                str_arg(a, "event")?,
+                &body,
+                &comments,
+                a["commit_id"].as_str(),
+            )
+            .await?;
+            Ok(ToolOutput::text(format!("reviewed: {url}")))
         }
         "mention" => {
             let target = str_arg(a, "target_bot")?.trim_start_matches('@');
@@ -1188,12 +1248,22 @@ pub fn redact(s: &str, secrets: &[(String, String)]) -> String {
     out
 }
 
+/// 外部サービスへ代理投稿するときに末尾へ「asked by ...」の署名を添える（空ならそのまま）
+pub fn with_attribution(body: &str, asked_by: Option<&str>) -> String {
+    match asked_by.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(who) => format!("{}\n\n— *asked by {who}*", body.trim_end()),
+        None => body.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod redact_tests {
     #[test]
     fn redacts_values_but_not_short_ones() {
         let s = vec![("TOKEN".to_string(), "ghp_abcdef".to_string()), ("PIN".to_string(), "12".to_string())];
         assert_eq!(super::redact("auth ghp_abcdef ok 12", &s), "auth [secret TOKEN] ok 12");
+        assert_eq!(super::with_attribution("Done.", Some("alice via Slack")), "Done.\n\n— *asked by alice via Slack*");
+        assert_eq!(super::with_attribution("Done.", None), "Done.");
     }
 }
 

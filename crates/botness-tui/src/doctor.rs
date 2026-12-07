@@ -48,6 +48,30 @@ pub async fn main() -> anyhow::Result<i32> {
         Ok(_) => home.daemon_sock().display().to_string(),
         Err(_) => "not running (start botnessd)".into(),
     });
+    if sock.is_ok() {
+        if let Ok(mut client) = botness_client::Client::connect(&botness_client::Endpoint::Unix(home.daemon_sock())).await {
+            if client.send(&botness_protocol::TuiToDaemon::GetHealth).await.is_ok() {
+                if let Ok(Some(botness_protocol::DaemonToTui::Health { version, protocol_version, uptime_secs, bots })) =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), client.recv()).await.unwrap_or(Ok(None))
+                {
+                    let compat = protocol_version == botness_protocol::PROTOCOL_VERSION;
+                    r.line(
+                        compat,
+                        "daemon protocol",
+                        &format!("v{version} (protocol v{protocol_version}, client v{}, uptime {uptime_secs}s)", botness_protocol::PROTOCOL_VERSION),
+                    );
+                    for b in bots {
+                        for m in &b.mcp_servers {
+                            r.line(m.status != "dead", &format!("mcp {}/{}", b.bot_id, m.name), &format!("{} ({}, {} tools)", m.status, m.transport, m.tools));
+                        }
+                        for e in &b.mcp_errors {
+                            r.line(false, &format!("mcp {}", b.bot_id), e);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     if let Some(url) = global.as_ref().ok().and_then(|g| g.relay_url.clone()) {
         let resp = reqwest::Client::new().get(format!("{}/pair", url.trim_end_matches('/'))).timeout(std::time::Duration::from_secs(10)).send().await;
@@ -65,7 +89,7 @@ pub async fn main() -> anyhow::Result<i32> {
                 let llm = Llm::from_provider(&cfg.provider, &env);
                 let models = tokio::time::timeout(std::time::Duration::from_secs(20), llm.list_models()).await;
                 let (ok, detail) = match models {
-                    Ok(Ok(m)) if m.iter().any(|x| *x == cfg.model_id) || m.is_empty() => (true, format!("{} reachable", cfg.model_id)),
+                    Ok(Ok(m)) if m.contains(&cfg.model_id) || m.is_empty() => (true, format!("{} reachable", cfg.model_id)),
                     Ok(Ok(_)) => (true, format!("{} reachable, but the provider does not list {}", cfg.provider_name, cfg.model_id)),
                     Ok(Err(e)) => (false, format!("{}: {e:#} (check base_url and the API key in .env)", cfg.provider_name)),
                     Err(_) => (false, format!("{}: no answer in 20 s", cfg.provider_name)),

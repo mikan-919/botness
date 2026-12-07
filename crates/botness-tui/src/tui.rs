@@ -143,7 +143,18 @@ impl App {
             }
             DaemonToTui::Error { message, .. } => self.status = format!("error: {message}"),
             DaemonToTui::DevicePaired { device } => self.status = format!("paired a new device: {}", device.name),
-            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::DaemonInfo { .. } | DaemonToTui::Models { .. } | DaemonToTui::Queue { .. } | DaemonToTui::TermOutput { .. } | DaemonToTui::TermExit { .. } | DaemonToTui::PushKey { .. } | DaemonToTui::Activity { .. } => {}
+            DaemonToTui::PairLink { .. }
+            | DaemonToTui::Devices { .. }
+            | DaemonToTui::DaemonInfo { .. }
+            | DaemonToTui::Models { .. }
+            | DaemonToTui::Queue { .. }
+            | DaemonToTui::TermOutput { .. }
+            | DaemonToTui::TermExit { .. }
+            | DaemonToTui::PushKey { .. }
+            | DaemonToTui::Activity { .. }
+            | DaemonToTui::Checkpoints { .. }
+            | DaemonToTui::Rewound { .. }
+            | DaemonToTui::Health { .. } => {}
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::GlobalConfig { .. }
             | DaemonToTui::WorkspaceFiles { .. }
@@ -321,6 +332,7 @@ fn timeline_req(bot: &str) -> TuiToDaemon {
 fn status_color(s: BotStatus) -> Color {
     match s {
         BotStatus::Idle => Color::Green,
+        BotStatus::Sleeping => Color::Blue,
         BotStatus::Running => Color::Cyan,
         BotStatus::WaitingItem => Color::Yellow,
         BotStatus::Error => Color::Red,
@@ -542,7 +554,7 @@ mod tests {
     fn sample() -> App {
         let mut app = App::new();
         app.on_event(DaemonToTui::Snapshot {
-            bots: vec![BotSummary { bot_id: "coder".into(), name: "coder".into(), status: BotStatus::WaitingItem, model_id: "m".into(), open_blocking_items: 1, color: None, icon: None }],
+            bots: vec![BotSummary { bot_id: "coder".into(), name: "coder".into(), status: BotStatus::WaitingItem, model_id: "m".into(), open_blocking_items: 1, color: None, icon: None, permission_mode: "ask".into(), provider_name: String::new() }],
             open_items: vec![BotItemSummary {
                 item_id: "item-1".into(),
                 bot_id: "coder".into(),

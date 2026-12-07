@@ -1,7 +1,7 @@
 //! Bot のワークスペースにある git リポジトリの状態と差分（画面のワークスペース欄用）。
 //! ワークスペースはコンテナの実行ユーザーの持ち物なので、git の safe.directory の確認は外して読む。
 
-use botness_protocol::{FileChange, RepoStatus};
+use botness_protocol::{FileChange, ProjectScript, RepoStatus};
 use std::path::Path;
 use std::process::Command;
 
@@ -109,6 +109,91 @@ pub fn diff(root: &Path, rel: &str) -> String {
     out
 }
 
+/// ワークスペースと発見されたリポジトリ内の `.botness/project.toml` からスクリプト一覧を集める
+pub fn project_scripts(root: &Path, repos: &[String]) -> Vec<ProjectScript> {
+    let mut dirs: Vec<String> = Vec::new();
+    if !repos.iter().any(|r| r == ".") {
+        dirs.push(".".into());
+    }
+    dirs.extend(repos.iter().cloned());
+    let mut out = Vec::new();
+    for repo in dirs {
+        let dir = if repo == "." { root.to_path_buf() } else { root.join(&repo) };
+        if let Some(proj) = botness_core::config::load_project_config(&dir) {
+            for s in proj.scripts {
+                out.push(ProjectScript { repo: repo.clone(), name: s.name, cmd: s.cmd, description: s.description });
+            }
+        }
+    }
+    out
+}
+
+/// 1 リポジトリのチェックポイント用スナップショット（作業ツリーを汚さずに `git stash create` で記録）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSnapshot {
+    pub repo: String,
+    pub head: String,
+    pub stash: Option<String>,
+}
+
+pub fn snapshots_to_json(snaps: &[RepoSnapshot]) -> String {
+    let arr: Vec<serde_json::Value> = snaps
+        .iter()
+        .map(|s| match &s.stash {
+            Some(st) => serde_json::json!({"repo": s.repo, "head": s.head, "stash": st}),
+            None => serde_json::json!({"repo": s.repo, "head": s.head}),
+        })
+        .collect();
+    serde_json::Value::Array(arr).to_string()
+}
+
+pub fn snapshots_from_json(json: &str) -> Vec<RepoSnapshot> {
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(json) else { return vec![] };
+    arr.into_iter()
+        .filter_map(|v| {
+            Some(RepoSnapshot {
+                repo: v["repo"].as_str()?.to_string(),
+                head: v["head"].as_str()?.to_string(),
+                stash: v["stash"].as_str().map(String::from),
+            })
+        })
+        .collect()
+}
+
+/// ワークスペース内の各 git リポジトリの現在状態（HEAD と未コミット変更の dangling commit）を非破壊で記録する
+pub fn capture_snapshots(root: &Path) -> Vec<RepoSnapshot> {
+    let mut out = Vec::new();
+    for repo in find_repos(root) {
+        let dir = if repo == "." { root.to_path_buf() } else { root.join(&repo) };
+        let Some(head) = git(&dir, &["rev-parse", "--verify", "-q", "HEAD"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let stash = git(&dir, &["stash", "create"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        out.push(RepoSnapshot { repo, head, stash });
+    }
+    out
+}
+
+/// 記録したスナップショットを各リポジトリへ復元する
+pub fn restore_snapshots(root: &Path, snapshots: &[RepoSnapshot]) -> anyhow::Result<()> {
+    for snap in snapshots {
+        let dir = if snap.repo == "." { root.to_path_buf() } else { root.join(&snap.repo) };
+        if !dir.join(".git").exists() {
+            continue;
+        }
+        let reset = Command::new("git").args(["-c", "safe.directory=*"]).arg("-C").arg(&dir).args(["reset", "--hard", &snap.head]).output()?;
+        anyhow::ensure!(reset.status.success(), "git reset failed in {}: {}", snap.repo, String::from_utf8_lossy(&reset.stderr).trim());
+        if let Some(stash) = &snap.stash {
+            let apply = Command::new("git").args(["-c", "safe.directory=*"]).arg("-C").arg(&dir).args(["stash", "apply", "--index", stash]).output()?;
+            if !apply.status.success() {
+                let fallback = Command::new("git").args(["-c", "safe.directory=*"]).arg("-C").arg(&dir).args(["stash", "apply", stash]).output()?;
+                anyhow::ensure!(fallback.status.success(), "git stash apply failed in {}: {}", snap.repo, String::from_utf8_lossy(&fallback.stderr).trim());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,6 +220,21 @@ mod tests {
         assert_eq!((n.status.as_str(), n.added), ("?", 2));
         let d = diff(&root, "proj");
         assert!(d.contains("+two") && d.contains("+++ b/new.txt"), "{d}");
+
+        // チェックポイントのスナップショットと復元（作業中の未コミット変更も含めて戻せる）
+        let snaps = capture_snapshots(&root);
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps[0].stash.is_some());
+        std::fs::write(repo.join("a.txt"), "broken\n").unwrap();
+        restore_snapshots(&root, &snaps).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "one\ntwo\n");
+
+        // .botness/project.toml のスクリプト収集
+        std::fs::create_dir_all(repo.join(".botness")).unwrap();
+        std::fs::write(repo.join(".botness/project.toml"), "[scripts]\ntest = \"cargo test\"\n").unwrap();
+        let scripts = project_scripts(&root, &["proj".into()]);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!((scripts[0].repo.as_str(), scripts[0].name.as_str(), scripts[0].cmd.as_str()), ("proj", "test", "cargo test"));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Normal,
+    Plan,
     LookAround,
     MemoryUpkeep,
 }
@@ -15,13 +16,14 @@ impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
             Mode::Normal => "normal",
+            Mode::Plan => "plan",
             Mode::LookAround => "look_around",
             Mode::MemoryUpkeep => "memory_upkeep",
         }
     }
 
     pub fn parse(s: &str) -> Option<Mode> {
-        [Mode::Normal, Mode::LookAround, Mode::MemoryUpkeep].into_iter().find(|m| m.as_str() == s)
+        [Mode::Normal, Mode::Plan, Mode::LookAround, Mode::MemoryUpkeep].into_iter().find(|m| m.as_str() == s)
     }
 }
 
@@ -94,6 +96,7 @@ pub fn load_skill(home: &Home, bot_id: &str, name: &str) -> Result<String> {
 pub fn routine_header(name: &str, mode: Mode) -> String {
     let limits = match mode {
         Mode::Normal => "all your usual tools are available",
+        Mode::Plan => "Plan mode is active: only read-only tools are available and bash runs read-only; inspect, research, and propose a plan without modifying files",
         Mode::LookAround => "only read-only tools are available and bash runs read-only; record findings with `suggest`, do not modify anything",
         Mode::MemoryUpkeep => "only read-only tools plus update_memory are available and bash runs read-only",
     };
@@ -132,6 +135,19 @@ pub fn system_prompt(home: &Home, bot_id: &str, name: &str, condense: bool) -> S
     for r in routines {
         let when = if r.at.is_some() { r.spec() } else { format!("cron `{}`", r.spec()) };
         s.push_str(&format!("\n- {}: {when}, mode {}{}", r.name, r.mode.as_str(), if r.enabled { "" } else { " (disabled)" }));
+    }
+    // 現在の作業場所（focus）にある .botness/project.toml のスクリプトを共有する
+    if let Some(proj) = crate::config::load_project_config(&home.focus_host(bot_id)) {
+        if !proj.scripts.is_empty() {
+            s.push_str("\n\n# Project scripts (.botness/project.toml)");
+            for sc in proj.scripts {
+                if sc.description.is_empty() {
+                    s.push_str(&format!("\n- {}: `{}`", sc.name, sc.cmd));
+                } else {
+                    s.push_str(&format!("\n- {}: `{}` — {}", sc.name, sc.cmd, sc.description));
+                }
+            }
+        }
     }
     s
 }

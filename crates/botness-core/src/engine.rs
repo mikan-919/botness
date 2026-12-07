@@ -113,6 +113,7 @@ pub(crate) fn timeline_entry(e: &Entry) -> TimelineEntry {
 fn tool_mode(m: Mode) -> ToolMode {
     match m {
         Mode::Normal => ToolMode::Normal,
+        Mode::Plan => ToolMode::Plan,
         Mode::LookAround => ToolMode::LookAround,
         Mode::MemoryUpkeep => ToolMode::MemoryUpkeep,
     }
@@ -543,7 +544,7 @@ impl Engine {
             tools::execute(&ctx, &call.name, &call.arguments).await
         });
         let outputs = futures_util::future::join_all(futs).await;
-        for ((call, (key, _)), out) in calls.iter().zip(prepared.iter()).zip(outputs.into_iter()) {
+        for ((call, (key, _)), out) in calls.iter().zip(prepared.iter()).zip(outputs) {
             self.commit_result(bot, a, call, key, out, started, stats)?;
         }
         Ok(())
@@ -1068,6 +1069,7 @@ mod tests {
             max_tokens: None,
             requests_per_minute: None,
             thinking_budget: None,
+            stream_idle_timeout_secs: None,
         };
         let cfg = BotConfig {
             bot_id: "alice".into(),
@@ -1088,6 +1090,8 @@ mod tests {
             cpus: None,
             pids_limit: None,
             network: None,
+            permission_mode: "ask".into(),
+            idle_stop_minutes: None,
             approval: Approval::default(),
         };
         let rt = BotRt {

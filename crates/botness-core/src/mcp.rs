@@ -341,6 +341,31 @@ impl McpHub {
         }
     }
 
+    /// 全サーバーの稼働・診断情報（stdio の死活と stderr 末尾、ツール数）
+    pub async fn health(&self) -> Vec<botness_protocol::McpServerHealth> {
+        let mut names: Vec<&String> = self.servers.keys().collect();
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let m = &self.servers[name];
+            let tools = self.tools.iter().filter(|t| t.server == *name).count();
+            let g = m.slot.lock().await;
+            let (transport, status) = match &g.current.transport {
+                Transport::Stdio { .. } => ("stdio", if g.current.is_dead() { "dead" } else { "running" }),
+                Transport::Http { .. } => ("streamable_http", "http"),
+            };
+            let stderr_tail = g.current.stderr_tail();
+            out.push(botness_protocol::McpServerHealth {
+                name: name.clone(),
+                transport: transport.into(),
+                status: status.into(),
+                tools,
+                stderr_tail,
+            });
+        }
+        out
+    }
+
     /// (本文, is_error)
     pub async fn call(&self, full_name: &str, args: &Value) -> Result<(String, bool)> {
         let t = self.tools.iter().find(|t| t.def.name == full_name).ok_or_else(|| anyhow!("unknown MCP tool `{full_name}`"))?;

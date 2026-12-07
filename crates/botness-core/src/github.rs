@@ -61,6 +61,67 @@ pub async fn comment(base: &str, token: &str, repo: &str, number: u64, body: &st
     v["html_url"].as_str().map(String::from).ok_or_else(|| anyhow!("GitHub returned no html_url"))
 }
 
+/// PR の行コメント 1 件
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReviewComment {
+    pub path: String,
+    pub line: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    pub body: String,
+}
+
+/// PR にレビュー（COMMENT / APPROVE / REQUEST_CHANGES）と任意の行コメントを投稿し、レビューの URL を返す
+#[allow(clippy::too_many_arguments)]
+pub async fn review(
+    base: &str,
+    token: &str,
+    repo: &str,
+    number: u64,
+    event: &str,
+    body: &str,
+    comments: &[ReviewComment],
+    commit_id: Option<&str>,
+) -> Result<String> {
+    let ok = |p: &str| !matches!(p, "" | "." | "..") && p.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
+    ensure!(repo.split_once('/').is_some_and(|(o, r)| ok(o) && ok(r)), "repo must be owner/name");
+    ensure!(number > 0, "number must be the pull request number");
+    let ev = event.to_ascii_uppercase();
+    ensure!(matches!(ev.as_str(), "COMMENT" | "APPROVE" | "REQUEST_CHANGES"), "event must be COMMENT, APPROVE, or REQUEST_CHANGES");
+    let mut payload = json!({ "event": ev, "body": body });
+    if let Some(sha) = commit_id.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["commit_id"] = json!(sha);
+    }
+    if !comments.is_empty() {
+        let arr: Vec<Value> = comments
+            .iter()
+            .map(|c| {
+                let mut o = json!({ "path": c.path, "line": c.line, "body": c.body });
+                if let Some(side) = &c.side {
+                    o["side"] = json!(side.to_ascii_uppercase());
+                }
+                o
+            })
+            .collect();
+        payload["comments"] = Value::Array(arr);
+    }
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/repos/{repo}/pulls/{number}/reviews"))
+        .bearer_auth(token)
+        .header("accept", "application/vnd.github+json")
+        .header("x-github-api-version", "2022-11-28")
+        .header("user-agent", "botness")
+        .timeout(std::time::Duration::from_secs(30))
+        .json(&payload)
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    ensure!(status.is_success(), "GitHub returned {status}: {}", crate::tools::clip(&text, 600, 0));
+    let v: Value = serde_json::from_str(&text)?;
+    v["html_url"].as_str().map(String::from).ok_or_else(|| anyhow!("GitHub returned no html_url"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +202,50 @@ mod tests {
         assert!(req.ends_with(r#"{"body":"done"}"#), "{req}");
         assert!(comment(&base, "tok", "../x", 3, "b").await.is_err());
         assert!(comment(&base, "tok", "o/r/issues", 3, "b").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn posts_pr_review_with_inline_comments() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = c.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let t = String::from_utf8_lossy(&req).to_string();
+                if let Some((h, b)) = t.split_once("\r\n\r\n") {
+                    let len = h.lines().find_map(|x| x.to_ascii_lowercase().strip_prefix("content-length: ").map(|n| n.parse::<usize>().unwrap())).unwrap_or(0);
+                    if b.len() >= len || n == 0 {
+                        break;
+                    }
+                }
+            }
+            let out = r#"{"html_url":"https://github.com/o/r/pull/9#pullrequestreview-1"}"#;
+            c.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{out}", out.len()).as_bytes())
+                .await
+                .unwrap();
+            String::from_utf8(req).unwrap()
+        });
+        let url = review(
+            &base,
+            "tok",
+            "o/r",
+            9,
+            "request_changes",
+            "Please fix this",
+            &[ReviewComment { path: "src/lib.rs".into(), line: 42, side: Some("right".into()), body: "unwrap here".into() }],
+            Some("deadbeef"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(url, "https://github.com/o/r/pull/9#pullrequestreview-1");
+        let req = srv.await.unwrap();
+        assert!(req.starts_with("POST /repos/o/r/pulls/9/reviews HTTP/1.1\r\n"), "{req}");
+        assert!(req.contains(r#""event":"REQUEST_CHANGES""#) && req.contains(r#""line":42"#) && req.contains(r#""side":"RIGHT""#), "{req}");
+        assert!(review(&base, "tok", "o/r", 9, "BAD", "x", &[], None).await.is_err());
     }
 }

@@ -11,6 +11,7 @@ use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 
 struct Term {
+    bot_id: String,
     master: File,
     child: Child,
 }
@@ -30,6 +31,7 @@ impl Terms {
     pub fn open(
         self: &Arc<Self>,
         id: String,
+        bot_id: String,
         container: &str,
         cwd: &str,
         cols: u16,
@@ -64,7 +66,7 @@ impl Terms {
         let child = cmd.spawn().context("run docker exec")?;
         drop(cmd);
         let mut reader = master.try_clone()?;
-        self.0.lock().unwrap().insert(id.clone(), Term { master, child });
+        self.0.lock().unwrap().insert(id.clone(), Term { bot_id, master, child });
         let terms = self.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16 * 1024];
@@ -96,6 +98,11 @@ impl Terms {
             bail!("resize: {}", std::io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// 指定した Bot に対して人が端末を開いているか（アイドル休止の抑止に使う）
+    pub fn has_open_for(&self, bot_id: &str) -> bool {
+        self.0.lock().unwrap().values().any(|t| t.bot_id == bot_id)
     }
 
     /// 止めて忘れる。読み取り側は PTY が閉じて終わり、exit を呼ぶ

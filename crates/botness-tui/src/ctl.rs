@@ -8,6 +8,7 @@ use std::time::Duration;
 
 pub const USAGE: &str = "usage: botness ctl <command>
   status                         bots, open items and shared tasks
+  health                         daemon version, uptime, containers and MCP server status
   send <bot> <text> [--wait]     queue a prompt; --wait streams output until the bot stops
   group <text with @bot>         post a group message to the mentioned bots
   timeline <bot> [limit] [--all] show the timeline (--all includes superseded entries)
@@ -15,6 +16,11 @@ pub const USAGE: &str = "usage: botness ctl <command>
   resolve <item> approve | deny [reason] | reply <text> | dismiss | edit <json>
                  | changes <summary> [path:line:comment ...]
   start|stop|cancel|reload <bot>
+  mode <bot> <ask|auto|plan>     switch a bot's permission mode (bounded by [policy])
+  model <bot> [provider/]model   switch a bot's model (and optional provider)
+  checkpoint <bot> [label]       create a timeline + git snapshot checkpoint
+  checkpoints <bot>              list checkpoints for a bot
+  rewind <bot> <id> [--files]    rewind timeline (and optionally workspace files) to a checkpoint
   pair                           print a one-time link that pairs a device through the relay
   devices [rm <public_key>]       list or remove paired devices";
 
@@ -31,7 +37,8 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             if let Some(DaemonToTui::Snapshot { bots, open_items, shared_tasks }) = first {
                 println!("BOTS");
                 for b in bots {
-                    println!("  {:<16} {:<12} {:<24} blocking={}", b.bot_id, b.status.as_str(), b.model_id, b.open_blocking_items);
+                    let mode = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
+                    println!("  {:<16} {:<12} {:<24} mode={:<4} blocking={}", b.bot_id, b.status.as_str(), b.model_id, mode, b.open_blocking_items);
                 }
                 println!("OPEN ITEMS");
                 for i in open_items {
@@ -146,6 +153,103 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
                 Some(DaemonToTui::PairLink { url }) => {
                     println!("{url}");
                     eprintln!("Open this link on the device to pair. It works once and expires in {} minutes.", botness_protocol::PAIR_LINK_TTL_SECS / 60);
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        ["health"] => {
+            c.send(&TuiToDaemon::GetHealth).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::Health { version, protocol_version, uptime_secs, bots }) => {
+                    println!("botnessd v{version} (protocol v{protocol_version}, uptime {uptime_secs}s)");
+                    for b in bots {
+                        println!(
+                            "  {:<16} {:<12} container={} idle={}s mcp={}",
+                            b.bot_id,
+                            b.status.as_str(),
+                            if b.container_running { "up" } else { "down" },
+                            b.idle_secs,
+                            b.mcp_servers.len()
+                        );
+                        for m in &b.mcp_servers {
+                            println!("    mcp {:<16} {:<15} {:<8} tools={}", m.name, m.transport, m.status, m.tools);
+                            if !m.stderr_tail.is_empty() {
+                                for line in m.stderr_tail.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev() {
+                                    println!("      stderr: {line}");
+                                }
+                            }
+                        }
+                        for err in &b.mcp_errors {
+                            println!("    mcp error: {}", short(err, 160));
+                        }
+                    }
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        ["mode", bot, mode] => {
+            c.send(&TuiToDaemon::SetPermissionMode { bot_id: bot.to_string(), mode: mode.to_string() }).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::BotConfig { .. }) | Some(DaemonToTui::Snapshot { .. }) => {
+                    println!("{bot}: permission_mode = {mode}");
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        ["model", bot, spec] => {
+            let (provider, model_id) = match spec.split_once('/') {
+                Some((p, m)) if !p.is_empty() && !m.is_empty() => (Some(p.to_string()), m.to_string()),
+                _ => (None, spec.to_string()),
+            };
+            c.send(&TuiToDaemon::SetBotModel { bot_id: bot.to_string(), provider, model_id: model_id.clone() }).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::BotConfig { .. }) | Some(DaemonToTui::Snapshot { .. }) => {
+                    println!("{bot}: model = {spec}");
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        ["checkpoint", bot, rest @ ..] => {
+            let label = (!rest.is_empty()).then(|| rest.join(" "));
+            c.send(&TuiToDaemon::CreateCheckpoint { bot_id: bot.to_string(), label }).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::Checkpoints { checkpoints, .. }) => {
+                    if let Some(cp) = checkpoints.first() {
+                        println!("{}  seq={}  turn={}  {}", cp.checkpoint_id, cp.entry_seq, cp.turn, cp.label);
+                    }
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        ["checkpoints", bot] => {
+            c.send(&TuiToDaemon::ListCheckpoints { bot_id: bot.to_string() }).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::Checkpoints { checkpoints, .. }) => {
+                    for cp in checkpoints {
+                        println!("{}  seq={:<5} turn={:<4} repos={}  {}", cp.checkpoint_id, cp.entry_seq, cp.turn, cp.repos.len(), cp.label);
+                    }
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
+        ["rewind", bot, id, rest @ ..] => {
+            let restore_files = rest.contains(&"--files");
+            c.send(&TuiToDaemon::RewindCheckpoint { bot_id: bot.to_string(), checkpoint_id: id.to_string(), restore_files }).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::Rewound { entry_seq, files_restored, .. }) => {
+                    println!("rewound {bot} to {id} (seq={entry_seq}, files_restored={files_restored})");
                     Ok(0)
                 }
                 Some(DaemonToTui::Error { message, .. }) => bail!(message),

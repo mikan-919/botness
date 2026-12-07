@@ -252,7 +252,7 @@ mod tests {
             .with(|db| {
                 db.upsert_bot("a", "a", "p", "m", 1)?;
                 let dep = db.create_shared_task("a", "build", "p", &[])?;
-                let gate = db.create_shared_task("human:a", "ship it?", "Deploy to production?", &[dep.clone()])?;
+                let gate = db.create_shared_task("human:a", "ship it?", "Deploy to production?", std::slice::from_ref(&dep))?;
                 Ok((dep, gate))
             })
             .unwrap();
@@ -286,8 +286,8 @@ mod tests {
                 let dep = db.create_shared_task("fe", "frontend: memo", "p", &[])?;
                 let a = db.claim_shared_task(&dep, "fe", 1000)?.unwrap();
                 db.finish_shared_task(&dep, a, "failed")?;
-                db.create_shared_task("qa", "qa: memo", "p", &[dep.clone()])?;
-                db.create_shared_task("rv", "review: memo", "p", &[dep.clone()])?;
+                db.create_shared_task("qa", "qa: memo", "p", std::slice::from_ref(&dep))?;
+                db.create_shared_task("rv", "review: memo", "p", std::slice::from_ref(&dep))?;
                 Ok((dep, a))
             })
             .unwrap();

@@ -146,10 +146,14 @@ pub enum EntryLifecycle {
 // botnessd <-> botness（TUI / CLI）
 // ---------------------------------------------------------------------------
 
+/// クライアントと daemon の互換性を確認するためのプロトコル版
+pub const PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotStatus {
     Stopped,
+    Sleeping,
     Idle,
     Running,
     WaitingItem,
@@ -160,6 +164,7 @@ impl BotStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             BotStatus::Stopped => "stopped",
+            BotStatus::Sleeping => "sleeping",
             BotStatus::Idle => "idle",
             BotStatus::Running => "running",
             BotStatus::WaitingItem => "waiting_item",
@@ -168,6 +173,7 @@ impl BotStatus {
     }
     pub fn parse(s: &str) -> BotStatus {
         match s {
+            "sleeping" => BotStatus::Sleeping,
             "idle" => BotStatus::Idle,
             "running" => BotStatus::Running,
             "waiting_item" => BotStatus::WaitingItem,
@@ -205,6 +211,61 @@ pub struct BotSummary {
     pub color: Option<String>,
     #[serde(default)]
     pub icon: Option<String>,
+    /// 実行権限モード: "ask"（既定）| "auto" | "plan"
+    #[serde(default)]
+    pub permission_mode: String,
+    /// 使用中のプロバイダ名（config.toml の [providers.<name>]）
+    #[serde(default)]
+    pub provider_name: String,
+}
+
+/// `.botness/project.toml` で定義されたプロジェクト共通スクリプト
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProjectScript {
+    pub repo: String,
+    pub name: String,
+    pub cmd: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// 巻き戻し用チェックポイント（タイムライン位置 + git スナップショット）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckpointSummary {
+    pub checkpoint_id: String,
+    pub bot_id: String,
+    pub entry_seq: u64,
+    pub turn: u64,
+    pub label: String,
+    #[serde(default)]
+    pub repos: Vec<String>,
+    pub created_at: i64,
+}
+
+/// MCP サーバー 1 台の稼働状態
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpServerHealth {
+    pub name: String,
+    pub transport: String,
+    /// "running" | "dead" | "http" | "error"
+    pub status: String,
+    pub tools: usize,
+    #[serde(default)]
+    pub stderr_tail: String,
+}
+
+/// Bot 1 体の稼働・診断情報
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BotHealth {
+    pub bot_id: String,
+    pub name: String,
+    pub status: BotStatus,
+    pub container_running: bool,
+    pub idle_secs: u64,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerHealth>,
+    #[serde(default)]
+    pub mcp_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +453,18 @@ pub enum TuiToDaemon {
     GetActivity { limit: u32 },
     /// bot_id の会話だけを見られるゲスト用のペアリングのリンクを PairLink で返す。ゲストが送るメッセージは持ち主の承認を待つ
     CreateGuestLink { bot_id: String },
+    /// bot.toml の model_id（と任意の model_provider）だけを安全に書き換えてリロードする
+    SetBotModel { bot_id: String, provider: Option<String>, model_id: String },
+    /// Bot の実行権限モード（"ask" | "auto" | "plan"）を切り替える（[policy] の範囲内）
+    SetPermissionMode { bot_id: String, mode: String },
+    /// 現在のタイムライン位置と git 作業ツリーのスナップショットを保存する
+    CreateCheckpoint { bot_id: String, label: Option<String> },
+    /// Bot のチェックポイント一覧を Checkpoints で返す
+    ListCheckpoints { bot_id: String },
+    /// チェックポイントまでタイムライン（および任意でファイル）を巻き戻す
+    RewindCheckpoint { bot_id: String, checkpoint_id: String, restore_files: bool },
+    /// daemon・各 Bot・MCP サーバーの稼働と診断情報を Health で返す
+    GetHealth,
 }
 
 pub const PAIR_LINK_TTL_SECS: u64 = 600;
@@ -450,11 +523,23 @@ pub enum DaemonToTui {
         /// 最近のサブエージェント（新しい順）
         #[serde(default)]
         subagents: Vec<SubagentRun>,
+        /// `.botness/project.toml` で見つかったプロジェクト共通スクリプト
+        #[serde(default)]
+        project_scripts: Vec<ProjectScript>,
+        /// 最近のチェックポイント（新しい順）
+        #[serde(default)]
+        checkpoints: Vec<CheckpointSummary>,
     },
     RepoDiff { bot_id: String, repo: String, diff: String },
     SharedTaskDetail { detail: SharedTaskDetail },
-    /// Subscribe への応答で Snapshot の後に送る。daemon の動いているマシンの名前
-    DaemonInfo { host_name: String },
+    /// Subscribe への応答で Snapshot の後に送る。daemon の動いているマシンの名前とバージョン
+    DaemonInfo {
+        host_name: String,
+        #[serde(default)]
+        version: String,
+        #[serde(default)]
+        protocol_version: u32,
+    },
     PairLink { url: String },
     Devices { devices: Vec<Device> },
     /// 新しい端末のペアリングが済んだ（全購読者向け）
@@ -473,6 +558,12 @@ pub enum DaemonToTui {
     PushKey { public_key: String },
     /// GetActivity の結果
     Activity { events: Vec<ActivityEvent> },
+    /// ListCheckpoints / CreateCheckpoint の結果
+    Checkpoints { bot_id: String, checkpoints: Vec<CheckpointSummary> },
+    /// RewindCheckpoint の結果
+    Rewound { bot_id: String, checkpoint_id: String, entry_seq: u64, files_restored: bool },
+    /// GetHealth の結果
+    Health { version: String, protocol_version: u32, uptime_secs: u64, bots: Vec<BotHealth> },
 }
 
 /// 全 Bot の出来事の 1 件
@@ -524,7 +615,9 @@ impl DaemonToTui {
             | DaemonToTui::Workspace { bot_id, .. }
             | DaemonToTui::RepoDiff { bot_id, .. }
             | DaemonToTui::Attached { bot_id, .. }
-            | DaemonToTui::Queue { bot_id, .. } => Some(bot_id),
+            | DaemonToTui::Queue { bot_id, .. }
+            | DaemonToTui::Checkpoints { bot_id, .. }
+            | DaemonToTui::Rewound { bot_id, .. } => Some(bot_id),
             DaemonToTui::ItemCreated { item } => Some(&item.bot_id),
             _ => None,
         }

@@ -15,13 +15,15 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
+type PairingEntry = ([u8; 32], Instant, Option<String>);
+
 pub struct Relay {
     pub url: String,
     pub key: Keypair,
     pub secret: String,
     home: Home,
     /// ペアリングのリンクの ID → (PSK, 作った時刻, ゲストなら見てよい Bot)
-    pairings: Mutex<HashMap<[u8; 8], ([u8; 32], Instant, Option<String>)>>,
+    pairings: Mutex<HashMap<[u8; 8], PairingEntry>>,
     /// 鍵交換の途中のゲストの範囲（take_pairing で取り出し、paired で端末に移す）
     scopes: Mutex<HashMap<[u8; 8], Option<String>>>,
     events: broadcast::Sender<DaemonToTui>,

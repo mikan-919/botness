@@ -247,6 +247,8 @@ pub struct Provider {
     pub requests_per_minute: Option<u32>,
     /// anthropic で拡張思考（thinking）を使うときのトークン数（1024 以上）。省略すると使わない
     pub thinking_budget: Option<u32>,
+    /// LLM ストリームで次のチャンクが届かないまま打ち切って再試行するまでの秒数（既定 180 秒）
+    pub stream_idle_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -376,6 +378,10 @@ pub struct BotToml {
     pub pids_limit: Option<u64>,
     /// コンテナのネットワーク（例 "none", "bridge"。"host" は不可）
     pub network: Option<String>,
+    /// 実行権限モード: "ask"（既定）| "auto"（承認を自動で通す）| "plan"（読取専用・カーネルで書込禁止）
+    pub permission_mode: Option<String>,
+    /// 指定した分数だけアイドル状態が続いたらコンテナを自動休止し、次の仕事で自動復帰する（0 または省略で無効）
+    pub idle_stop_minutes: Option<u64>,
     #[serde(default)]
     pub approval: Approval,
 }
@@ -401,6 +407,10 @@ pub struct BotConfig {
     pub cpus: Option<f64>,
     pub pids_limit: Option<u64>,
     pub network: Option<String>,
+    /// "ask" | "auto" | "plan"
+    pub permission_mode: String,
+    /// アイドル自動休止（分）。None または Some(0) なら無効
+    pub idle_stop_minutes: Option<u64>,
     pub approval: Approval,
 }
 
@@ -438,7 +448,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     let provider_name = bot.model_provider;
     let provider = match &provider_name {
         Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
-        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, thinking_budget: None, max_tokens: None, requests_per_minute: None },
+        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, thinking_budget: None, max_tokens: None, requests_per_minute: None, stream_idle_timeout_secs: None },
     };
     if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
         return Err(format!("unknown provider kind `{}`", provider.kind));
@@ -464,6 +474,19 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     if p.forbid_unattended && bot.unattended == Some(true) {
         return Err("unattended is forbidden by [policy] in config.toml".into());
     }
+    let permission_mode = match bot.permission_mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some("ask") => "ask".to_string(),
+        Some("auto") => {
+            if p.forbid_unattended {
+                return Err("permission_mode = \"auto\" is forbidden by [policy] forbid_unattended in config.toml".into());
+            }
+            "auto".to_string()
+        }
+        Some("plan") => "plan".to_string(),
+        Some(other) => return Err(format!("unknown permission_mode `{other}` (expected ask, auto, or plan)")),
+        None => if bot.unattended == Some(true) { "auto".into() } else { "ask".into() },
+    };
+    let idle_stop_minutes = bot.idle_stop_minutes.filter(|&m| m > 0);
     let network = match (p.forbid_network, bot.network) {
         (true, Some(n)) if n != "none" => return Err(format!("network `{n}` is forbidden by [policy] forbid_network in config.toml")),
         (true, _) => Some("none".into()),
@@ -551,8 +574,62 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         cpus,
         pids_limit,
         network,
+        permission_mode,
+        idle_stop_minutes,
         approval,
     })
+}
+
+/// リポジトリ内の `.botness/project.toml`（T3 Code の `t3.json` 相当）
+#[derive(Debug, Default, Clone)]
+pub struct ProjectConfig {
+    pub worktree_setup: Option<String>,
+    pub scripts: Vec<ProjectScriptDef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectScriptDef {
+    pub name: String,
+    pub cmd: String,
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawScript {
+    Cmd(String),
+    Table {
+        cmd: String,
+        #[serde(default)]
+        description: String,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawProjectToml {
+    worktree_setup: Option<String>,
+    #[serde(default)]
+    scripts: std::collections::BTreeMap<String, RawScript>,
+}
+
+/// `<repo_dir>/.botness/project.toml` を読む。無ければ None、壊れていれば None（安全側）
+pub fn load_project_config(repo_dir: &Path) -> Option<ProjectConfig> {
+    let text = std::fs::read_to_string(repo_dir.join(".botness").join("project.toml")).ok()?;
+    parse_project_toml(&text).ok()
+}
+
+pub fn parse_project_toml(text: &str) -> Result<ProjectConfig, String> {
+    let raw: RawProjectToml = toml::from_str(text).map_err(|e| format!("project.toml: {e}"))?;
+    let scripts = raw
+        .scripts
+        .into_iter()
+        .map(|(name, s)| match s {
+            RawScript::Cmd(cmd) => ProjectScriptDef { name, cmd, description: String::new() },
+            RawScript::Table { cmd, description } => ProjectScriptDef { name, cmd, description },
+        })
+        .filter(|s| !s.cmd.trim().is_empty())
+        .collect();
+    Ok(ProjectConfig { worktree_setup: raw.worktree_setup.filter(|s| !s.trim().is_empty()), scripts })
 }
 
 /// Docker の --memory 形式（例 "512m", "4g", "1024k", "1048576"）をバイト数に直す
@@ -827,5 +904,31 @@ mod policy_tests {
         assert!(bot("model_provider = \"main\"\npids_limit = 512\n").is_err());
         assert!(bot("model_provider = \"main\"\nnetwork = \"bridge\"\n").is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn permission_mode_policy_and_project_toml() {
+        let dir = std::env::temp_dir().join(format!("bn-pmode-{}", std::process::id()));
+        let home = Home::new(&dir);
+        std::fs::create_dir_all(home.bot_dir("b")).unwrap();
+        std::fs::write(home.config_toml(), "[providers.main]\nkind = \"anthropic\"\n[policy]\nforbid_unattended = true\n").unwrap();
+        std::fs::write(home.bot_dir("b").join("bot.toml"), "model_provider = \"main\"\npermission_mode = \"plan\"\nidle_stop_minutes = 30\n").unwrap();
+        let cfg = load_bot(&home, Some("b")).unwrap();
+        assert_eq!(cfg.permission_mode, "plan");
+        assert_eq!(cfg.idle_stop_minutes, Some(30));
+        std::fs::write(home.bot_dir("b").join("bot.toml"), "model_provider = \"main\"\npermission_mode = \"auto\"\n").unwrap();
+        assert!(load_bot(&home, Some("b")).is_err(), "forbid_unattended must block permission_mode = auto");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let proj = parse_project_toml(
+            "worktree_setup = \"npm ci\"\n[scripts]\ntest = \"cargo test\"\n[scripts.dev]\ncmd = \"npm run dev\"\ndescription = \"Dev server\"\n",
+        )
+        .unwrap();
+        assert_eq!(proj.worktree_setup.as_deref(), Some("npm ci"));
+        assert_eq!(proj.scripts.len(), 2);
+        assert_eq!(proj.scripts[0].name, "dev");
+        assert_eq!(proj.scripts[0].description, "Dev server");
+        assert_eq!(proj.scripts[1].name, "test");
+        assert_eq!(proj.scripts[1].cmd, "cargo test");
     }
 }

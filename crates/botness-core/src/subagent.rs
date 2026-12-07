@@ -32,13 +32,23 @@ pub struct Worktree {
 }
 
 /// リポジトリ（作業場所からの相対パスも可）から新しいブランチ botness/<id> の worktree を /workspace/.worktrees/<id> に作る。
-/// 作れたら、リポジトリの .botness/worktree-setup（依存の導入など）をその中で走らせる。同じ呼び出しの 2 回目はそのまま使う
+/// 作れたら、`.botness/project.toml` の `worktree_setup` または `.botness/worktree-setup` をその中で走らせる。同じ呼び出しの 2 回目はそのまま使う
 pub async fn worktree(ctx: &ToolCtx<'_>, repo: &str) -> Result<Worktree> {
     let repo = tools::norm_path(&ctx.home.focus(&ctx.bot.cfg.bot_id), repo);
     let short: String = ctx.call_id.chars().filter(char::is_ascii_alphanumeric).rev().take(8).collect();
     let (dir, branch) = (format!("/workspace/.worktrees/{short}"), format!("botness/{short}"));
+    // リポジトリに .botness/project.toml の worktree_setup があればそれを優先、無ければ実行可能な .botness/worktree-setup
+    let project_setup = ctx
+        .home
+        .container_to_host(&ctx.bot.cfg.bot_id, &repo)
+        .and_then(|host| crate::config::load_project_config(&host))
+        .and_then(|p| p.worktree_setup);
+    let setup_step = match project_setup {
+        Some(cmd) => format!("echo '[worktree-setup]' && (sh -c {c}) 2>&1 | tail -20", c = tools::sh_quote(&cmd)),
+        None => "if [ -x .botness/worktree-setup ]; then echo '[worktree-setup]'; ./.botness/worktree-setup 2>&1 | tail -20; fi".to_string(),
+    };
     let cmd = format!(
-        "git -C {r} worktree add -b {b} {d} 2>&1 && cd {d} && if [ -x .botness/worktree-setup ]; then echo '[worktree-setup]'; ./.botness/worktree-setup 2>&1 | tail -20; fi",
+        "git -C {r} worktree add -b {b} {d} 2>&1 && cd {d} && {setup_step}",
         r = tools::sh_quote(&repo),
         b = tools::sh_quote(&branch),
         d = tools::sh_quote(&dir)
@@ -47,7 +57,7 @@ pub async fn worktree(ctx: &ToolCtx<'_>, repo: &str) -> Result<Worktree> {
     if r.exit_code != Some(0) && !r.stdout.contains("already exists") {
         bail!("could not create the worktree: {}", r.stdout.trim());
     }
-    let setup = r.stdout.split_once("[worktree-setup]").map(|(_, s)| format!("\nIts .botness/worktree-setup ran:\n{}", s.trim())).unwrap_or_default();
+    let setup = r.stdout.split_once("[worktree-setup]").map(|(_, s)| format!("\nIts worktree setup ran:\n{}", s.trim())).unwrap_or_default();
     let note = format!("You work in the git worktree {dir} on branch {branch} (from {repo}). Relative paths and bash start there. Commit your changes on that branch; do not touch the original checkout.{setup}");
     Ok(Worktree { dir, branch, note })
 }
@@ -71,6 +81,10 @@ pub async fn run(ctx: &ToolCtx<'_>, a: &Value) -> Result<ToolOutput> {
         bail!("subagents cannot start subagents (max_depth = 1)");
     }
     let prompt = a["prompt"].as_str().ok_or_else(|| anyhow::anyhow!("missing `prompt`"))?;
+    // 親が Plan（読取専用）モードならサブエージェントも読取専用に強制し、worktree 作成を拒む
+    if ctx.mode == ToolMode::Plan && (a["mode"].as_str() == Some("full") || a["worktree"].as_str().is_some()) {
+        bail!("Plan mode is read-only: subagent cannot run in `full` mode or create a worktree");
+    }
     // worktree で動くなら書き込める。そうでなければ mode のとおり（既定は読み取りだけ）
     let mode = if a["mode"].as_str() == Some("full") || a["worktree"].as_str().is_some() { ToolMode::SubFull } else { ToolMode::SubReadOnly };
     let model = a["model_id"].as_str().filter(|s| !s.is_empty()).unwrap_or(&ctx.bot.cfg.model_id).to_string();
