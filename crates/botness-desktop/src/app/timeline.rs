@@ -19,11 +19,23 @@ impl BotnessApp {
             Some((first, _)) => format!("{first} …"),
             None => what,
         };
-        let mut parts = vec![div().flex_none().child(call_verb(&name)).into_any_element()];
-        if !what.is_empty() {
-            parts.push(div().min_w_0().truncate().child(what).into_any_element());
-        }
         let pending = result.is_none();
+        let running = pending && !waiting;
+        let what_el = |w: String| div().min_w_0().truncate().child(w).into_any_element();
+        let mut parts = if running && name == "bash" {
+            // 実行中のコマンドは「npm test を実行中」（英語は Running npm test）。コマンドが長くても動詞は切らない
+            if crate::i18n::is_ja() {
+                vec![what_el(what.clone()), div().flex_none().child(t("is running")).into_any_element()]
+            } else {
+                vec![div().flex_none().child(t("Running")).into_any_element(), what_el(what.clone())]
+            }
+        } else {
+            let mut p = vec![div().flex_none().child(call_verb(&name)).into_any_element()];
+            if !what.is_empty() {
+                p.push(what_el(what.clone()));
+            }
+            p
+        };
         if pending && waiting {
             parts.push(div().flex_none().text_color(c(pal::AMBER)).child(format!("· {}", t("Waiting on you"))).into_any_element());
         }
@@ -42,7 +54,7 @@ impl BotnessApp {
                     .pl_3()
                     .border_l_1()
                     .border_color(if err { c(pal::ROSE) } else { c(pal::LINE) })
-                    .font_family(mono)
+                    .font_family(mono.clone())
                     .text_xs()
                     .line_height(relative(1.55))
                     .text_color(if err { c(pal::ROSE) } else { c(pal::MUTED) })
@@ -50,7 +62,31 @@ impl BotnessApp {
                     .into_any_element()
             }
         });
-        let row = self.fold_row(id.clone(), icon, parts, color, pending && !waiting, body, cx);
+        let row = self.fold_row(id.clone(), icon, parts, color, running, body, cx);
+        // 実行中のツールが流している出力は、行の下に末尾の数行（設定。既定 1 行）だけ出す
+        let bot = self.model.selected.clone().unwrap_or_default();
+        let live: Vec<String> = running
+            .then(|| self.model.live_output.get(&bot))
+            .flatten()
+            .map(|s| crate::model::tail_lines(s, self.output_lines).into_iter().map(String::from).collect())
+            .unwrap_or_default();
+        let row = if live.is_empty() {
+            row
+        } else {
+            // 長い行は折り返さず幅で切る（1 行の設定なら本当に 1 行に収める）
+            let lines = v_flex()
+                .ml(px(26.))
+                .pl_3()
+                .min_w_0()
+                .border_l_1()
+                .border_color(c(pal::LINE))
+                .font_family(mono.clone())
+                .text_xs()
+                .line_height(relative(1.55))
+                .text_color(c(pal::FAINT))
+                .children(live.into_iter().map(|l| div().min_w_0().truncate().child(l)));
+            v_flex().gap_0p5().child(row).child(lines).into_any_element()
+        };
         // view_image の結果は、人にも画像をそのまま見せる（Bot が描いた図など）
         match self.model.result_for(&id).and_then(|r| r.payload.get("image").cloned()).and_then(|i| decode_image(&i)) {
             Some(image) => v_flex().gap_1().child(row).child(div().pl(px(26.)).child(img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)))).into_any_element(),

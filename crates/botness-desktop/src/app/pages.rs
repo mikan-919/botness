@@ -400,7 +400,7 @@ impl BotnessApp {
             body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Working now")));
             for b in &running {
                 let last_line = |m: &HashMap<String, String>| m.get(&b.bot_id).and_then(|s| s.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);
-                let what = last_line(&self.model.live).or_else(|| last_line(&self.model.live_thinking)).unwrap_or_default();
+                let what = last_line(&self.model.live).or_else(|| last_line(&self.model.live_output)).or_else(|| last_line(&self.model.live_thinking)).unwrap_or_default();
                 body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, Icon::new(IconName::LoaderCircle), t("Working").into(), what, None, false));
             }
         }
@@ -532,6 +532,17 @@ impl BotnessApp {
                         .when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
                         .on_click(cx.listener(move |_this, _, _, cx| {
                             theme::select(id);
+                            cx.notify();
+                        }))
+                }),
+            )))
+            .child(h_flex().gap_3().items_center().child(div().text_sm().text_color(c(pal::MUTED)).child(t("Tool output lines"))).child(h_flex().gap_1().children(
+                OUTPUT_LINE_CHOICES.into_iter().map(|n| {
+                    button(SharedString::from(format!("outlines-{n}")), n.to_string(), Kind::Quiet)
+                        .when(self.output_lines == n, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.output_lines = n;
+                            let _ = botness_client::save_setting("tool_output_lines", &n.to_string());
                             cx.notify();
                         }))
                 }),

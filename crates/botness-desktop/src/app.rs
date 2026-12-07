@@ -99,6 +99,8 @@ const WS_MIN_WINDOW: f32 = 1100.;
 
 /// ストリーム出力のうち持っておく末尾の行数
 const LIVE_KEEP_LINES: usize = 200;
+/// 実行中のツールの出力を何行出すかの選択肢（設定画面）
+const OUTPUT_LINE_CHOICES: [usize; 4] = [1, 3, 10, 30];
 /// 開閉の矢印の回転と、開いた中身が現れるまでの時間
 const MORPH: Duration = Duration::from_millis(220);
 /// サイドバーの Bot の行の高さ（選んだ行の背景を行の番号から置くので揃える）
@@ -203,6 +205,8 @@ pub struct BotnessApp {
     global_input: Entity<InputState>,
     /// 全体の設定画面のタブ: 0 = Bots, 1 = config.toml, 2 = Diagnostics
     app_tab: u8,
+    /// 実行中のツールの行の下に出す、流れている出力の行数（設定。既定 1）
+    output_lines: usize,
     /// Bot ごとの下書き（切り替えや再起動でも消えない）
     drafts: HashMap<String, String>,
     /// 退避したプロンプト（Prompt Stash）
@@ -501,6 +505,7 @@ impl BotnessApp {
             settings_input,
             global_input,
             app_tab: 0,
+            output_lines: saved("tool_output_lines").and_then(|s| s.parse().ok()).filter(|n| OUTPUT_LINE_CHOICES.contains(n)).unwrap_or(1),
             drafts,
             prompt_stash,
             stash_open: false,

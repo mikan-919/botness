@@ -60,6 +60,11 @@ pub fn apply(l: Lang) {
     JA_ON.store(l == Lang::Ja || (l == Lang::Auto && os_is_ja()), Ordering::Relaxed);
 }
 
+/// 今の表示が日本語か（語順を変える必要がある所で使う）
+pub fn is_ja() -> bool {
+    JA_ON.load(Ordering::Relaxed)
+}
+
 pub fn save(l: Lang) {
     if let Err(e) = botness_client::save_setting("language", l.code()) {
         log::warn!("could not save the language: {e:#}");
@@ -257,6 +262,9 @@ const JA: &[(&str, &str)] = &[
     ("Connection to the model dropped mid-reply; asked to send it again", "モデルとの通信が返事の途中で切れたため、送り直すよう促しました"),
     // ツール（進行中）
     ("Running", "実行中"),
+    // 実行中のコマンドの行の後ろに付ける（「npm test を実行中」）
+    ("is running", "を実行中"),
+    ("Tool output lines", "ツール出力の行数"),
     ("Reading", "読んでいます"),
     ("Editing", "編集しています"),
     ("Writing", "書いています"),

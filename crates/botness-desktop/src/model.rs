@@ -39,6 +39,8 @@ pub struct Model {
     pub live: HashMap<String, String>,
     /// 流れている思考（本文とは分けて持ち、画面では最新の 1 行だけ出す）
     pub live_thinking: HashMap<String, String>,
+    /// 実行中のツールが流している出力（本文とは分け、ツールの行の下に末尾の数行だけ出す）
+    pub live_output: HashMap<String, String>,
     pub status: String,
     /// status を出した時刻（数秒で消す）
     pub status_at: Option<std::time::Instant>,
@@ -113,6 +115,22 @@ pub enum Activity {
     Waiting,
 }
 
+/// 流れてくる文を足し、cap バイトを超えたら前半を捨てて末尾の半分だけ残す
+fn push_tail(s: &mut String, chunk: &str, cap: usize) {
+    s.push_str(chunk);
+    if s.len() > cap {
+        let cut = (s.len() - cap / 2..s.len()).find(|i| s.is_char_boundary(*i)).unwrap_or(0);
+        s.drain(..cut);
+    }
+}
+
+/// 流れている出力の末尾 n 行（空行は数えない）
+pub fn tail_lines(s: &str, n: usize) -> Vec<&str> {
+    let mut v: Vec<&str> = s.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()).rev().take(n).collect();
+    v.reverse();
+    v
+}
+
 pub fn timeline_req(bot: &str) -> TuiToDaemon {
     TuiToDaemon::GetBotTimeline { bot_id: bot.into(), before_seq: None, limit: 300, include_superseded: true }
 }
@@ -134,6 +152,7 @@ impl Model {
             timelines: HashMap::new(),
             live: HashMap::new(),
             live_thinking: HashMap::new(),
+            live_output: HashMap::new(),
             status: String::new(),
             status_at: None,
             dirty: HashSet::new(),
@@ -258,6 +277,10 @@ impl Model {
                         self.live_thinking.remove(&bot_id);
                         self.live_kind.remove(&bot_id);
                     }
+                    // 結果が届いたら、そのツールの流れる出力は役目を終える（次のツールの出力と混ぜない）
+                    if e.role == "tool_result" {
+                        self.live_output.remove(&bot_id);
+                    }
                     self.last_output.insert(bot_id.clone(), std::time::Instant::now());
                     match tl.iter_mut().find(|x| x.seq == e.seq) {
                         Some(x) => {
@@ -288,6 +311,7 @@ impl Model {
                 } else {
                     self.live.remove(&bot_id);
                     self.live_thinking.remove(&bot_id);
+                    self.live_output.remove(&bot_id);
                     self.live_kind.remove(&bot_id);
                     // 作業が終わったら使用量を取り直す
                     if self.running_since.remove(&bot_id).is_some() {
@@ -302,16 +326,10 @@ impl Model {
                 self.last_output.insert(bot_id.clone(), std::time::Instant::now());
                 match kind {
                     botness_protocol::DeltaKind::ToolCall => {}
-                    botness_protocol::DeltaKind::Thinking => {
-                        let t = self.live_thinking.entry(bot_id).or_default();
-                        t.push_str(&chunk);
-                        // 出すのは最新の 1 行だけなので、末尾だけ持つ
-                        if t.len() > 8192 {
-                            let cut = (t.len() - 4096..t.len()).find(|i| t.is_char_boundary(*i)).unwrap_or(0);
-                            t.drain(..cut);
-                        }
-                    }
-                    _ => self.live.entry(bot_id).or_default().push_str(&chunk),
+                    // 思考は最新の 1 行、実行中のツールの出力は設定の行数だけ出すので、どちらも末尾だけ持つ
+                    botness_protocol::DeltaKind::Thinking => push_tail(self.live_thinking.entry(bot_id).or_default(), &chunk, 8192),
+                    botness_protocol::DeltaKind::ToolOutput => push_tail(self.live_output.entry(bot_id).or_default(), &chunk, 64 * 1024),
+                    botness_protocol::DeltaKind::Text => self.live.entry(bot_id).or_default().push_str(&chunk),
                 }
             }
             DaemonToTui::ItemCreated { item } => {
@@ -565,6 +583,13 @@ mod tests {
         m.apply(DaemonToTui::StreamDelta { bot_id: "a".into(), kind: botness_protocol::DeltaKind::Thinking, chunk: "hm".into() });
         assert_eq!(m.rows().last(), Some(&group(&[3, 4], true)), "the live stream joins the running group");
         assert!(m.live.get("a").is_none_or(|l| l.is_empty()), "a live thought is kept apart from the reply text");
+        // 実行中のツールの出力も本文と分けて持ち、結果が届いたら消す
+        m.apply(DaemonToTui::StreamDelta { bot_id: "a".into(), kind: botness_protocol::DeltaKind::ToolOutput, chunk: "line 1\n\nline 2\nline 3\n".into() });
+        assert!(m.live.get("a").is_none_or(|l| l.is_empty()));
+        assert_eq!(tail_lines(&m.live_output["a"], 1), vec!["line 3"]);
+        assert_eq!(tail_lines(&m.live_output["a"], 3), vec!["line 1", "line 2", "line 3"], "blank lines are not counted");
+        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(50, "tool_result", json!({"tool_call_id": "zz", "content": ""}))] });
+        assert!(!m.live_output.contains_key("a"));
         assert_eq!(m.live_thinking.get("a").map(String::as_str), Some("hm"));
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(6, "user", json!({"text": "next"}))] });
         assert_eq!(m.rows()[2..], [group(&[3, 4], false), Row::Entry(6), group(&[], true)], "a user message ends the group; the stream stays last");
