@@ -382,6 +382,7 @@ impl Daemon {
             task_summary: Mutex::new(None),
             nudged: Mutex::new(0),
             opts: RunOpts { condense, ..Default::default() },
+            acp: Default::default(),
         })
     }
 

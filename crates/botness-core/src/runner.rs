@@ -269,7 +269,7 @@ impl ContainerSpec {
     }
 }
 
-fn container_cli() -> String {
+pub fn container_cli() -> String {
     std::env::var("BOTNESS_CONTAINER_RUNTIME").ok().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "docker".into())
 }
 

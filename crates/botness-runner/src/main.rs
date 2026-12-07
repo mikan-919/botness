@@ -59,14 +59,34 @@ fn env_u32(k: &str) -> u32 {
     std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{k} must be set"))
 }
 
-fn main() {
+fn ids_from_env() -> (Ids, u32, u32) {
     let host_uid = env_u32("BOTNESS_HOST_UID");
     let host_gid = env_u32("BOTNESS_HOST_GID");
     // ベンチマーク用の使い捨てコンテナ（BOTNESS_EXEC_ROOT=1）では、タスクが root を前提にするので root で実行する
     let root = std::env::var("BOTNESS_EXEC_ROOT").as_deref() == Ok("1");
     let compat = std::env::var("BOTNESS_COMPAT_UID").as_deref() == Ok("1");
     let exec_uid = if root || compat { 0 } else if host_uid == 10002 { 10003 } else { 10002 };
-    let ids = Ids { host_gid: if root || compat { 0 } else { host_gid }, exec_uid, compat };
+    (Ids { host_gid: if root || compat { 0 } else { host_gid }, exec_uid, compat }, host_uid, host_gid)
+}
+
+fn main() {
+    // `botness-runner exec-as-bot [--read-only] <cwd> <cmd>`: bash と同じ UID・環境に下げてから cmd を exec する。
+    // ホストが `docker exec -i` で ACP エージェントのように標準入出力を使い続けるプロセスを起動するときに使う
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("exec-as-bot") {
+        let read_only = args.get(2).map(String::as_str) == Some("--read-only");
+        let rest = &args[if read_only { 3 } else { 2 }..];
+        let (Some(cwd), Some(cmd)) = (rest.first(), rest.get(1)) else {
+            eprintln!("usage: botness-runner exec-as-bot [--read-only] <cwd> <cmd>");
+            std::process::exit(2);
+        };
+        let (ids, _, _) = ids_from_env();
+        let e = bot_command(cmd, Some(cwd), read_only, vec![], ids).exec();
+        eprintln!("botness-runner: exec: {e}");
+        std::process::exit(127);
+    }
+    let (ids, host_uid, host_gid) = ids_from_env();
+    let (exec_uid, compat) = (ids.exec_uid, ids.compat);
     unsafe { libc::umask(0o002) };
 
     // /workspace は EXEC_UID:HOST_GID 2775。HOME はその下に置く
@@ -272,17 +292,14 @@ fn pump(mut r: impl Read, kind: StreamKind, w: Writer, id: u64, tail: Arc<Mutex<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: bool, env: Vec<(String, String)>, w: Writer, state: Arc<Mutex<State>>, ids: Ids) {
+/// Bot のコマンド（bash -c）を、Bot の UID・環境で動くように組み立てる。read_only なら RO_ID で動かす
+fn bot_command(cmd: &str, cwd: Option<&str>, read_only: bool, env: Vec<(String, String)>, ids: Ids) -> Command {
     let (uid, gid, umask) = if read_only { (RO_ID, RO_ID, 0o022) } else { (ids.exec_uid, ids.host_gid, 0o002) };
     let shell = if Path::new("/bin/bash").exists() { "/bin/bash" } else { "/bin/sh" };
     let mut c = Command::new(shell);
     c.arg("-c")
-        .arg(&cmd)
-        .current_dir(cwd.as_deref().unwrap_or(WORKSPACE))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .arg(cmd)
+        .current_dir(cwd.unwrap_or(WORKSPACE))
         .env_remove("BOTNESS_HOST_UID")
         .env_remove("BOTNESS_HOST_GID")
         .env_remove("BOTNESS_EXEC_ROOT")
@@ -297,10 +314,8 @@ fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: b
     let compat = ids.compat;
     unsafe {
         c.pre_exec(move || {
-            // 新しいプロセスグループにしてタイムアウト時にまとめて kill する
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+            // 新しいプロセスグループにしてタイムアウト時にまとめて kill する（exec-as-bot ではすでに先頭のことがあるので失敗は無視）
+            let _ = libc::setsid();
             if !compat {
                 if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
                     return Err(std::io::Error::last_os_error());
@@ -317,6 +332,13 @@ fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: b
             Ok(())
         });
     }
+    c
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: bool, env: Vec<(String, String)>, w: Writer, state: Arc<Mutex<State>>, ids: Ids) {
+    let mut c = bot_command(&cmd, cwd.as_deref(), read_only, env, ids);
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match c.spawn() {
         Ok(ch) => ch,
         Err(e) => {

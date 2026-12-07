@@ -281,6 +281,7 @@ async fn run_one(o: &Opts, tracer: Option<Arc<Tracer>>) -> Result<(i32, String, 
                 edit_mode: if o.old_string { EditMode::OldString } else { EditMode::Anchor },
                 condense: !o.no_condense,
             },
+            acp: Default::default(),
         };
         let engine = Engine {
             home: home.clone(),

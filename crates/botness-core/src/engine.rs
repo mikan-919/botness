@@ -41,6 +41,8 @@ pub struct BotRt {
     pub nudged: Mutex<usize>,
     /// A/B 比較用の切り替え
     pub opts: RunOpts,
+    /// harness = "acp:..." のときの、コンテナ内の ACP エージェントとの接続（wake をまたいで会話を続ける）
+    pub acp: tokio::sync::Mutex<Option<crate::acp::Conn>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,7 +219,10 @@ impl Engine {
         self.store.with(|db| db.set_active_mode(&id, Some(mode.as_str())))?;
         self.set_status(&id, BotStatus::Running)?;
         let mut stats: Option<TurnStats> = None;
-        let r = self.wake_inner(bot, mode, on_wait, cancel, &mut stats).await;
+        let r = match crate::acp::harness_agent(&bot.cfg.harness) {
+            Some(cmd) => self.wake_acp(bot, &cmd, mode, on_wait, cancel).await,
+            None => self.wake_inner(bot, mode, on_wait, cancel, &mut stats).await,
+        };
         if let (Some(t), Some(s)) = (&self.tracer, stats.take()) {
             t.write(&id, mode, s);
         }
@@ -238,6 +243,143 @@ impl Engine {
         }
         self.set_status(&id, status)?;
         r
+    }
+
+    /// harness = "acp:..." の wake: まだ答えていない user メッセージをまとめてコンテナ内の ACP エージェントに渡し、
+    /// 返答をタイムラインに残す。エージェントの許可要求は承認の項目にして、人が答えるまでここで待つ。
+    /// ponytail: エージェントのツール呼び出しはタイムラインに記録せず、流れる出力でだけ見せる。
+    /// botnessd を再起動するとエージェントの会話は途切れ、次の wake で新しいセッションから始まる
+    async fn wake_acp(&self, bot: &BotRt, cmd: &str, mode: Mode, on_wait: OnWait, cancel: &CancellationToken) -> Result<WakeEnd> {
+        let id = bot.cfg.bot_id.as_str();
+        let entries = self.store.with(|db| db.entries(id))?;
+        if !needs_llm(&entries) {
+            let text = entries.iter().rev().find(|e| e.role == "assistant").and_then(|e| e.payload["text"].as_str()).unwrap_or("");
+            return Ok(WakeEnd::Done(text.to_string()));
+        }
+        let after = entries.iter().rposition(|e| e.role == "assistant").map_or(0, |i| i + 1);
+        let unanswered: Vec<&Entry> = entries[after..].iter().filter(|e| e.role == "user").collect();
+        let turn = unanswered.last().map_or(0, |e| e.turn);
+        let mut prompt = unanswered.iter().filter_map(|e| e.payload["text"].as_str()).collect::<Vec<_>>().join("\n\n");
+        let read_only = mode != Mode::Normal;
+        let secrets = self.home.secrets(id);
+        let mut guard = bot.acp.lock().await;
+        // 読取専用かどうかが変わったとき（plan モードの切り替え）や、エージェントが終わっていたときは起動し直す
+        if guard.as_mut().is_some_and(|c| c.read_only != read_only || !c.alive()) {
+            *guard = None;
+        }
+        if guard.is_none() {
+            let container = self.home.container_name(bot.cfg.container.as_deref().unwrap_or(id));
+            *guard = Some(crate::acp::Conn::start(&container, cmd, &self.home.focus(id), read_only, &secrets).await?);
+        }
+        let conn = guard.as_mut().unwrap();
+        // 新しいセッションの最初には、人の決めた規則・役割・記憶を前置きする（エージェントは botness のシステムプロンプトを持たない）
+        if !conn.primed {
+            let dir = self.home.bot_dir(id);
+            let mut pre = format!("[botness] You are the bot `{id}` ({}), running in a container. Your files are under /workspace.", bot.cfg.name);
+            for (title, file) in [("AGENTS.md (rules from the human)", "AGENTS.md"), ("SOUL.md (your role)", "SOUL.md"), ("MEMORY.md (your notes)", "MEMORY.md")] {
+                let body = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
+                if !body.trim().is_empty() {
+                    pre.push_str(&format!("\n\n# {title}\n{}", body.trim()));
+                }
+            }
+            prompt = format!("{pre}\n\n---\n\n{prompt}");
+            conn.primed = true;
+        }
+        let session = conn.session.clone();
+        let req = conn.request("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]})).await?;
+        let host = self.host.clone();
+        let delta = |kind, chunk: &str| host.event(DaemonToTui::StreamDelta { bot_id: id.into(), kind, chunk: tools::redact(chunk, &secrets) });
+        let mut text = String::new();
+        let mut cancel_sent = false;
+        let stop = loop {
+            let m = tokio::select! {
+                m = conn.next() => m?,
+                _ = cancel.cancelled(), if !cancel_sent => {
+                    cancel_sent = true;
+                    conn.send(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}})).await?;
+                    continue;
+                }
+            };
+            let method = m["method"].as_str();
+            if method.is_none() && m["id"] == json!(req) {
+                if let Some(e) = m.get("error") {
+                    bail!("ACP session/prompt: {e}");
+                }
+                break m["result"]["stopReason"].as_str().unwrap_or("end_turn").to_string();
+            }
+            match method {
+                Some("session/update") => {
+                    let u = &m["params"]["update"];
+                    match u["sessionUpdate"].as_str() {
+                        Some("agent_message_chunk") => {
+                            if let Some(t) = u["content"]["text"].as_str() {
+                                text.push_str(t);
+                                delta(botness_protocol::DeltaKind::Text, t);
+                            }
+                        }
+                        Some("agent_thought_chunk") => {
+                            if let Some(t) = u["content"]["text"].as_str() {
+                                delta(botness_protocol::DeltaKind::Thinking, t);
+                            }
+                        }
+                        Some("tool_call") => delta(botness_protocol::DeltaKind::ToolCall, &format!("{}\n", u["title"].as_str().unwrap_or("tool"))),
+                        _ => {}
+                    }
+                }
+                Some("session/request_permission") => {
+                    let p = &m["params"];
+                    let allow = match on_wait {
+                        OnWait::AutoApprove => true,
+                        OnWait::Deny | OnWait::Fail => false,
+                        OnWait::Block => self.acp_permission(bot, p, cancel).await?,
+                    };
+                    let outcome = match crate::acp::pick_option(p, allow) {
+                        Some(o) if !cancel.is_cancelled() => json!({"outcome": "selected", "optionId": o}),
+                        _ => json!({"outcome": "cancelled"}),
+                    };
+                    conn.respond(&m["id"], json!({"outcome": outcome})).await?;
+                }
+                // ファイルや端末の操作は申告していないので、来ても断る
+                Some(_) if m.get("id").is_some() => conn.reject(&m["id"]).await?,
+                _ => {}
+            }
+        };
+        drop(guard);
+        if stop == "cancelled" || cancel.is_cancelled() {
+            return Ok(WakeEnd::Cancelled);
+        }
+        let text = tools::redact(text.trim(), &secrets);
+        let shown = if text.is_empty() { format!("[the agent stopped: {stop}]") } else { text.clone() };
+        self.insert(id, &NewEntry::new(turn, "assistant", json!({"text": shown, "tool_calls": [], "harness": bot.cfg.harness})))?;
+        // ACP エージェントは finish_task を持たないので、返答を shared task の要約にする（BLOCKED: で始まれば失敗）
+        if bot.shared_task.lock().unwrap().is_some() && stop == "end_turn" {
+            *bot.task_summary.lock().unwrap() = Some(shown.clone());
+        }
+        Ok(WakeEnd::Done(shown))
+    }
+
+    /// ACP エージェントの許可要求を承認の項目にして、人が答えるまで待つ。通せば true
+    async fn acp_permission(&self, bot: &BotRt, params: &Value, cancel: &CancellationToken) -> Result<bool> {
+        let id = bot.cfg.bot_id.as_str();
+        let call = crate::acp::permission_tool_call(params);
+        let title = call["title"].as_str().or(params["title"].as_str()).unwrap_or("agent action").to_string();
+        let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
+        let item = self.store.with(|db| db.create_item(id, "approval", true, &title, &json!({"tool_name": "acp", "args": call}), None, None, task.as_deref()))?;
+        self.emit(DaemonToTui::ItemCreated { item: item.summary() });
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = cancel.cancelled() => {
+                    let _ = self.store.with(|db| db.resolve_item(&item.item_id, "dismissed", None));
+                    return Ok(false);
+                }
+            }
+            match self.store.with(|db| db.item(&item.item_id))? {
+                Some(i) if i.status == "open" => continue,
+                Some(i) => return Ok(i.status == "approved"),
+                None => return Ok(false),
+            }
+        }
     }
 
     async fn wake_inner(&self, bot: &BotRt, mode: Mode, on_wait: OnWait, cancel: &CancellationToken, stats: &mut Option<TurnStats>) -> Result<WakeEnd> {
@@ -1094,6 +1236,7 @@ mod tests {
             idle_stop_minutes: None,
             mounts: vec![],
             allow_root: true,
+            harness: "builtin".into(),
             approval: Approval::default(),
         };
         let rt = BotRt {
@@ -1109,6 +1252,7 @@ mod tests {
             task_summary: Mutex::new(None),
             nudged: Mutex::new(0),
             opts: RunOpts::default(),
+            acp: Default::default(),
         };
         let engine = Engine { home, store, host: Arc::new(TestHost), tracer: None };
         (dir, engine, rt, max_inflight)

@@ -454,6 +454,8 @@ pub struct BotToml {
     /// コンテナに足すバインドマウント（docker -v の形式、例 "~/.gitconfig:/etc/gitconfig:ro"）。コンテナを作り直すと効く
     #[serde(default)]
     pub mounts: Vec<String>,
+    /// 省略時 "builtin"。"acp:claude" / "acp:codex" / "acp:gemini" か "acp:<コマンド>" でコンテナ内の ACP エージェントに任せる
+    pub harness: Option<String>,
     #[serde(default)]
     pub approval: Approval,
 }
@@ -484,6 +486,8 @@ pub struct BotConfig {
     /// アイドル自動休止（分）。None または Some(0) なら無効
     pub idle_stop_minutes: Option<u64>,
     pub mounts: Vec<String>,
+    /// Bot を動かす仕組み: "builtin"（botness 自前のループ）か "acp:<agent>"（コンテナ内の ACP エージェント）
+    pub harness: String,
     /// bash の root（apt など）を使えるか。[policy] forbid_root で false
     pub allow_root: bool,
     pub approval: Approval,
@@ -567,6 +571,10 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         None => if bot.unattended == Some(true) { "auto".into() } else { "ask".into() },
     };
     let idle_stop_minutes = bot.idle_stop_minutes.filter(|&m| m > 0);
+    let harness = bot.harness.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "builtin".into());
+    if harness != "builtin" && crate::acp::harness_agent(&harness).is_none() {
+        return Err(format!("unknown harness `{harness}` (expected builtin or acp:<agent>, e.g. acp:claude)"));
+    }
     let network = match (p.forbid_network, bot.network) {
         (true, Some(n)) if n != "none" => return Err(format!("network `{n}` is forbidden by [policy] forbid_network in config.toml")),
         (true, _) => Some("none".into()),
@@ -657,6 +665,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         permission_mode,
         idle_stop_minutes,
         mounts: bot.mounts,
+        harness,
         allow_root: !p.forbid_root,
         approval,
     })

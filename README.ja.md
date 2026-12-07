@@ -2,7 +2,7 @@
 
 # botness
 
-botness は、自分のマシンで動かす Bot 型のエージェントハーネス（LLM にツールを使わせて作業させる実行環境）です。チャットのような使い捨てのセッションを持たず、Bot ごとに 1 本の長く続くタイムラインと、専用の永続 Docker コンテナを割り当てます。ホスト側の常駐プロセス `botnessd` が LLM 呼び出し、状態の保存、MCP（Model Context Protocol、外部ツールを LLM に提供するための共通プロトコル）サーバーの実行を受け持ち、コンテナ内ではコマンド実行とファイル操作だけを行います。API キーなどの秘密情報はコンテナへ渡しません。
+botness は、自分のマシンで Bot 型のエージェントを常駐させ、協調させるための実行基盤です。Bot の中身は、botness 自前のハーネス（LLM にツールを使わせて作業させる仕組み）か、ACP（Agent Client Protocol、エディタなどとコーディングエージェントをつなぐ規約）に対応した Claude Code・Codex などのエージェントから選べます。チャットのような使い捨てのセッションを持たず、Bot ごとに 1 本の長く続くタイムラインと、専用の永続 Docker コンテナを割り当てます。ホスト側の常駐プロセス `botnessd` が LLM 呼び出し、状態の保存、MCP（Model Context Protocol、外部ツールを LLM に提供するための共通プロトコル）サーバーの実行を受け持ち、コンテナ内ではコマンド実行とファイル操作だけを行います。API キーなどの秘密情報はコンテナへ渡しません。
 
 設計の全体は [docs/design-spec-v4.md](docs/design-spec-v4.md) にあります。この README は、その実装の使い方を説明します。
 
@@ -29,6 +29,7 @@ SHARED TASKS
 - [botness ctl](#botness-ctl)
 - [設定](#設定)
 - [ツール](#ツール)
+- [ACP エージェントで動かす（harness）](#acp-エージェントで動かすharness)
 - [Bot 間の協調](#bot-間の協調)
 - [コンテキストの管理](#コンテキストの管理)
 - [承認と人間への質問](#承認と人間への質問)
@@ -461,6 +462,7 @@ memory_limit = "2g"              # 省略可。コンテナのメモリ上限（
 cpus = 2.0                       # 省略可。コンテナの CPU 上限（--cpus）
 pids_limit = 256                 # 省略可。コンテナのプロセス数上限（--pids-limit）
 network = "none"                 # 省略可。コンテナのネットワーク（"none" や "bridge"。"host" は不可）
+harness = "builtin"              # 省略可（既定 "builtin"）。"acp:claude" / "acp:codex" / "acp:gemini" / "acp:<コマンド>" でコンテナ内の ACP エージェントに任せる
 mounts = ["~/.gitconfig:/etc/gitconfig:ro"]  # 省略可。追加のバインドマウント（docker -v の形式、先頭の ~/ はホーム）。コンテナを作り直すと効く
 
 [approval]
@@ -580,6 +582,17 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 | `mcp__*` | ホスト | `mcp_default` | MCP ツール |
 
 `permission_mode = "plan"`、`look_around` と `memory_upkeep` のルーチン、読取専用のサブエージェントでは、MCP ツールを公開せず、`bash` をカーネルで書込禁止（UID `10004:10004`）にした状態で実行します。`plan` モードでは書込系の `subagent` や `worktree` 作成も拒否します。
+
+## ACP エージェントで動かす（harness）
+
+`bot.toml` に `harness = "acp:claude"` と書くと、その Bot は botness 自前のループの代わりに、コンテナ内で ACP 対応のエージェントを動かします。別名は `acp:claude`（`npx -y @agentclientprotocol/claude-agent-acp`）、`acp:codex`（`npx -y @agentclientprotocol/codex-acp`）、`acp:gemini`（`gemini --experimental-acp`）で、それ以外は `acp:` の後ろをコマンドとしてそのまま実行します。コンテナ、タイムライン、受信箱、shared task、ワーカーグループ、自己修復はそのまま使えます。
+
+- エージェントは `docker exec -i` で常駐させ、`botness-runner exec-as-bot` を通して bash と同じ UID で起動します。plan モードでは UID 10004 の読取専用で起動し直します。この起動方法を使うので、既存の Bot はコンテナを作り直してから使います。
+- エージェントの許可要求は承認の項目になり、`auto` モードでは自動で通します。
+- 新しいセッションの最初の指示に、`AGENTS.md`・`SOUL.md`・`MEMORY.md` を前置きします。
+- エージェントの認証はコンテナ内で行います。Bot の秘密（`request_secret` や `secrets.env`）は環境変数としてエージェントに渡るので、`ANTHROPIC_API_KEY` などを置くか、端末から `claude` などでログインします。この場合、キーはコンテナ内のプロセスから読めます。
+- エージェントは `finish_task` や `mention` などの botness のツールを持ちません。shared task は、返答で終わると done（`BLOCKED:` で始まれば failed）になります。
+- エージェントのツール呼び出しは、流れる出力にだけ出し、タイムラインには最後の返答だけを残します。`botnessd` を再起動したり設定を読み直したりすると、エージェントとの会話は新しいセッションからになります。
 
 ## Bot 間の協調
 

@@ -2,7 +2,7 @@
 
 # botness
 
-**Native Rust + GPUI harness for long-lived, container-isolated coding bots.**
+**Native Rust + GPUI runtime for long-lived, container-isolated coding bots.**
 
 No disposable chat sessions. Every bot gets a persistent Docker container, a durable SQLite timeline, host-side secret isolation, and a native desktop + mobile approval loop.
 
