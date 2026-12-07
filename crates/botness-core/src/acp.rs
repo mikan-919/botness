@@ -172,6 +172,50 @@ pub fn permission_tool_call(params: &Value) -> &Value {
     }
 }
 
+/// ACP の tool_call / tool_call_update を、タイムラインに残すツール呼び出し（builtin と同じ name / arguments の形）にする。
+/// 種類が分かるものは botness のツール名に寄せ、画面で「実行」「読み込み」などと出るようにする
+pub fn as_timeline_call(u: &Value) -> Value {
+    let raw = u.get("rawInput").cloned().unwrap_or(json!({}));
+    let path = u["locations"][0]["path"].as_str().or(raw["file_path"].as_str()).or(raw["path"].as_str()).map(String::from);
+    let title = u["title"].as_str().unwrap_or("tool").to_string();
+    // ブリッジ経由の botness のツールは mcp__botness__<name> で届く
+    let bridged = title.strip_prefix("mcp__botness__").filter(|n| BRIDGED_TOOLS.contains(n));
+    let (name, args) = match (bridged, u["kind"].as_str()) {
+        (Some(n), _) => (n.to_string(), raw),
+        (None, Some("execute")) => ("bash".to_string(), json!({"cmd": raw["command"].as_str().unwrap_or(&title)})),
+        (None, Some("read")) if path.is_some() => ("fs_read".to_string(), json!({"path": path})),
+        (None, Some("edit")) if path.is_some() => ("fs_edit".to_string(), json!({"path": path})),
+        _ => (title, raw),
+    };
+    json!({"id": u["toolCallId"].as_str().unwrap_or(""), "name": name, "arguments": args})
+}
+
+/// ツール呼び出しの結果の文（content の文と差分、無ければ rawOutput）
+pub fn tool_output(u: &Value) -> String {
+    let mut out = String::new();
+    for c in u["content"].as_array().into_iter().flatten() {
+        match c["type"].as_str() {
+            Some("content") => out.push_str(c["content"]["text"].as_str().unwrap_or("")),
+            Some("diff") => out.push_str(&format!("edited {}", c["path"].as_str().unwrap_or(""))),
+            _ => {}
+        }
+        out.push('\n');
+    }
+    if out.trim().is_empty() {
+        out = match &u["rawOutput"] {
+            Value::Null => String::new(),
+            Value::String(s) => s.clone(),
+            v => v.to_string(),
+        };
+    }
+    let out = out.trim().to_string();
+    // 巨大な出力でタイムラインが重くならないように切る
+    match out.char_indices().nth(8000) {
+        Some((i, _)) => format!("{}\n… (cut)", &out[..i]),
+        None => out,
+    }
+}
+
 /// MCP ブリッジで ACP エージェントに見せる botness のツール（Bot 間の協調と記憶）
 pub const BRIDGED_TOOLS: [&str; 8] = ["create_shared_task", "mention", "finish_task", "publish_fact", "publish_correction", "expand", "read_memory", "update_memory"];
 
@@ -264,5 +308,22 @@ mod tests {
         let newer = json!({"subject": {"type": "tool_call", "toolCall": {"title": "Edit"}}, "options": []});
         assert_eq!(permission_tool_call(&newer)["title"], "Edit");
         assert_eq!(pick_option(&newer, true), None);
+    }
+
+    #[test]
+    fn acp_tool_calls_become_timeline_calls() {
+        let run = json!({"toolCallId": "t1", "title": "Run tests", "kind": "execute", "rawInput": {"command": "npm test"}, "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "ok 3 passed"}}]});
+        assert_eq!(as_timeline_call(&run), json!({"id": "t1", "name": "bash", "arguments": {"cmd": "npm test"}}));
+        assert_eq!(tool_output(&run), "ok 3 passed");
+        let bridged = json!({"toolCallId": "t2", "title": "mcp__botness__create_shared_task", "rawInput": {"target_bot": "arcade", "scope": "game: x", "prompt": "p"}});
+        assert_eq!(as_timeline_call(&bridged)["name"], "create_shared_task");
+        assert_eq!(as_timeline_call(&bridged)["arguments"]["target_bot"], "arcade");
+        let edit = json!({"toolCallId": "t3", "title": "Edit", "kind": "edit", "locations": [{"path": "/workspace/a.js"}], "content": [{"type": "diff", "path": "/workspace/a.js", "newText": "x"}]});
+        assert_eq!(as_timeline_call(&edit)["name"], "fs_edit");
+        assert_eq!(tool_output(&edit), "edited /workspace/a.js");
+        let other = json!({"toolCallId": "t4", "title": "WebFetch", "rawInput": {"url": "u"}, "rawOutput": {"status": 200}});
+        assert_eq!(as_timeline_call(&other)["name"], "WebFetch");
+        assert_eq!(tool_output(&other), r#"{"status":200}"#);
     }
 }

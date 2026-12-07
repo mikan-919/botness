@@ -298,6 +298,10 @@ impl Engine {
         let host = self.host.clone();
         let delta = |kind, chunk: &str| host.event(DaemonToTui::StreamDelta { bot_id: id.into(), kind, chunk: tools::redact(chunk, &secrets) });
         let mut text = String::new();
+        // 前のツール呼び出しを記録してから届いた発言（次に記録する呼び出しの前置きにする）
+        let mut since = String::new();
+        // 終わっていないツール呼び出し（toolCallId と、届いた更新を重ねたもの）
+        let mut open_calls: Vec<(String, Value)> = vec![];
         let mut cancel_sent = false;
         let stop = loop {
             let m = tokio::select! {
@@ -322,6 +326,7 @@ impl Engine {
                         Some("agent_message_chunk") => {
                             if let Some(t) = u["content"]["text"].as_str() {
                                 text.push_str(t);
+                                since.push_str(t);
                                 delta(botness_protocol::DeltaKind::Text, t);
                             }
                         }
@@ -330,7 +335,30 @@ impl Engine {
                                 delta(botness_protocol::DeltaKind::Thinking, t);
                             }
                         }
-                        Some("tool_call") => delta(botness_protocol::DeltaKind::ToolCall, &format!("{}\n", u["title"].as_str().unwrap_or("tool"))),
+                        // ツール呼び出しは、終わった（completed / failed）ときに呼び出しと結果の組でタイムラインに残す。
+                        // 途中で daemon が止まっても、答えの無い呼び出しが残って builtin のループに拾われることがない
+                        Some(kind @ ("tool_call" | "tool_call_update")) => {
+                            let cid = u["toolCallId"].as_str().unwrap_or("").to_string();
+                            if kind == "tool_call" {
+                                delta(botness_protocol::DeltaKind::ToolCall, &format!("{}\n", u["title"].as_str().unwrap_or("tool")));
+                            }
+                            let pos = match open_calls.iter().position(|(c, _)| *c == cid) {
+                                Some(p) => p,
+                                None => {
+                                    open_calls.push((cid, json!({})));
+                                    open_calls.len() - 1
+                                }
+                            };
+                            if let (Some(acc), Some(fields)) = (open_calls[pos].1.as_object_mut(), u.as_object()) {
+                                for (k, v) in fields {
+                                    acc.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if matches!(open_calls[pos].1["status"].as_str(), Some("completed" | "failed")) {
+                                let (_, merged) = open_calls.remove(pos);
+                                self.acp_record(bot, turn, &std::mem::take(&mut since), &merged, &secrets)?;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -353,11 +381,24 @@ impl Engine {
             }
         };
         drop(guard);
+        // 終わりを知らせてこなかった呼び出しも、答えの無いまま残さない（最後の返答は前置きにしない）
+        for (_, mut merged) in open_calls {
+            merged["rawOutput"] = json!("(the agent did not report a result)");
+            self.acp_record(bot, turn, "", &merged, &secrets)?;
+        }
         if stop == "cancelled" || cancel.is_cancelled() {
             return Ok(WakeEnd::Cancelled);
         }
+        // 最後の返答は、最後のツール呼び出しのあとの発言（それより前の発言は呼び出しの前置きとして残っている）
+        let last = tools::redact(since.trim(), &secrets);
         let text = tools::redact(text.trim(), &secrets);
-        let shown = if text.is_empty() { format!("[the agent stopped: {stop}]") } else { text.clone() };
+        let shown = if !last.is_empty() {
+            last
+        } else if text.is_empty() {
+            format!("[the agent stopped: {stop}]")
+        } else {
+            text.clone()
+        };
         self.insert(id, &NewEntry::new(turn, "assistant", json!({"text": shown, "tool_calls": [], "harness": bot.cfg.harness})))?;
         // ACP エージェントは finish_task を持たないので、返答を shared task の要約にする（BLOCKED: で始まれば失敗）
         // finish_task（MCP ブリッジ経由）で要約が入っていれば、そちらを使う
@@ -365,6 +406,20 @@ impl Engine {
             bot.task_summary.lock().unwrap().get_or_insert_with(|| shown.clone());
         }
         Ok(WakeEnd::Done(shown))
+    }
+
+    /// ACP エージェントの終わったツール呼び出し 1 つを、builtin と同じ assistant（呼び出し）と tool_result の組で残す
+    fn acp_record(&self, bot: &BotRt, turn: u64, before: &str, update: &Value, secrets: &[(String, String)]) -> Result<()> {
+        let id = bot.cfg.bot_id.as_str();
+        let call = crate::acp::as_timeline_call(update);
+        let call_id = call["id"].clone();
+        let name = call["name"].clone();
+        let text = tools::redact(before.trim(), secrets);
+        self.insert(id, &NewEntry::new(turn, "assistant", json!({"text": text, "tool_calls": [call], "harness": bot.cfg.harness})))?;
+        let content = tools::redact(&crate::acp::tool_output(update), secrets);
+        let failed = update["status"] == "failed";
+        self.insert(id, &NewEntry::new(turn, "tool_result", json!({"tool_call_id": call_id, "name": name, "content": content, "is_error": failed})))?;
+        Ok(())
     }
 
     /// ACP エージェントの許可要求を承認の項目にして、人が答えるまで待つ。通せば true
