@@ -185,6 +185,10 @@ impl Model {
     /// 選択中の Bot の行。ツールの結果は呼び出し側の行にまとめ、要約済みのエントリは出さない
     pub fn rows(&self) -> Vec<Row> {
         let Some(id) = self.selected.as_deref() else { return vec![] };
+        self.rows_for(id)
+    }
+
+    pub fn rows_for(&self, id: &str) -> Vec<Row> {
         let mut rows: Vec<Row> = vec![];
         let shown = self
             .timelines

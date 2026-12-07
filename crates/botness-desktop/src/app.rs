@@ -117,6 +117,7 @@ const TERM_SCROLLBACK: usize = 2000;
 enum Drag {
     Panel,
     Term,
+    Split,
 }
 
 /// 判断の帯やレビューで、入力欄に何を書いているか
@@ -222,6 +223,11 @@ pub struct BotnessApp {
     model_picker_toml: Option<(String, String)>,
     /// Orca 風の 2 Bot 同時表示スプリットペイン
     split_bot: Option<String>,
+    split_list: ListState,
+    split_rows: Vec<Row>,
+    split_prompt: Entity<InputState>,
+    split_ratio: f32,
+    split_placeholder_for: Option<String>,
     /// `/` スラッシュコマンド補完候補と選択位置
     slash: Vec<slash::SlashCmd>,
     slash_sel: usize,
@@ -352,7 +358,13 @@ impl BotnessApp {
         theme::init();
         let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this line… (Enter to add)"));
         let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID (Enter to switch)…"));
+        let split_prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder("Message split bot…"));
         let subs = vec![
+            cx.subscribe_in(&split_prompt, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary } = ev {
+                    this.send_split_prompt(*secondary, window, cx);
+                }
+            }),
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.commit_diff_comment(false, window, cx);
@@ -488,6 +500,11 @@ impl BotnessApp {
             model_picker_input,
             model_picker_toml: None,
             split_bot: None,
+            split_list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
+            split_rows: vec![],
+            split_prompt,
+            split_ratio: 0.5,
+            split_placeholder_for: None,
             slash: vec![],
             slash_sel: 0,
             task_preview: None,
@@ -687,27 +704,38 @@ impl BotnessApp {
     fn sync_rows(&mut self) {
         let new = self.model.rows();
         let touched = std::mem::take(&mut self.model.touched);
+        Self::sync_list(&mut self.rows, &mut self.list, new, touched);
+        if let Some(split_id) = self.split_bot.clone() {
+            let snew = self.model.rows_for(&split_id);
+            Self::sync_list(&mut self.split_rows, &mut self.split_list, snew, touched);
+        } else if !self.split_rows.is_empty() {
+            self.split_rows.clear();
+            self.split_list.reset(0);
+        }
+    }
+
+    fn sync_list(rows: &mut Vec<Row>, list: &mut ListState, new: Vec<Row>, touched: bool) {
         let live = |rows: &[Row]| matches!(rows.last(), Some(Row::Group { live: true, .. }));
-        if new == self.rows {
+        if new == *rows {
             let n = new.len();
             if touched {
-                self.list.splice(0..n, n);
+                list.splice(0..n, n);
             } else if live(&new) {
                 // ストリーム出力が伸びた最後の行だけ測り直す
-                self.list.splice(n - 1..n, 1);
+                list.splice(n - 1..n, 1);
             }
             return;
         }
-        let old = std::mem::replace(&mut self.rows, new);
-        let keep = old.iter().zip(&self.rows).take_while(|(a, b)| a == b).count();
+        let old = std::mem::replace(rows, new);
+        let keep = old.iter().zip(rows.iter()).take_while(|(a, b)| a == b).count();
         if keep == 0 {
-            self.list.reset(self.rows.len());
+            list.reset(rows.len());
         } else if touched {
             // 既存の行の中身も変わった（ツールの結果が届いた）ので全体を測り直す
-            self.list.splice(0..old.len(), self.rows.len());
+            list.splice(0..old.len(), rows.len());
         } else {
             // 末尾のまとまりに手順が増えた、または行が足された
-            self.list.splice(keep..old.len(), self.rows.len() - keep);
+            list.splice(keep..old.len(), rows.len() - keep);
         }
     }
 
@@ -1052,14 +1080,34 @@ impl BotnessApp {
         cx.notify();
     }
 
-    /// Orca 風の 2 Bot 同時表示スプリットペインを切り替える
+    /// Orca 風の 2 Bot 同時表示スプリットペインを切り替える（開くときは Workspace カードを自動収納）
     fn toggle_split_bot(&mut self, id: String, cx: &mut Context<Self>) {
         if self.split_bot.as_deref() == Some(id.as_str()) || self.model.selected.as_deref() == Some(id.as_str()) {
             self.split_bot = None;
         } else {
             self.split_bot = Some(id.clone());
+            self.ws_open = false;
             self.send(TuiToDaemon::GetBotTimeline { bot_id: id, before_seq: None, limit: 100, include_superseded: false });
         }
+        self.sync_rows();
+        cx.notify();
+    }
+
+    /// 右側スプリットペインの入力欄から、その Bot へ直接メッセージを送る（Ctrl+Enter で割り込み）
+    fn send_split_prompt(&mut self, interrupt: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split_prompt.update(cx, |s, cx| s.marked_text_range(window, cx).is_some()) {
+            return;
+        }
+        let Some(bot_id) = self.split_bot.clone() else { return };
+        let text = self.split_prompt.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if interrupt {
+            self.send(TuiToDaemon::CancelBot { bot_id: bot_id.clone() });
+        }
+        self.send(TuiToDaemon::SendPrompt { bot_id, request_id: request_id(), content: text });
+        self.split_prompt.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
@@ -1729,9 +1777,11 @@ impl Render for BotnessApp {
                 // 会話の列はカードの左端から 32 離して避ける。差分は画面の右端に付けた欄（タブ付き、左の境目で幅を変える）に出す
                 let view = window.viewport_size();
                 let wide = f32::from(view.width) >= WS_MIN_WINDOW;
+                let has_split = self.split_bot.as_ref().is_some_and(|s| sel.as_ref() != Some(s));
                 let ws_closing = self.ws_closed_at.filter(|at| !self.ws_open && at.elapsed() < MORPH);
-                let card_shown = sel.is_some() && wide && (self.ws_open || ws_closing.is_some());
-                let avoid = if sel.is_some() && wide && self.ws_open { DETAILS_W + DETAILS_GAP + DETAILS_CLEARANCE } else { 0. };
+                // 2 Bot 分割中は Workspace カードを自動収納して会話が重ならないようにする
+                let card_shown = !has_split && sel.is_some() && wide && (self.ws_open || ws_closing.is_some());
+                let avoid = if !has_split && sel.is_some() && wide && self.ws_open { DETAILS_W + DETAILS_GAP + DETAILS_CLEARANCE } else { 0. };
                 let term_h = if self.term.is_some() { self.term_height } else { 0. };
                 let card = sel.clone().filter(|_| card_shown).map(|bot| {
                     let top = SIDE_TOP + DETAILS_GAP;
@@ -1827,12 +1877,33 @@ impl Render for BotnessApp {
                 });
                 side_w = if side.is_some() { panel_w } else { 0. };
                 let split_pane = self.render_split_pane(window, cx);
-                h_flex()
-                    .size_full()
-                    .child(div().flex_1().min_w_0().h_full().child(convo))
-                    .children(split_pane)
-                    .children(side)
-                    .into_any_element()
+                let main_area = if let Some(sp) = split_pane {
+                    let avail = (f32::from(view.width) - 232. - side_w).max(400.);
+                    let left_w = (avail * self.split_ratio).clamp(260., (avail - 260.).max(260.));
+                    let split_handle = div()
+                        .id("split-resize")
+                        .w(px(5.))
+                        .h_full()
+                        .flex_none()
+                        .cursor_col_resize()
+                        .bg(c(pal::LINE))
+                        .hover(|s| s.bg(c(pal::AMBER).opacity(0.6)))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            this.drag = Some(Drag::Split);
+                            cx.stop_propagation();
+                        }));
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(div().w(px(left_w)).flex_none().min_w_0().h_full().child(convo))
+                        .child(split_handle)
+                        .child(div().flex_1().min_w_0().h_full().child(sp))
+                        .into_any_element()
+                } else {
+                    div().flex_1().min_w_0().h_full().child(convo).into_any_element()
+                };
+                h_flex().size_full().child(main_area).children(side).into_any_element()
             }
         };
         // 画面を切り替えたら、新しい中身を浮かび上がらせる
@@ -1884,6 +1955,12 @@ impl Render for BotnessApp {
                 match drag {
                     Drag::Panel => this.ws_width = (f32::from(view.width) - f32::from(ev.position.x)).clamp(320., 960.),
                     Drag::Term => this.term_height = (f32::from(view.height) - f32::from(ev.position.y)).clamp(120., f32::from(view.height) * 0.7),
+                    Drag::Split => {
+                        let sw = if this.diff_pane.is_some() { this.ws_width } else { 0. };
+                        let avail = (f32::from(view.width) - 232. - sw).max(400.);
+                        let x = f32::from(ev.position.x) - 232.;
+                        this.split_ratio = (x / avail).clamp(0.25, 0.75);
+                    }
                 }
                 cx.notify();
             }))

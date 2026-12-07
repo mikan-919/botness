@@ -254,68 +254,107 @@ impl BotnessApp {
         )
     }
 
-    /// Orca 式の 2 Bot 同時監視スプリットペイン
-    pub(super) fn render_split_pane(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// 右側スプリットペインの 1 行を描画する（左ペインと全く同じ render_entry / render_group を再利用）
+    pub(super) fn render_split_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(split_id) = self.split_bot.clone() else {
+            return div().into_any_element();
+        };
+        let mut target = Some(split_id);
+        std::mem::swap(&mut self.model.selected, &mut target);
+        let row = match self.split_rows.get(ix).cloned() {
+            Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
+                Some(e) => self.render_entry(&e, window, cx),
+                None => div().into_any_element(),
+            },
+            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
+            None => div().into_any_element(),
+        };
+        std::mem::swap(&mut self.model.selected, &mut target);
+        centered(row).into_any_element()
+    }
+
+    /// Orca 式の 2 Bot 同時操作スプリットペイン（左と同じタイムライン＋判断待ち＋専用入力欄）
+    pub(super) fn render_split_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bot_id = self.split_bot.clone()?;
         if self.model.selected.as_deref() == Some(bot_id.as_str()) {
             return None;
         }
-        let b = self.model.bots.iter().find(|b| b.bot_id == bot_id)?;
-        let entries = self.model.timelines.get(&bot_id).map(|v| v.as_slice()).unwrap_or(&[]);
-        let body_items: Vec<AnyElement> = entries
+        let b = self.model.bots.iter().find(|b| b.bot_id == bot_id)?.clone();
+        if self.split_placeholder_for.as_deref() != Some(bot_id.as_str()) {
+            self.split_placeholder_for = Some(bot_id.clone());
+            let name = b.name.clone();
+            self.split_prompt.update(cx, |s, cx| s.set_placeholder(tf("Message {who}…", &[("who", &name)]), window, cx));
+        }
+        // 右ペインの Bot の判断待ち項目があれば入力欄の上に重ねる
+        let waiting: Vec<(usize, BotItemSummary)> = self
+            .model
+            .items
             .iter()
-            .rev()
-            .take(40)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .filter_map(|e| {
-                let text = e.payload["text"].as_str().unwrap_or("").trim();
-                match e.role.as_str() {
-                    "user" if !text.is_empty() => Some(
-                        h_flex()
-                            .w_full()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .max_w(px(360.))
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(px(10.))
-                                    .bg(c(pal::SURFACE))
-                                    .text_xs()
-                                    .text_color(c(pal::TEXT))
-                                    .child(short(text, 280)),
-                            )
-                            .into_any_element(),
-                    ),
-                    "assistant" => {
-                        let calls = e.payload["tool_calls"].as_array().map_or(0, Vec::len);
-                        if text.is_empty() && calls == 0 {
-                            return None;
-                        }
-                        let mut box_el = v_flex().gap_1().w_full();
-                        if !text.is_empty() {
-                            box_el = box_el.child(div().text_xs().text_color(c(pal::TEXT)).child(md(format!("split-md-{}-{}", bot_id, e.seq), text, window, cx)));
-                        }
-                        if calls > 0 {
-                            box_el = box_el.child(div().text_xs().text_color(c(pal::FAINT)).child(format!("⚙ {calls} tool call(s)")));
-                        }
-                        Some(box_el.into_any_element())
-                    }
-                    _ => None,
-                }
-            })
+            .enumerate()
+            .filter(|(_, i)| i.bot_id == bot_id)
+            .map(|(ix, i)| (ix, i.clone()))
             .collect();
+        let more = waiting.len().saturating_sub(1);
+        let decision = waiting.first().map(|(ix, i)| self.render_decision(*ix, i, false, cx));
+
         let focus_id = bot_id.clone();
+        let stop_id = bot_id.clone();
+        let is_running = matches!(b.status, BotStatus::Running);
+        let input_row = h_flex()
+            .px_4()
+            .py_2()
+            .gap_2()
+            .items_center()
+            .child(div().flex_1().min_w_0().child(Input::new(&self.split_prompt).appearance(false)))
+            .when(is_running, |d| {
+                d.child(button("split-stop", t("Stop"), Kind::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(TuiToDaemon::CancelBot { bot_id: stop_id.clone() });
+                    cx.notify();
+                })))
+            })
+            .child(button("split-send", t("Send"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
+                this.send_split_prompt(false, window, cx);
+            })));
+
+        let composer = v_flex()
+            .rounded(px(16.))
+            .bg(c(pal::SIDEBAR))
+            .border_1()
+            .border_color(c(if decision.is_some() { pal::AMBER } else { pal::LINE }))
+            .overflow_hidden()
+            .children(decision)
+            .when(more > 0, |d| {
+                d.child(
+                    div()
+                        .id("split-composer-more")
+                        .px_4()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(c(pal::LINE))
+                        .text_xs()
+                        .text_color(c(pal::AMBER))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(pal::HOVER)))
+                        .child(tf("{n} more waiting", &[("n", &more)]))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))),
+                )
+            })
+            .child(input_row);
+
+        let info_row = h_flex()
+            .px_4()
+            .gap_3()
+            .items_center()
+            .text_xs()
+            .text_color(c(pal::FAINT))
+            .child(h_flex().gap_1().items_center().child(Icon::new(Ico::Brain).size_3p5()).child(b.model_id.clone()))
+            .child(div().flex_1())
+            .child(status_word(b.status));
+
         Some(
             v_flex()
-                .flex_1()
-                .min_w(px(300.))
-                .h_full()
+                .size_full()
                 .bg(c(pal::BG))
-                .border_l_1()
-                .border_color(c(pal::LINE))
                 .child(
                     h_flex()
                         .h(px(SIDE_TOP))
@@ -328,10 +367,11 @@ impl BotnessApp {
                         .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(b.name.clone()))
                         .child(status_dot("split-dot", b.status))
                         .child(div().flex_1().text_xs().text_color(c(pal::FAINT)).truncate().child(b.model_id.clone()))
-                        .child(button("split-focus", "Focus", Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
+                        .child(button("split-focus", "Swap", Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
                             let prev = this.model.selected.clone();
                             this.select_bot(focus_id.clone(), window, cx);
                             this.split_bot = prev;
+                            this.sync_rows();
                             cx.notify();
                         })))
                         .child(
@@ -345,20 +385,13 @@ impl BotnessApp {
                                 .child(Icon::new(IconName::Close).size_4())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.split_bot = None;
+                                    this.sync_rows();
                                     cx.notify();
                                 })),
                         ),
                 )
-                .child(
-                    div().flex_1().min_h_0().child(
-                        v_flex()
-                            .p_4()
-                            .gap_3()
-                            .when(body_items.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child("No messages yet.")))
-                            .children(body_items)
-                            .overflow_y_scrollbar(),
-                    ),
-                )
+                .child(div().flex_1().min_h_0().child(list(self.split_list.clone(), cx.processor(Self::render_split_row)).size_full().pb_4()))
+                .child(centered(v_flex().px_6().pb_3().pt_1().gap_1p5().child(composer).child(info_row)))
                 .into_any_element(),
         )
     }
