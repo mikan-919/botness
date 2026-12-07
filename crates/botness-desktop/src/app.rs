@@ -1951,12 +1951,12 @@ impl Render for BotnessApp {
                 let decision = pending.first().map(|(ix, i)| self.render_decision(*ix, i, false, cx));
                 let more = pending.len().saturating_sub(1);
                 let term = self.render_term(window, cx);
+                // 入力欄の上に出すポップアップ。入力欄の箱は角丸のためにはみ出しを切る（overflow_hidden）ので、
+                // 箱の中に置くと丸ごと見えなくなる。箱を包む外側の層に置く
+                let popups: Vec<AnyElement> =
+                    [self.render_mention(cx), self.render_slash(cx), self.render_model_picker(cx), self.render_stash_popover(cx)].into_iter().flatten().collect();
                 let input_row = h_flex()
                     .relative()
-                    .when_some(self.render_mention(cx), |d, pop| d.child(pop))
-                    .when_some(self.render_slash(cx), |d, pop| d.child(pop))
-                    .when_some(self.render_model_picker(cx), |d, pop| d.child(pop))
-                    .when_some(self.render_stash_popover(cx), |d, pop| d.child(pop))
                     // 候補を出している間は Tab / Enter / ↑↓ / Esc を入力欄より先に受け取る
                     .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                         if this.mention.is_some() {
@@ -2099,7 +2099,7 @@ impl Render for BotnessApp {
                             .children(self.render_activity().map(centered))
                             .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
                             .when(sel.is_some(), |d| {
-                                d.child(centered(v_flex().px_6().pb_4().pt_2().gap_1p5().child(composer).children(self.render_info_row(cx))))
+                                d.child(centered(v_flex().px_6().pb_4().pt_2().gap_1p5().child(div().relative().child(composer).children(popups)).children(self.render_info_row(cx))))
                             }),
                     )
                     .children(term)

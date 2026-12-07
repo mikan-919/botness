@@ -263,7 +263,8 @@ impl BotnessApp {
             })
             .when_some(conn, |d, msg| d.child(div().px_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
             .child(
-                div().flex_1().min_h_0().child(
+                // Bot やグループが増えると下の「進行中」に押されて収まらなくなるので、ここをスクロールさせる
+                div().id("side-list").flex_1().min_h_0().overflow_y_scrollbar().child(
                     v_flex()
                         .pb_4()
                         .child(
