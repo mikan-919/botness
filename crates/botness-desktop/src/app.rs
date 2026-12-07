@@ -33,25 +33,25 @@ mod timeline;
 mod workspace;
 use helpers::*;
 pub use helpers::bot_color;
-/// 色。地はグラファイト、文字は陶器色、琥珀は判断待ちだけ
+/// 色。地は深みのあるグラファイト、文字は陶器色、琥珀は判断待ちだけ
 pub mod pal {
-    pub const BG: u32 = 0x000000;
-    pub const SIDEBAR: u32 = 0x0F0F0F;
-    pub const SURFACE: u32 = 0x1C1C1C;
-    pub const HOVER: u32 = 0x171717;
-    pub const LINE: u32 = 0x232323;
-    pub const TEXT: u32 = 0xF5F5F5;
-    pub const MUTED: u32 = 0xA3A3A3;
-    pub const FAINT: u32 = 0x737373;
+    pub const BG: u32 = 0x0B0B0D;
+    pub const SIDEBAR: u32 = 0x111114;
+    pub const SURFACE: u32 = 0x1A1A1F;
+    pub const HOVER: u32 = 0x16161B;
+    pub const LINE: u32 = 0x222228;
+    pub const TEXT: u32 = 0xF3F3F5;
+    pub const MUTED: u32 = 0x9C9CA6;
+    pub const FAINT: u32 = 0x6A6A74;
     pub const AMBER: u32 = 0xE2A54A;
-    pub const AMBER_BG: u32 = 0x1C170E;
+    pub const AMBER_BG: u32 = 0x1E180F;
     pub const ROSE: u32 = 0xD7727C;
-    pub const ADD_BG: u32 = 0x0F1D13;
-    pub const DEL_BG: u32 = 0x221316;
+    pub const ADD_BG: u32 = 0x101E15;
+    pub const DEL_BG: u32 = 0x231418;
     /// Zed 風の行内差分ハイライトとハンク見出しの背景
     pub const ADD_WORD_BG: u32 = 0x1E4229;
     pub const DEL_WORD_BG: u32 = 0x4A1E26;
-    pub const HUNK_BG: u32 = 0x14171D;
+    pub const HUNK_BG: u32 = 0x14171F;
     /// 差分の追加行数（削除は ROSE）
     pub const GREEN: u32 = 0x8FBF8A;
 }
@@ -1741,19 +1741,21 @@ impl Render for BotnessApp {
                             cx.stop_propagation();
                         }
                     }))
-                    .px_4()
-                    .py_2()
-                    .gap_3()
-                    .child(div().flex_1().child(Input::new(&self.prompt).appearance(false)))
+                    .px_3p5()
+                    .py_2p5()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.prompt).appearance(false)))
                     // ファイルを入力欄に落としても添付できる
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
                     .child(button("attach", t("Attach"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
-                    .child(button("send", t("Send"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))));
+                    .child(button("send", t("Send"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))));
                 let composer = v_flex()
-                    .rounded(px(16.))
+                    .rounded(px(14.))
                     .bg(c(pal::SIDEBAR))
                     .border_1()
                     .border_color(c(if decision.is_some() { pal::AMBER } else { pal::LINE }))
+                    .shadow_sm()
                     .overflow_hidden()
                     .children(decision)
                     .when(more > 0, |d| {
@@ -1829,7 +1831,7 @@ impl Render for BotnessApp {
                             .children(self.render_activity().map(centered))
                             .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
                             .when(sel.is_some(), |d| {
-                                d.child(centered(v_flex().pr_8().pl(px(32. + GUTTER)).pb_3().pt_1().gap_1p5().child(composer).children(self.render_info_row(cx))))
+                                d.child(centered(v_flex().px_6().pb_4().pt_2().gap_1p5().child(composer).children(self.render_info_row(cx))))
                             }),
                     )
                     .children(term)
@@ -1882,14 +1884,15 @@ impl Render for BotnessApp {
                     let left_w = (avail * self.split_ratio).clamp(260., (avail - 260.).max(260.));
                     // メイン Bot のツールバーが右ペインの Swap / × に重ならないよう、右ペイン分だけ左へ寄せる
                     side_w += (avail - left_w).max(0.);
-                    let split_handle = div()
+                    let split_handle = h_flex()
                         .id("split-resize")
-                        .w(px(5.))
+                        .w(px(7.))
                         .h_full()
                         .flex_none()
+                        .justify_center()
                         .cursor_col_resize()
-                        .bg(c(pal::LINE))
-                        .hover(|s| s.bg(c(pal::AMBER).opacity(0.6)))
+                        .child(div().w(px(1.)).h_full().bg(c(pal::LINE)))
+                        .hover(|s| s.bg(c(pal::AMBER).opacity(0.18)))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                             this.drag = Some(Drag::Split);
                             cx.stop_propagation();

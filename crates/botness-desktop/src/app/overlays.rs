@@ -301,8 +301,8 @@ impl BotnessApp {
         let stop_id = bot_id.clone();
         let is_running = matches!(b.status, BotStatus::Running);
         let input_row = h_flex()
-            .px_4()
-            .py_2()
+            .px_3p5()
+            .py_2p5()
             .gap_2()
             .items_center()
             .child(div().flex_1().min_w_0().child(Input::new(&self.split_prompt).appearance(false)))
@@ -312,15 +312,16 @@ impl BotnessApp {
                     cx.notify();
                 })))
             })
-            .child(button("split-send", t("Send"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
+            .child(button("split-send", t("Send"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
                 this.send_split_prompt(false, window, cx);
             })));
 
         let composer = v_flex()
-            .rounded(px(16.))
+            .rounded(px(14.))
             .bg(c(pal::SIDEBAR))
             .border_1()
             .border_color(c(if decision.is_some() { pal::AMBER } else { pal::LINE }))
+            .shadow_sm()
             .overflow_hidden()
             .children(decision)
             .when(more > 0, |d| {
@@ -342,7 +343,8 @@ impl BotnessApp {
             .child(input_row);
 
         let info_row = h_flex()
-            .px_4()
+            .px_1()
+            .pt_0p5()
             .gap_3()
             .items_center()
             .text_xs()
@@ -358,13 +360,14 @@ impl BotnessApp {
                 .child(
                     h_flex()
                         .h(px(SIDE_TOP))
-                        .px_4()
-                        .gap_2()
+                        .flex_none()
+                        .px_5()
+                        .gap_2p5()
                         .items_center()
                         .border_b_1()
                         .border_color(c(pal::LINE))
-                        .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.))
-                        .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(b.name.clone()))
+                        .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 22.))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(b.name.clone()))
                         .child(status_dot("split-dot", b.status))
                         .child(div().flex_1().text_xs().text_color(c(pal::FAINT)).truncate().child(b.model_id.clone()))
                         .child(button("split-focus", "Swap", Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
@@ -391,7 +394,7 @@ impl BotnessApp {
                         ),
                 )
                 .child(div().flex_1().min_h_0().child(list(self.split_list.clone(), cx.processor(Self::render_split_row)).size_full().pb_4()))
-                .child(centered(v_flex().px_6().pb_3().pt_1().gap_1p5().child(composer).child(info_row)))
+                .child(centered(v_flex().px_6().pb_4().pt_2().gap_1p5().child(composer).child(info_row)))
                 .into_any_element(),
         )
     }

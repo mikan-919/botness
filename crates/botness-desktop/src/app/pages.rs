@@ -171,12 +171,11 @@ impl BotnessApp {
                     d.child(
                         div()
                             .id(("bot-split", ix))
-                            .px_1()
+                            .p_1()
                             .rounded(px(4.))
-                            .text_xs()
-                            .text_color(if is_split { c(pal::AMBER) } else { c(pal::FAINT) })
+                            .text_color(if is_split { c(pal::AMBER) } else { c(pal::FAINT).opacity(0.4) })
                             .hover(|s| s.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                            .child(if is_split { "◫" } else { "⊞" })
+                            .child(Icon::new(IconName::PanelRight).size_3())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_split_bot(split_id.clone(), cx);
                                 cx.stop_propagation();
@@ -685,22 +684,25 @@ impl BotnessApp {
             BotStatus::Running => c(pal::TEXT),
             _ => c(pal::MUTED),
         };
-        // 右上の操作ボタンと同じ高さ・同じ段に 1 行で並べ、会話の列の左端に寄せる（右のボタンと同じ余白）
+        // 右上の操作ボタン・右ペインと高さを 52px + 下線で完全に揃える
         h_flex()
-            .px(px(WS_MARGIN))
-            .pt(px(TOOLBAR_TOP))
-            .pb(px(TOOLBAR_TOP))
+            .h(px(SIDE_TOP))
+            .flex_none()
+            .px_5()
+            .items_center()
+            .border_b_1()
+            .border_color(c(pal::LINE))
             .child(
                 h_flex()
                     .h(px(28.))
-                    .gap_3()
+                    .gap_2p5()
                     .items_center()
                     .min_w_0()
-                    .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 24.))
-                    .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(b.name.clone()))
-                    .child(div().text_sm().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id)))
+                    .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 22.))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(b.name.clone()))
+                    .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("@{}", b.bot_id)))
                     // 状態が変わったら新しい語を浮かび上がらせる
-                    .child(div().text_sm().text_color(status_color).child(status_word(b.status)).with_animation(
+                    .child(div().text_xs().text_color(status_color).child(status_word(b.status)).with_animation(
                         SharedString::from(format!("status-{}-{:?}", b.bot_id, b.status)),
                         Animation::new(MORPH).with_easing(ease_out_quint()),
                         |d, t| d.opacity(t).relative().top(px(4. * (1. - t))),
@@ -727,7 +729,7 @@ impl BotnessApp {
             .child(div().truncate().child(b.model_id.clone()))
             .child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT)))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)));
-        let mut row = h_flex().px_3().gap_3().items_center().text_xs().text_color(c(pal::FAINT)).child(model_btn);
+        let mut row = h_flex().px_1().pt_0p5().gap_3().items_center().text_xs().text_color(c(pal::FAINT)).child(model_btn);
         if let Some(w) = ws {
             row = row.child(item(Icon::new(IconName::Folder), w.focus.clone()));
             if let Some(r) = w.repos.first() {
