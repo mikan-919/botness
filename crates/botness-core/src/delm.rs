@@ -156,14 +156,22 @@ fn clip(s: &str, n: usize) -> String {
     }
 }
 
-pub fn task_message(t: &SharedTask) -> String {
+/// attempt は claim した回数（1 が初回）。2 回目以降は、人がやり直しを頼んだことと、前の失敗の記録が当てはまらないことを伝える
+pub fn task_message(t: &SharedTask, attempt: i64) -> String {
     let deps = if t.depends_on.is_empty() {
         String::new()
     } else {
         format!("\nDepends on (inputs in /artifacts/<id>/, use expand/apply): {}", t.depends_on.join(", "))
     };
+    // ワーカーは前のタスクの文脈を持ったまま次の依頼を受ける。前の作業の続きと取り違えないよう、新しいタスクだとはっきり書く
+    let fresh = "This is a new task. Any earlier task in your conversation is over (finished, failed, or taken away from you): do not continue it, and report only on this task's scope in `finish_task`.";
+    let retry = if attempt > 1 {
+        format!("\nThis is attempt {attempt}: the human asked to run this task again after an earlier attempt failed or was cancelled. Earlier failure or cancellation notes about it (in the shared context or your conversation) no longer apply; do the work.")
+    } else {
+        String::new()
+    };
     format!(
-        "[shared_task {id}]\nscope: {scope}{deps}\nPut hand-off outputs in /artifacts/{id}/.\n\n{prompt}\n\nWhen the work is really done (pushed / outputs in place), call `finish_task` with a short summary; it is posted to the shared context and marks the task done. Ending your turn without `finish_task` marks the task failed.",
+        "[shared_task {id}]\nscope: {scope}{deps}\nPut hand-off outputs in /artifacts/{id}/.\n{fresh}{retry}\n\n{prompt}\n\nWhen the work is really done (pushed / outputs in place), call `finish_task` with a short summary; it is posted to the shared context and marks the task done. Ending your turn without `finish_task` marks the task failed.",
         id = t.task_id,
         scope = t.scope,
         prompt = t.prompt
@@ -235,7 +243,7 @@ pub fn dispatch(store: &Store, host: &dyn Host, is_idle: &dyn Fn(&str) -> bool, 
         let candidates = members(&t.target_bot).unwrap_or_else(|| vec![t.target_bot.clone()]);
         let Some(bot) = candidates.into_iter().find(|b| !busy.contains(b) && is_idle(b)) else { continue };
         let Some(attempt) = store.with(|db| db.claim_shared_task(&t.task_id, &bot, LEASE_MS))? else { continue };
-        store.with(|db| db.push_pending(&bot, &format!("shared_task:{}:{attempt}", t.task_id), "shared_task", &task_message(t)))?;
+        store.with(|db| db.push_pending(&bot, &format!("shared_task:{}:{attempt}", t.task_id), "shared_task", &task_message(t, attempt)))?;
         busy.push(bot.clone());
         started.push((bot, t.task_id.clone(), attempt));
     }
@@ -331,6 +339,11 @@ mod tests {
         assert!(s.with(|db| db.reopen_shared_task(&dep)).unwrap());
         let started = dispatch(&s, &host, &|_| true, &|_| None).unwrap();
         assert_eq!(started.iter().map(|(b, t, _)| (b.as_str(), t.as_str())).collect::<Vec<_>>(), vec![("fe", dep.as_str())]);
+        // やり直しの依頼は、前の失敗の記録が当てはまらないことを伝え、どの依頼も新しいタスクだと書く
+        let msgs = s.with(|db| db.pending("fe")).unwrap();
+        let last = &msgs.last().unwrap().content;
+        assert!(last.contains("This is attempt 2") && last.contains("no longer apply") && last.contains("This is a new task"), "{last}");
+        assert!(!task_message(&s.with(|db| db.shared_task(&dep)).unwrap().unwrap(), 1).contains("This is attempt"), "the first attempt says nothing about retries");
     }
 
     #[test]

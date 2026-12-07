@@ -882,11 +882,11 @@ impl Db<'_> {
         )? > 0)
     }
 
-    /// 失敗した shared task を最初からやり直せるよう open に戻す
+    /// 失敗した（または完了したがやり直したい）shared task を、最初からやり直せるよう open に戻す
     pub fn reopen_shared_task(&self, task_id: &str) -> Result<bool> {
         Ok(self
             .0
-            .execute("UPDATE shared_tasks SET status = 'open', claimed_by = NULL, liveness_at = NULL WHERE task_id = ?1 AND status = 'failed'", [task_id])?
+            .execute("UPDATE shared_tasks SET status = 'open', claimed_by = NULL, liveness_at = NULL WHERE task_id = ?1 AND status IN ('failed', 'done')", [task_id])?
             > 0)
     }
 

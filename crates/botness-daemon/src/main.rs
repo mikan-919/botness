@@ -1358,7 +1358,7 @@ impl Daemon {
             }
             TuiToDaemon::RetrySharedTask { task_id } => {
                 let t = self.store.with(|db| db.shared_task(&task_id))?.ok_or_else(|| anyhow::anyhow!("unknown shared task `{task_id}`"))?;
-                anyhow::ensure!(t.status == "failed", "only a failed task can be retried (this one is {})", t.status);
+                anyhow::ensure!(matches!(t.status.as_str(), "failed" | "done"), "only a failed or finished task can be retried (this one is {})", t.status);
                 // 失敗の知らせが開いていれば、その「やり直す」と同じ扱いにして閉じる（受信箱に残さない）
                 let notice = self
                     .store

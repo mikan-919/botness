@@ -794,10 +794,11 @@ impl BotnessApp {
                     .child(div().text_color(c(pal::FAINT)).child("·"))
                     .child(div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::FAINT)).child(t.task_id.clone())),
             )
-            // 失敗したタスクは未着手に戻して、空いた Bot に最初からやり直させる
-            .when(t.status == "failed", |d| {
+            // 失敗したタスク（や、完了したがやり直したいタスク）は未着手に戻して、空いた Bot に最初からやり直させる
+            .when(matches!(t.status.as_str(), "failed" | "done"), |d| {
                 let task_id = t.task_id.clone();
-                d.child(h_flex().pt_1().child(button("task-retry", crate::i18n::t("Retry"), Kind::Primary).on_click(cx.listener(move |this, _, _, cx| {
+                let kind = if t.status == "failed" { Kind::Primary } else { Kind::Quiet };
+                d.child(h_flex().pt_1().child(button("task-retry", crate::i18n::t("Retry"), kind).on_click(cx.listener(move |this, _, _, cx| {
                     this.send(TuiToDaemon::RetrySharedTask { task_id: task_id.clone() });
                     this.send(TuiToDaemon::GetSharedTask { task_id: task_id.clone() });
                     cx.notify();
