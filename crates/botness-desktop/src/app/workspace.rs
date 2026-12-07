@@ -320,6 +320,88 @@ impl BotnessApp {
                     })),
             );
         }
+        // `.botness/project.toml` で定義されたプロジェクト共通スクリプト（ワンクリックで端末実行）
+        if !ws.project_scripts.is_empty() {
+            let mut scripts = section();
+            for (ix, sc) in ws.project_scripts.iter().enumerate() {
+                let (repo, cmd) = (sc.repo.clone(), sc.cmd.clone());
+                let right = div().flex_none().text_size(px(11.)).font_family(mono.clone()).text_color(c(pal::FAINT)).truncate().max_w(px(110.)).child(sc.cmd.clone());
+                scripts = scripts.child(
+                    row(SharedString::from(format!("ws-script-{ix}")), ico(Ico::Play, c(pal::GREEN)), strong(sc.name.clone()), Some(right.into_any_element()))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(pal::LINE)))
+                        .on_click(cx.listener(move |this, _, window, cx| this.run_project_script(repo.clone(), cmd.clone(), window, cx))),
+                );
+            }
+            card = card.child(scripts);
+        }
+
+        // チェックポイントと巻き戻し（タイムラインのみ／git スナップショット込み）
+        let mut cps = section();
+        let save_bot = bot.to_string();
+        let save_btn = div()
+            .id("ws-cp-save")
+            .px_2()
+            .py_0p5()
+            .rounded(px(5.))
+            .text_xs()
+            .cursor_pointer()
+            .text_color(c(pal::MUTED))
+            .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
+            .child("+ Save")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.send(TuiToDaemon::CreateCheckpoint { bot_id: save_bot.clone(), label: None });
+                this.model.set_status("Saved checkpoint".into());
+                cx.notify();
+            }));
+        cps = cps.child(row("ws-cp-head".into(), ico(Ico::Refresh, c(pal::FAINT)), muted("Checkpoints".into()), Some(save_btn.into_any_element())));
+        for (ix, cp) in ws.checkpoints.iter().take(5).enumerate() {
+            let id_tl = cp.checkpoint_id.clone();
+            let id_fs = cp.checkpoint_id.clone();
+            let has_repos = !cp.repos.is_empty();
+            cps = cps.child(
+                h_flex()
+                    .id(("ws-cp", ix))
+                    .h(px(28.))
+                    .pl(px(10.))
+                    .pr(px(8.))
+                    .gap_1p5()
+                    .items_center()
+                    .rounded(px(6.))
+                    .text_xs()
+                    .hover(|s| s.bg(c(pal::HOVER)))
+                    .child(div().flex_none().font_family(mono.clone()).text_color(c(pal::FAINT)).child(format!("t{}", cp.turn)))
+                    .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(cp.label.clone()))
+                    .child(
+                        div()
+                            .id(("ws-cp-tl", ix))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_color(c(pal::MUTED))
+                            .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
+                            .child("Rewind")
+                            .on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_tl.clone(), false, cx))),
+                    )
+                    .when(has_repos, |d| {
+                        d.child(
+                            div()
+                                .id(("ws-cp-fs", ix))
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_color(c(pal::AMBER))
+                                .hover(|s| s.bg(c(pal::LINE)))
+                                .child("+Files")
+                                .on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_fs.clone(), true, cx))),
+                        )
+                    }),
+            );
+        }
+        card = card.child(cps);
+
         card.child(arts).overflow_y_scrollbar().into_any_element()
     }
 

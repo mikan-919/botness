@@ -67,6 +67,7 @@ pub(super) fn status_dot(id: impl Into<ElementId>, s: BotStatus) -> AnyElement {
             .into_any_element(),
         BotStatus::WaitingItem => slot.child(ico(Ico::Hand, c(pal::AMBER))).into_any_element(),
         BotStatus::Error => slot.child(ico(IconName::TriangleAlert, c(pal::ROSE))).into_any_element(),
+        BotStatus::Sleeping => slot.child(div().size(px(6.)).rounded_full().bg(c(pal::FAINT).opacity(0.6))).into_any_element(),
         BotStatus::Idle | BotStatus::Stopped => slot.into_any_element(),
     }
 }
@@ -77,6 +78,7 @@ pub(super) fn status_word(s: BotStatus) -> &'static str {
         BotStatus::WaitingItem => t("Waiting on you"),
         BotStatus::Error => t("Stopped on an error"),
         BotStatus::Idle => t("Idle"),
+        BotStatus::Sleeping => t("Sleeping (auto-wakes)"),
         BotStatus::Stopped => t("Container stopped"),
     }
 }

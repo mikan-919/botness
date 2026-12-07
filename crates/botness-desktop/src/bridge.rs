@@ -16,7 +16,7 @@ pub enum Incoming {
     Notice(String),
     /// botnessd を置く WSL のディストリビューションを選んでもらう。選んだ名前は start に渡した distro_rx に返す
     ChooseDistro(Vec<crate::local::Distro>),
-    Event(DaemonToTui),
+    Event(Box<DaemonToTui>),
 }
 
 /// pair_link があれば、接続の前にそのリンクでペアリングする（botness:// のリンクから起動されたとき）
@@ -70,7 +70,7 @@ pub fn start(pair_link: Option<String>, distro_rx: std::sync::mpsc::Receiver<Str
                                     line = lines.next_line() => match line {
                                         Ok(Some(l)) => {
                                             if let Ok(ev) = serde_json::from_str(&l) {
-                                                if ev_tx.unbounded_send(Incoming::Event(ev)).is_err() {
+                                                if ev_tx.unbounded_send(Incoming::Event(Box::new(ev))).is_err() {
                                                     return; // 画面側が終了した
                                                 }
                                             }

@@ -500,9 +500,13 @@ impl BotnessApp {
                     )))
                 })
         });
-        let tab = |id: &'static str, label: &'static str, on: bool, config: bool| {
+        let tab = |id: &'static str, label: &'static str, idx: u8| {
+            let on = self.app_tab == idx;
             button(id, label, Kind::Quiet).when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))).on_click(cx.listener(move |this, _, _, cx| {
-                this.app_config = config;
+                this.app_tab = idx;
+                if idx == 2 {
+                    this.send(TuiToDaemon::GetHealth);
+                }
                 cx.notify();
             }))
         };
@@ -531,8 +535,8 @@ impl BotnessApp {
                         }))
                 }),
             )))
-            .child(h_flex().gap_1().child(tab("tab-bots", t("Bots"), !self.app_config, false)).child(tab("tab-config", "config.toml", self.app_config, true)));
-        if self.app_config {
+            .child(h_flex().gap_1().child(tab("tab-bots", t("Bots"), 0)).child(tab("tab-config", "config.toml", 1)).child(tab("tab-diag", "Diagnostics", 2)));
+        if self.app_tab == 1 {
             let mono = cx.theme().mono_font_family.clone();
             return v_flex()
                 .size_full()
@@ -551,6 +555,102 @@ impl BotnessApp {
                     })),
                 ))
                 .into_any_element();
+        }
+        if self.app_tab == 2 {
+            let mono = cx.theme().mono_font_family.clone();
+            let mut body = v_flex().px_8().pb_8().gap_4().flex_1().min_h_0().overflow_y_scrollbar();
+            let refresh = button("diag-refresh", t("Refresh"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                this.send(TuiToDaemon::GetHealth);
+                cx.notify();
+            }));
+            if let Some((ver, proto, uptime, bots)) = &self.model.health {
+                let compat = *proto == botness_protocol::PROTOCOL_VERSION;
+                let summary = h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_3()
+                    .items_center()
+                    .rounded(px(12.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(if compat { pal::LINE } else { pal::AMBER }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .gap_0p5()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(format!("botnessd v{ver} · protocol v{proto}")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(if compat { pal::MUTED } else { pal::AMBER }))
+                                    .child(format!("uptime {}s · client protocol v{} · {}", uptime, botness_protocol::PROTOCOL_VERSION, self.model.route)),
+                            ),
+                    )
+                    .child(refresh);
+                body = body.child(summary);
+                for b in bots {
+                    let mut card = v_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_2()
+                        .rounded(px(12.))
+                        .bg(c(pal::SIDEBAR))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(self.bot_avatar(&b.bot_id, 20.))
+                                .child(div().font_weight(FontWeight::MEDIUM).child(b.name.clone()))
+                                .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{} · {}", b.bot_id, status_word(b.status))))
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .text_color(c(if b.container_running { pal::GREEN } else { pal::FAINT }))
+                                        .child(if b.container_running {
+                                            format!("container up · idle {}s", b.idle_secs)
+                                        } else {
+                                            "container down".into()
+                                        }),
+                                ),
+                        );
+                    if b.mcp_servers.is_empty() && b.mcp_errors.is_empty() {
+                        card = card.child(div().text_xs().text_color(c(pal::FAINT)).child("No MCP servers configured"));
+                    }
+                    for m in &b.mcp_servers {
+                        let ok = m.status != "dead";
+                        card = card.child(
+                            v_flex()
+                                .pl_3()
+                                .gap_0p5()
+                                .border_l_2()
+                                .border_color(c(if ok { pal::GREEN } else { pal::ROSE }))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .text_xs()
+                                        .font_family(mono.clone())
+                                        .child(div().text_color(c(pal::TEXT)).child(m.name.clone()))
+                                        .child(div().text_color(c(if ok { pal::GREEN } else { pal::ROSE })).child(m.status.clone()))
+                                        .child(div().text_color(c(pal::FAINT)).child(format!("{} · {} tool(s)", m.transport, m.tools))),
+                                )
+                                .when(!m.stderr_tail.is_empty(), |d| {
+                                    d.child(div().text_xs().font_family(mono.clone()).text_color(c(pal::MUTED)).child(m.stderr_tail.clone()))
+                                }),
+                        );
+                    }
+                    for e in &b.mcp_errors {
+                        card = card.child(div().text_xs().font_family(mono.clone()).text_color(c(pal::ROSE)).child(e.clone()));
+                    }
+                    body = body.child(card);
+                }
+            } else {
+                body = body.child(h_flex().gap_2().items_center().child(div().text_sm().text_color(c(pal::MUTED)).child(t("Loading…"))).child(refresh));
+            }
+            return v_flex().size_full().child(head).child(body).into_any_element();
         }
         v_flex()
             .size_full()
@@ -629,7 +729,7 @@ impl BotnessApp {
             let v = |e: &Entity<InputState>, cx: &mut Context<Self>| e.read(cx).value().trim().to_string();
             let msg = TuiToDaemon::Setup {
                 provider: this.setup.provider.into(),
-                base_url: Some(v(&this.setup.url, cx)).filter(|_| this.setup.provider == "custom"),
+                base_url: (this.setup.provider == "custom").then_some(v(&this.setup.url, cx)),
                 model_id: v(&this.setup.model, cx),
                 api_key: v(&this.setup.key, cx),
                 bot_id: v(&this.setup.bot, cx),
@@ -710,7 +810,7 @@ impl BotnessApp {
             )
     }
 
-    /// 入力欄の下の細い行。モデル（クリックでインライン切替）、作業場所、git のブランチ、テーマ切替
+    /// 入力欄の下の細い行。モデル（クリックでインライン切替）、権限モード（Ask/Plan/Auto）、作業場所、git ブランチ、Stash、テーマ切替
     pub(super) fn render_info_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let b = self.model.selected_bot()?;
         let ws = self.ws.as_ref().filter(|w| w.bot_id == b.bot_id);
@@ -729,7 +829,27 @@ impl BotnessApp {
             .child(div().truncate().child(b.model_id.clone()))
             .child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT)))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)));
-        let mut row = h_flex().px_1().pt_0p5().gap_3().items_center().text_xs().text_color(c(pal::FAINT)).child(model_btn);
+        let perm = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
+        let (perm_label, perm_color) = match perm {
+            "plan" => ("Plan (RO)", c(pal::GREEN)),
+            "auto" => ("Auto", c(pal::AMBER)),
+            _ => ("Ask", c(pal::MUTED)),
+        };
+        let mode_btn = h_flex()
+            .id("inline-mode-btn")
+            .gap_1()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(5.))
+            .items_center()
+            .cursor_pointer()
+            .text_color(perm_color)
+            .when(perm != "ask", |d| d.bg(c(pal::SURFACE)))
+            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+            .child(perm_label)
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Permission mode: Ask / Plan (kernel read-only) / Auto — click to cycle").build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| this.cycle_permission_mode(cx)));
+        let mut row = h_flex().px_1().pt_0p5().gap_2p5().items_center().text_xs().text_color(c(pal::FAINT)).child(model_btn).child(mode_btn);
         if let Some(w) = ws {
             row = row.child(item(Icon::new(IconName::Folder), w.focus.clone()));
             if let Some(r) = w.repos.first() {
@@ -737,7 +857,18 @@ impl BotnessApp {
                 row = row.child(item(Icon::new(Ico::GitBranch), name));
             }
         }
-        row = row.child(div().flex_1()).child(
+        let stash_label = if self.prompt_stash.is_empty() { "Stash".to_string() } else { format!("Stash ({})", self.prompt_stash.len()) };
+        let stash_btn = div()
+            .id("inline-stash-btn")
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .when(self.stash_open, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+            .when(!self.stash_open, |d| d.hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+            .child(stash_label)
+            .on_click(cx.listener(|this, _, window, cx| this.stash_current(window, cx)));
+        row = row.child(div().flex_1()).child(stash_btn).child(
             div()
                 .id("inline-theme-btn")
                 .px_1p5()
@@ -993,10 +1124,10 @@ impl BotnessApp {
             h_flex()
                 .gap_1()
                 .when(b.status == BotStatus::Running, |d| d.child(tool("tb-interrupt", Icon::new(Ico::Stop), t("Interrupt"), false).on_click(send(|b| TuiToDaemon::CancelBot { bot_id: b }))))
-                .when(matches!(b.status, BotStatus::Stopped | BotStatus::Error), |d| {
+                .when(matches!(b.status, BotStatus::Stopped | BotStatus::Sleeping | BotStatus::Error), |d| {
                     d.child(tool("tb-start", Icon::new(Ico::Play), t("Start"), false).on_click(send(|b| TuiToDaemon::StartBot { bot_id: b })))
                 })
-                .when(!matches!(b.status, BotStatus::Stopped), |d| {
+                .when(!matches!(b.status, BotStatus::Stopped | BotStatus::Sleeping), |d| {
                     d.child(tool("tb-stop", Icon::new(Ico::Power), t("Stop container"), false).on_click(send(|b| TuiToDaemon::StopBot { bot_id: b })))
                 })
                 .child(tool("tb-reload", Icon::new(Ico::Refresh), t("Reload settings"), false).on_click(send(|b| TuiToDaemon::ReloadBot { bot_id: b })))

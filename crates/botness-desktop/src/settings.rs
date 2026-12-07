@@ -42,10 +42,17 @@ pub const SECTIONS: &[(&str, &[Field])] = &[
             f("icon", "Icon", "An emoji or 1-2 letters; empty uses two letters of the name", Kind::Text),
         ],
     ),
-    ("Container", &[f("docker_image", "Docker image", "Used the next time the container is created", Kind::Text)]),
+    (
+        "Container",
+        &[
+            f("docker_image", "Docker image", "Used the next time the container is created", Kind::Text),
+            f("idle_stop_minutes", "Idle sleep (minutes)", "Hibernate idle container after this many minutes (auto-wakes on work)", Kind::Int),
+        ],
+    ),
     (
         "Approval",
         &[
+            f("permission_mode", "Permission mode", "ask = confirm risky tools, auto = auto-approve, plan = read-only kernel sandbox", Kind::Choice(&["ask", "auto", "plan"])),
             f("approval.mcp_default", "MCP tools", "What to do with MCP tools not listed below", Kind::Choice(&["ask", "allow", "deny"])),
             f("approval.allow", "Always allow", "Comma separated, wildcards ok: mcp__github__get_*", Kind::List),
             f("approval.deny", "Always deny", "Comma separated", Kind::List),

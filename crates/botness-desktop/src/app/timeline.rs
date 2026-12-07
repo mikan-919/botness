@@ -541,7 +541,7 @@ impl BotnessApp {
             return;
         }
         let id = request_id();
-        let msg = TuiToDaemon::ListModels { request_id: id.clone(), provider: s.provider.into(), base_url: Some(url).filter(|_| custom), api_key: key };
+        let msg = TuiToDaemon::ListModels { request_id: id.clone(), provider: s.provider.into(), base_url: custom.then_some(url), api_key: key };
         s.models_req = Some((id, what));
         s.models_note = Some(t("Loading models…").into());
         self.send(msg);

@@ -33,7 +33,7 @@ pub struct Distro {
 /// Docker Desktop が作る docker-desktop* は除く
 #[cfg_attr(not(windows), allow(dead_code))]
 fn parse_wsl_list(raw: &[u8]) -> Vec<Distro> {
-    let text = if raw.len() >= 2 && raw.len() % 2 == 0 && raw.iter().skip(1).step_by(2).all(|b| *b == 0) {
+    let text = if raw.len() >= 2 && raw.len().is_multiple_of(2) && raw.iter().skip(1).step_by(2).all(|b| *b == 0) {
         String::from_utf16_lossy(&raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())
     } else {
         String::from_utf8_lossy(raw).into_owned()

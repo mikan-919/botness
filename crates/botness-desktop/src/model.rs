@@ -24,9 +24,13 @@ pub struct Model {
     pub conn: Conn,
     /// Some のあいだ、botnessd を置く WSL のディストリビューションを選ぶ画面を出す
     pub distros: Option<Vec<crate::local::Distro>>,
-    /// 接続先の daemon のマシン名（DaemonInfo）と、接続の経路
+    /// 接続先の daemon のマシン名（DaemonInfo）とバージョン・接続経路
     pub daemon_host: Option<String>,
+    pub daemon_version: Option<String>,
+    pub daemon_protocol: Option<u32>,
     pub route: String,
+    /// 直近の GetHealth の結果（version, protocol_version, uptime_secs, bots）
+    pub health: Option<(String, u32, u64, Vec<botness_protocol::BotHealth>)>,
     pub bots: Vec<BotSummary>,
     pub items: Vec<BotItemSummary>,
     pub tasks: Vec<SharedTaskSummary>,
@@ -117,7 +121,10 @@ impl Model {
             conn: Conn::Connecting,
             distros: None,
             daemon_host: None,
+            daemon_version: None,
+            daemon_protocol: None,
             route: String::new(),
+            health: None,
             bots: vec![],
             items: vec![],
             tasks: vec![],
@@ -335,8 +342,29 @@ impl Model {
             }
             DaemonToTui::Error { message, .. } => self.set_status(tf("botnessd reported an error: {message}", &[("message", &message)])),
             DaemonToTui::DevicePaired { device } => self.set_status(tf("paired a new device: {name}", &[("name", &device.name)])),
-            DaemonToTui::DaemonInfo { host_name } => self.daemon_host = Some(host_name),
-            DaemonToTui::PairLink { .. } | DaemonToTui::Devices { .. } | DaemonToTui::Models { .. } | DaemonToTui::TermOutput { .. } | DaemonToTui::TermExit { .. } | DaemonToTui::PushKey { .. } | DaemonToTui::Activity { .. } => {}
+            DaemonToTui::DaemonInfo { host_name, version, protocol_version } => {
+                self.daemon_host = Some(host_name);
+                self.daemon_version = (!version.is_empty()).then_some(version.clone());
+                self.daemon_protocol = (protocol_version > 0).then_some(protocol_version);
+                if protocol_version > 0 && protocol_version != botness_protocol::PROTOCOL_VERSION {
+                    self.set_status(format!(
+                        "Version mismatch: botnessd v{version} uses protocol v{protocol_version}, desktop expects v{}",
+                        botness_protocol::PROTOCOL_VERSION
+                    ));
+                }
+            }
+            DaemonToTui::Health { version, protocol_version, uptime_secs, bots } => {
+                self.health = Some((version, protocol_version, uptime_secs, bots));
+            }
+            DaemonToTui::PairLink { .. }
+            | DaemonToTui::Devices { .. }
+            | DaemonToTui::Models { .. }
+            | DaemonToTui::TermOutput { .. }
+            | DaemonToTui::TermExit { .. }
+            | DaemonToTui::PushKey { .. }
+            | DaemonToTui::Activity { .. }
+            | DaemonToTui::Checkpoints { .. }
+            | DaemonToTui::Rewound { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::GlobalConfig { .. }
@@ -488,7 +516,7 @@ mod tests {
     use serde_json::json;
 
     fn bot(id: &str) -> BotSummary {
-        BotSummary { bot_id: id.into(), name: id.into(), status: BotStatus::Idle, model_id: "m".into(), open_blocking_items: 0, color: None, icon: None }
+        BotSummary { bot_id: id.into(), name: id.into(), status: BotStatus::Idle, model_id: "m".into(), open_blocking_items: 0, color: None, icon: None, permission_mode: "ask".into(), provider_name: String::new() }
     }
     fn entry(seq: u64, role: &str, payload: serde_json::Value) -> TimelineEntry {
         TimelineEntry { seq, turn: 1, role: role.into(), payload, lifecycle: json!("Active"), created_at: 0 }

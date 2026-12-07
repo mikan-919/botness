@@ -248,7 +248,87 @@ impl BotnessApp {
                                 ),
                         )
                         .child(Input::new(&self.model_picker_input).text_xs())
+                        .child(div().px_1().text_xs().text_color(c(pal::FAINT)).child("Type model or provider/model + Enter"))
                         .child(v_flex().max_h(px(220.)).overflow_y_scrollbar().gap_0p5().children(list)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// T3 Code 式の Prompt Stash ポップオーバー（退避した下書きの一覧・復元・削除）
+    pub(super) fn render_stash_popover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.stash_open {
+            return None;
+        }
+        let rows = self.prompt_stash.iter().enumerate().map(|(i, text)| {
+            let preview = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("(empty)").to_string();
+            h_flex()
+                .id(("stash-row", i))
+                .px_2p5()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::HOVER)))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::TEXT)).child(preview))
+                .child(
+                    div()
+                        .id(("stash-del", i))
+                        .p_0p5()
+                        .rounded(px(4.))
+                        .text_color(c(pal::FAINT))
+                        .hover(|s| s.bg(c(pal::SURFACE)).text_color(c(pal::ROSE)))
+                        .child(Icon::new(IconName::Close).size_3())
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            this.remove_stash(i, cx);
+                            cx.stop_propagation();
+                        })),
+                )
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
+                    this.pop_stash(i, window, cx);
+                    cx.stop_propagation();
+                }))
+        });
+        Some(
+            div()
+                .occlude()
+                .absolute()
+                .bottom(px(56.))
+                .right_0()
+                .w(px(360.))
+                .p_2()
+                .rounded(px(12.))
+                .bg(c(pal::SIDEBAR))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .shadow_lg()
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .px_1()
+                                .items_center()
+                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child("Prompt stash"))
+                                .child(
+                                    div()
+                                        .id("stash-close")
+                                        .p_0p5()
+                                        .rounded(px(4.))
+                                        .cursor_pointer()
+                                        .text_color(c(pal::FAINT))
+                                        .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                        .child(Icon::new(IconName::Close).size_3p5())
+                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                            this.stash_open = false;
+                                            cx.notify();
+                                            cx.stop_propagation();
+                                        })),
+                                ),
+                        )
+                        .when(self.prompt_stash.is_empty(), |d| d.child(div().px_2().py_1().text_xs().text_color(c(pal::FAINT)).child("No stashed prompts yet. Type a draft and click Stash.")))
+                        .child(v_flex().gap_0p5().max_h(px(220.)).overflow_y_scrollbar().children(rows)),
                 )
                 .into_any_element(),
         )
