@@ -134,6 +134,10 @@ fn unanswered(entries: &[Entry]) -> Option<(Entry, Vec<ToolCall>)> {
 const TRUNCATED_NOTE: &str = "[botness] Your previous reply was cut off by the output token limit before you finished. \
 Continue from where you stopped. Keep your thinking short, and if you were about to call a tool, call it now.";
 
+/// 応答がプロバイダとの通信の途中で切れた（終わりの合図が来なかった）ときに入れるメモ。上限のせいではないことをはっきり伝える
+const CUT_NOTE: &str = "[botness] Your previous reply did not arrive: the connection to the model provider dropped before it finished. \
+This was a network problem, not a length limit, so long tool arguments (whole files) are fine. Send your next step again.";
+
 /// shared task の作業中に、finish_task を呼ばずにツール無しで返したときに入れる確認（ツールを呼ばないまま CONFIRM_STOP_MAX 回まで）。
 /// ツールを呼ぶ直前で応答を終えてしまうモデルでも作業が続くようにする。人との会話には入れない
 const CONFIRM_STOP_NOTE: &str = "[botness] You replied without calling a tool, which ends your turn, but you have not called `finish_task`. \
@@ -835,7 +839,9 @@ impl Engine {
         let note = if !r.calls.is_empty() {
             None
         } else if r.truncated {
-            Some(TRUNCATED_NOTE)
+            // 出力の上限で止まったのか、プロバイダとの通信が途中で切れたのかで伝え方を変える。
+            // 通信の切れを上限と伝えると、Bot は長い引数を避けて細切れに書くようになる
+            Some(if matches!(r.finish_reason.as_deref(), Some("length" | "max_tokens" | "MAX_TOKENS")) { TRUNCATED_NOTE } else { CUT_NOTE })
         } else if bot.shared_task.lock().unwrap().is_some() && bot.task_summary.lock().unwrap().is_none() {
             // 最後にツールを使ってから（または新しい依頼が届いてから）入れた確認の数。
             // BLOCKED で始まる応答か、上限に達したら終わりとして受け取る

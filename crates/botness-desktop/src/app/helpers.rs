@@ -192,6 +192,8 @@ pub(super) fn note_summary(text: &str) -> &str {
         t("Stopped without a tool call; asked to continue or call finish_task")
     } else if text.contains("cut off by the output token limit") {
         t("Reply was cut off by the output limit; asked to continue")
+    } else if text.contains("connection to the model provider dropped") {
+        t("Connection to the model dropped mid-reply; asked to send it again")
     } else {
         text.lines().map(|l| l.trim().trim_start_matches("[botness]").trim()).find(|l| !l.is_empty()).unwrap_or("")
     }

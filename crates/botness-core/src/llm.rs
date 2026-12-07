@@ -268,6 +268,11 @@ impl Llm {
             let empty = r.text.trim().is_empty() && r.calls.is_empty();
             if (ended && !empty) || round >= 3 {
                 r.truncated |= !ended || empty;
+                // 引数の途中で切れた呼び出しは JSON として読めず文字列のまま残る。実行すると壊れた引数でツールが失敗し、
+                // Bot が「長い引数は切れる」と思い込むので、捨てて続きを促す（engine が truncated を見て注記を入れる）
+                if !ended {
+                    r.calls.retain(|c| !c.arguments.is_string());
+                }
                 return Ok(r);
             }
             tracing_warn(&format!("LLM stream ended before its finish signal (round {round}); sending the request again"));
@@ -1073,6 +1078,35 @@ mod tests {
         let (second, ended) = llm.complete_once(&req, &mut |_, _| {}, &cancel).await.unwrap();
         assert!(ended && second.text == "recovered");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_cut_inside_tool_arguments_drops_the_broken_call() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        // 毎回、ツール引数の途中で終わりの合図なしに切れる（crowllm の無料枠で実際に起きる形）
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut c, _)) = l.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = c.read(&mut buf).await;
+                    let sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"fs_write\",\"arguments\":\"{\\\"path\\\":\\\"a.html\\\",\\\"content\\\":\\\"<html>\"}}]}}]}\n\n";
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", sse.len());
+                    let _ = c.write_all(format!("{head}{sse}").as_bytes()).await;
+                    let _ = c.flush().await;
+                });
+            }
+        });
+        let llm = Llm::new(Kind::OpenAi, base, None);
+        let msgs = [Msg::User("write it".into())];
+        let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false };
+        let r = llm.complete(&req, &mut |_, _| {}, &CancellationToken::new()).await.unwrap();
+        assert!(r.truncated, "a reply that never finished is reported as cut");
+        assert!(r.calls.is_empty(), "the call with half-written arguments is not executed: {:?}", r.calls);
+        assert_eq!(r.finish_reason, None, "no finish reason, so the engine tells the bot it was a dropped connection, not a length limit");
         srv.abort();
     }
 }
