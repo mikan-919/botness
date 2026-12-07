@@ -298,6 +298,19 @@ pub(super) fn split_answer(text: &str) -> (&str, &str) {
 /// ツール呼び出しで一番知りたい引数（パス、コマンド、名前など）
 /// 畳んだ行の動詞（`Ran ls -la` のように key_arg の前に付ける）
 /// 処理中の表示の動詞（今していること）
+/// `provider_down:<空振りの回数>:<次の確かめまでの秒数>` の知らせを文にする。elapsed は知らせが届いてからの秒数
+pub(super) fn provider_down_text(notice: &str, elapsed: u64) -> Option<String> {
+    let mut p = notice.strip_prefix("provider_down:")?.split(':');
+    let tries: u64 = p.next()?.parse().ok()?;
+    let left = p.next()?.parse::<u64>().ok()?.saturating_sub(elapsed);
+    Some(if left == 0 {
+        tf("The model provider is not responding ({n} failed tries); checking now", &[("n", &tries)])
+    } else {
+        let when = if left < 60 { format!("{left}s") } else { format!("{}m {:02}s", left / 60, left % 60) };
+        tf("The model provider is not responding ({n} failed tries); next check in {when}", &[("n", &tries), ("when", &when)])
+    })
+}
+
 pub(super) fn active_verb(name: &str) -> String {
     match name {
         "bash" => t("Running").into(),

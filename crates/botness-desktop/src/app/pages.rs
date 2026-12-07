@@ -1067,7 +1067,10 @@ impl BotnessApp {
             crate::model::Activity::Thinking => t("Thinking").to_string(),
             crate::model::Activity::Writing => t("Writing a reply").to_string(),
             crate::model::Activity::Calling => t("Preparing a tool call").to_string(),
-            crate::model::Activity::Waiting => t("Waiting for the model").to_string(),
+            crate::model::Activity::Waiting => match self.model.notice.get(id).and_then(|(s, at)| provider_down_text(s, at.elapsed().as_secs())) {
+                Some(s) => s,
+                None => t("Waiting for the model").to_string(),
+            },
         };
         let since = |m: &HashMap<String, std::time::Instant>| m.get(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
         let fmt = |s: u64| if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) };

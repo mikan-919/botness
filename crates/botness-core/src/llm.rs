@@ -91,8 +91,31 @@ pub fn is_cancelled(e: &anyhow::Error) -> bool {
 
 /// ストリームの途中のエラーを送り直す回数（10, 20, 40, 80, 80 秒空ける）
 const STREAM_ERROR_RETRIES: u32 = 5;
-/// 空の応答（プロバイダの障害）を送り直す回数。間隔は outage_pause から倍々（既定 30 秒、上限はその 16 倍）
-const EMPTY_REPLY_RETRIES: u32 = 8;
+/// プロバイダの障害中に確かめの要求を送る間隔の上限（outage_pause から倍々にして、ここで止める）
+const OUTAGE_PAUSE_MAX: Duration = Duration::from_secs(600);
+
+/// プロバイダ（base_url）ごとの障害の状態。同じプロバイダを使う Bot 全員で共有する
+#[derive(Debug)]
+struct Outage {
+    /// 続けて空振りした回数
+    tries: u32,
+    /// 次に確かめの要求を送ってよい時刻
+    next_try: Instant,
+    /// 誰かが確かめの要求を送っている最中か（送るのは 1 台だけ）
+    probing: bool,
+}
+
+static OUTAGES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Outage>>> = std::sync::LazyLock::new(Default::default);
+
+/// 障害中のプロバイダに対して、今この要求を送ってよいか
+enum Turn {
+    /// 障害中ではない
+    Go,
+    /// 障害中で、自分が確かめの番（終わったら probing を下ろす）
+    Probe,
+    /// 障害中で、待つ（空振りの回数、次の確かめまでの時間）
+    Wait(u32, Duration),
+}
 /// ストリームが黙り込んだまま進まないときに打ち切る既定の待ち時間（ハング監視）
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -249,10 +272,30 @@ impl Llm {
     pub async fn complete(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<LlmResponse> {
         let mut round = 0;
         let mut stream_errors = 0;
-        let mut outages = 0u32;
+        let mut shown_wait: Option<u32> = None;
         loop {
+            // プロバイダが障害中なら、作業を持ったまま待つ。確かめの要求を送るのは同じプロバイダで 1 台だけ
+            let probe = match self.outage_turn() {
+                Turn::Go => false,
+                Turn::Probe => true,
+                Turn::Wait(tries, left) => {
+                    if shown_wait != Some(tries) {
+                        shown_wait = Some(tries);
+                        on_delta(DeltaKind::Status, &format!("provider_down:{tries}:{}", left.as_secs()));
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(left.min(Duration::from_secs(5))) => {}
+                        _ = cancel.cancelled() => return Err(Cancelled.into()),
+                    }
+                    continue;
+                }
+            };
             round += 1;
-            let (mut r, ended) = match self.complete_once(req, on_delta, cancel).await {
+            let once = self.complete_once(req, on_delta, cancel).await;
+            if probe {
+                self.outage_probe_done();
+            }
+            let (mut r, ended) = match once {
                 Ok(x) => x,
                 // ストリームの途中のエラー（"failed upstream; retry shortly" など）は、間を空けて送り直す
                 Err(e) if e.downcast_ref::<StreamError>().is_some() && stream_errors < STREAM_ERROR_RETRIES => {
@@ -270,20 +313,17 @@ impl Llm {
             };
             // 本文も思考もツール呼び出しも無い応答は、プロバイダの障害として扱う。上流が断った要求を、ストリームでは
             // エラーにせず「出力 0 の正常な応答」の形で返すプロバイダがある（crowllm の無料枠）。すぐ送り直すと失敗する要求で
-            // 1 分あたりの枠と課金を使い切るので、会話には何も足さず、間を空けて送り直す。続くならエラーにして作業を止める
+            // 1 分あたりの枠と課金を使い切るので、会話には何も足さず、プロバイダ単位で障害中にして全員で待つ。
+            // 回数の上限は持たない（作業とタスクは持ったまま。止めたいときは人がキャンセルする）
             if r.text.trim().is_empty() && r.calls.is_empty() && r.thinking.trim().is_empty() {
-                outages += 1;
                 round -= 1;
-                if outages > EMPTY_REPLY_RETRIES {
-                    bail!("the model provider returned {EMPTY_REPLY_RETRIES} empty replies in a row; it is probably down or rejecting this request");
-                }
-                let pause = self.outage_pause * (1 << (outages - 1).min(4));
-                tracing_warn(&format!("LLM returned an empty reply (provider outage?); retry {outages}/{EMPTY_REPLY_RETRIES} in {pause:?}"));
-                tokio::select! {
-                    _ = tokio::time::sleep(pause) => {}
-                    _ = cancel.cancelled() => return Err(Cancelled.into()),
-                }
+                let (tries, pause) = self.outage_failed();
+                tracing_warn(&format!("LLM returned an empty reply; {} looks down ({tries} in a row), next try in {pause:?}", self.base_url));
                 continue;
+            }
+            // 返事が来たので、障害中なら解く（待っていたほかの Bot も続きから動き出す）
+            if OUTAGES.lock().unwrap().remove(&self.base_url).is_some() {
+                tracing_warn(&format!("{} is answering again", self.base_url));
             }
             if ended || round >= 3 {
                 r.truncated |= !ended;
@@ -296,6 +336,36 @@ impl Llm {
             }
             tracing_warn(&format!("LLM stream ended before its finish signal (round {round}); sending the request again"));
         }
+    }
+
+    /// このプロバイダが障害中なら、今送ってよいか（確かめの番か、待つか）
+    fn outage_turn(&self) -> Turn {
+        let mut m = OUTAGES.lock().unwrap();
+        let Some(o) = m.get_mut(&self.base_url) else { return Turn::Go };
+        let now = Instant::now();
+        if !o.probing && now >= o.next_try {
+            o.probing = true;
+            return Turn::Probe;
+        }
+        // 誰かが確かめている最中なら、その結果が出るまで少しずつ待つ
+        Turn::Wait(o.tries, o.next_try.saturating_duration_since(now).max(Duration::from_secs(1)))
+    }
+
+    fn outage_probe_done(&self) {
+        if let Some(o) = OUTAGES.lock().unwrap().get_mut(&self.base_url) {
+            o.probing = false;
+        }
+    }
+
+    /// 空振りを記録し、次に確かめるまでの間隔を倍にする。戻り値は（続けて空振りした回数、次までの間隔）
+    fn outage_failed(&self) -> (u32, Duration) {
+        let mut m = OUTAGES.lock().unwrap();
+        let o = m.entry(self.base_url.clone()).or_insert(Outage { tries: 0, next_try: Instant::now(), probing: false });
+        o.tries += 1;
+        let pause = (self.outage_pause * (1u32 << (o.tries - 1).min(10))).min(OUTAGE_PAUSE_MAX.max(self.outage_pause));
+        o.next_try = Instant::now() + pause;
+        o.probing = false;
+        (o.tries, pause)
     }
 
     async fn complete_once(&self, req: &LlmRequest<'_>, on_delta: OnDelta<'_>, cancel: &CancellationToken) -> Result<(LlmResponse, bool)> {
@@ -1160,20 +1230,41 @@ mod tests {
         }
         let msgs = [Msg::User("go".into())];
         let req = LlmRequest { model: "m", system: "s", messages: &msgs, tools: &[], prefix_cache_until: 0, require_tool: false };
-        // 3 回空のあとに戻れば、その返事を受け取る（間は空けるが、会話には何も足さない）
-        let (base, n, srv) = serve(4).await;
-        let mut llm = Llm::new(Kind::OpenAi, base, None);
+        // 6 回空のあとに戻れば、諦めずにその返事を受け取る。待っている間は状態の知らせ（Status）を流し、会話には何も足さない
+        let (base, n, srv) = serve(7).await;
+        let mut llm = Llm::new(Kind::OpenAi, base.clone(), None);
         llm.outage_pause = Duration::from_millis(5);
-        let r = llm.complete(&req, &mut |_, _| {}, &CancellationToken::new()).await.unwrap();
-        assert_eq!((r.text.as_str(), r.truncated, n.load(Ordering::SeqCst)), ("back", false, 4));
+        let mut notices = vec![];
+        let r = llm
+            .complete(
+                &req,
+                &mut |k, s| {
+                    if k == DeltaKind::Status {
+                        notices.push(s.to_string())
+                    }
+                },
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((r.text.as_str(), r.truncated, n.load(Ordering::SeqCst)), ("back", false, 7));
+        assert!(notices.iter().any(|s| s.starts_with("provider_down:")), "{notices:?}");
+        assert!(!OUTAGES.lock().unwrap().contains_key(&base), "a reply clears the outage for every bot on this provider");
         srv.abort();
-        // ずっと空なら、決まった回数で諦めてエラーにする
+
+        // 障害中は同じプロバイダを使うほかの Bot（別の Llm）も送らずに待ち、確かめの番を待つ
         let (base, n, srv) = serve(usize::MAX).await;
-        let mut llm = Llm::new(Kind::OpenAi, base, None);
-        llm.outage_pause = Duration::from_millis(1);
-        let e = llm.complete(&req, &mut |_, _| {}, &CancellationToken::new()).await.unwrap_err();
-        assert!(e.to_string().contains("empty replies"), "{e}");
-        assert_eq!(n.load(Ordering::SeqCst), EMPTY_REPLY_RETRIES as usize + 1);
+        let mut a = Llm::new(Kind::OpenAi, base.clone(), None);
+        a.outage_pause = Duration::from_secs(60);
+        let cancel = CancellationToken::new();
+        let first = tokio::time::timeout(Duration::from_millis(300), a.complete(&req, &mut |_, _| {}, &cancel)).await;
+        assert!(first.is_err(), "keeps waiting instead of giving up");
+        assert_eq!(n.load(Ordering::SeqCst), 1, "one empty reply, then the provider is marked down");
+        let b = Llm::new(Kind::OpenAi, base.clone(), None);
+        let second = tokio::time::timeout(Duration::from_millis(300), b.complete(&req, &mut |_, _| {}, &cancel)).await;
+        assert!(second.is_err());
+        assert_eq!(n.load(Ordering::SeqCst), 1, "another bot on the same provider does not send while it is down");
+        OUTAGES.lock().unwrap().remove(&base);
         srv.abort();
     }
 }

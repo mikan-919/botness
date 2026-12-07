@@ -193,6 +193,8 @@ pub enum DeltaKind {
     Thinking,
     ToolCall,
     ToolOutput,
+    /// 本文ではない、作業の状態の知らせ（例 `provider_down:<空振りの回数>:<次の確かめまでの秒数>`）。画面は最新の 1 つだけ出す
+    Status,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -41,6 +41,8 @@ pub struct Model {
     pub live_thinking: HashMap<String, String>,
     /// 実行中のツールが流している出力（本文とは分け、ツールの行の下に末尾の数行だけ出す）
     pub live_output: HashMap<String, String>,
+    /// 作業の状態の知らせ（DeltaKind::Status の中身と、届いた時刻）。プロバイダの障害中などに出す
+    pub notice: HashMap<String, (String, std::time::Instant)>,
     pub status: String,
     /// status を出した時刻（数秒で消す）
     pub status_at: Option<std::time::Instant>,
@@ -153,6 +155,7 @@ impl Model {
             live: HashMap::new(),
             live_thinking: HashMap::new(),
             live_output: HashMap::new(),
+            notice: HashMap::new(),
             status: String::new(),
             status_at: None,
             dirty: HashSet::new(),
@@ -313,6 +316,7 @@ impl Model {
                     self.live_thinking.remove(&bot_id);
                     self.live_output.remove(&bot_id);
                     self.live_kind.remove(&bot_id);
+                    self.notice.remove(&bot_id);
                     // 作業が終わったら使用量を取り直す
                     if self.running_since.remove(&bot_id).is_some() {
                         out.push(usage_request());
@@ -322,10 +326,16 @@ impl Model {
             }
             // ツール呼び出しの断片（名前と引数の JSON）は文に混ぜない。呼び出しは応答が確定すると 1 行で出る
             DaemonToTui::StreamDelta { bot_id, kind, chunk } => {
+                // 状態の知らせは、何をしているか（live_kind）を変えずに最新のものだけ持つ。ほかの出力が来たら役目を終える
+                if kind == botness_protocol::DeltaKind::Status {
+                    self.notice.insert(bot_id, (chunk, std::time::Instant::now()));
+                    return out;
+                }
+                self.notice.remove(&bot_id);
                 self.live_kind.insert(bot_id.clone(), kind);
                 self.last_output.insert(bot_id.clone(), std::time::Instant::now());
                 match kind {
-                    botness_protocol::DeltaKind::ToolCall => {}
+                    botness_protocol::DeltaKind::ToolCall | botness_protocol::DeltaKind::Status => {}
                     // 思考は最新の 1 行、実行中のツールの出力は設定の行数だけ出すので、どちらも末尾だけ持つ
                     botness_protocol::DeltaKind::Thinking => push_tail(self.live_thinking.entry(bot_id).or_default(), &chunk, 8192),
                     botness_protocol::DeltaKind::ToolOutput => push_tail(self.live_output.entry(bot_id).or_default(), &chunk, 64 * 1024),
