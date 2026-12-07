@@ -2016,8 +2016,40 @@ impl Render for BotnessApp {
                     .child(div().flex_1().min_w_0().child(Input::new(&self.prompt).appearance(false)))
                     // ファイルを入力欄に落としても添付できる
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
-                    .child(button("attach", t("Attach"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
-                    .child(button("send", t("Send"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))));
+                    // 添付と送信はアイコンだけのボタン（何のボタンかはツールチップで出す）
+                    .child(
+                        div()
+                            .id("attach")
+                            .size(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .text_color(c(pal::MUTED))
+                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                            .child(Icon::new(Ico::Paperclip).size_4())
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Attach")).build(window, cx))
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("send")
+                            .size(px(30.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .bg(c(pal::AMBER))
+                            .text_color(c(pal::BG))
+                            .hover(|s| s.opacity(0.88))
+                            .child(Icon::new(IconName::ArrowUp).size_4())
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Send")).build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))),
+                    );
                 let composer = v_flex()
                     .rounded(px(14.))
                     .bg(c(pal::SIDEBAR))
