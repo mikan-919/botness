@@ -476,6 +476,20 @@ impl Daemon {
         Ok(())
     }
 
+    /// 画面から bot.toml を書き換えたあとの読み直し。ワーカーグループのメンバーは bot.toml を共有しているので、
+    /// 書き換えた Bot が読み直せたら、ほかのメンバーにも読み直させる（そうしないと古い設定のまま動き続ける）
+    async fn reload_with_group(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.reload(id).await?;
+        if let Some((g, _, _)) = self.home.group_of(id) {
+            for m in self.home.group_members(&g).unwrap_or_default().into_iter().filter(|m| m != id && self.slot(m).is_some()) {
+                if let Err(e) = self.reload(&m).await {
+                    self.error(&format!("reload {m}"), &e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// bot.toml / mcp.json を読み直す。コンテナはそのまま
     async fn reload(self: &Arc<Self>, id: &str) -> Result<()> {
         if self.slot(id).is_none() {
@@ -1295,7 +1309,7 @@ impl Daemon {
                 let path = self.home.bot_dir(&bot_id).join("bot.toml");
                 let old = std::fs::read_to_string(&path)?;
                 std::fs::write(&path, &toml)?;
-                if let Err(e) = self.reload(&bot_id).await {
+                if let Err(e) = self.reload_with_group(&bot_id).await {
                     // 読み直せない設定は残さない
                     std::fs::write(&path, &old)?;
                     let _ = self.reload(&bot_id).await;
@@ -1638,7 +1652,7 @@ impl Daemon {
                 doc["model_id"] = toml_edit::value(&model_id);
                 let toml = doc.to_string();
                 std::fs::write(&path, &toml)?;
-                if let Err(e) = self.reload(&bot_id).await {
+                if let Err(e) = self.reload_with_group(&bot_id).await {
                     std::fs::write(&path, &old)?;
                     let _ = self.reload(&bot_id).await;
                     return Err(e.context("model switch rejected"));
@@ -1659,7 +1673,7 @@ impl Daemon {
                 }
                 let toml = doc.to_string();
                 std::fs::write(&path, &toml)?;
-                if let Err(e) = self.reload(&bot_id).await {
+                if let Err(e) = self.reload_with_group(&bot_id).await {
                     std::fs::write(&path, &old)?;
                     let _ = self.reload(&bot_id).await;
                     return Err(e.context("permission mode change rejected"));
