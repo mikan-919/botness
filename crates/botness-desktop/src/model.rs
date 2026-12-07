@@ -37,6 +37,8 @@ pub struct Model {
     pub selected: Option<String>,
     pub timelines: HashMap<String, Vec<TimelineEntry>>,
     pub live: HashMap<String, String>,
+    /// 流れている思考（本文とは分けて持ち、画面では最新の 1 行だけ出す）
+    pub live_thinking: HashMap<String, String>,
     pub status: String,
     /// status を出した時刻（数秒で消す）
     pub status_at: Option<std::time::Instant>,
@@ -131,6 +133,7 @@ impl Model {
             selected: None,
             timelines: HashMap::new(),
             live: HashMap::new(),
+            live_thinking: HashMap::new(),
             status: String::new(),
             status_at: None,
             dirty: HashSet::new(),
@@ -212,7 +215,7 @@ impl Model {
                 _ => rows.push(Row::Entry(e.seq)),
             }
         }
-        if self.live.get(id).is_some_and(|l| !l.is_empty()) {
+        if self.live.get(id).is_some_and(|l| !l.is_empty()) || self.live_thinking.get(id).is_some_and(|l| !l.is_empty()) {
             match rows.last_mut() {
                 Some(Row::Group { live, .. }) => *live = true,
                 _ => rows.push(Row::Group { seqs: vec![], live: true }),
@@ -252,6 +255,7 @@ impl Model {
                 for e in entries {
                     if e.role == "assistant" {
                         self.live.remove(&bot_id);
+                        self.live_thinking.remove(&bot_id);
                         self.live_kind.remove(&bot_id);
                     }
                     self.last_output.insert(bot_id.clone(), std::time::Instant::now());
@@ -283,6 +287,7 @@ impl Model {
                     self.last_output.entry(bot_id.clone()).or_insert(now);
                 } else {
                     self.live.remove(&bot_id);
+                    self.live_thinking.remove(&bot_id);
                     self.live_kind.remove(&bot_id);
                     // 作業が終わったら使用量を取り直す
                     if self.running_since.remove(&bot_id).is_some() {
@@ -295,8 +300,18 @@ impl Model {
             DaemonToTui::StreamDelta { bot_id, kind, chunk } => {
                 self.live_kind.insert(bot_id.clone(), kind);
                 self.last_output.insert(bot_id.clone(), std::time::Instant::now());
-                if kind != botness_protocol::DeltaKind::ToolCall {
-                    self.live.entry(bot_id).or_default().push_str(&chunk);
+                match kind {
+                    botness_protocol::DeltaKind::ToolCall => {}
+                    botness_protocol::DeltaKind::Thinking => {
+                        let t = self.live_thinking.entry(bot_id).or_default();
+                        t.push_str(&chunk);
+                        // 出すのは最新の 1 行だけなので、末尾だけ持つ
+                        if t.len() > 8192 {
+                            let cut = (t.len() - 4096..t.len()).find(|i| t.is_char_boundary(*i)).unwrap_or(0);
+                            t.drain(..cut);
+                        }
+                    }
+                    _ => self.live.entry(bot_id).or_default().push_str(&chunk),
                 }
             }
             DaemonToTui::ItemCreated { item } => {
@@ -549,6 +564,8 @@ mod tests {
         assert_eq!(m.rows().last(), Some(&group(&[3, 4], false)), "consecutive bot steps form one row; results are not rows of their own");
         m.apply(DaemonToTui::StreamDelta { bot_id: "a".into(), kind: botness_protocol::DeltaKind::Thinking, chunk: "hm".into() });
         assert_eq!(m.rows().last(), Some(&group(&[3, 4], true)), "the live stream joins the running group");
+        assert!(m.live.get("a").is_none_or(|l| l.is_empty()), "a live thought is kept apart from the reply text");
+        assert_eq!(m.live_thinking.get("a").map(String::as_str), Some("hm"));
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(6, "user", json!({"text": "next"}))] });
         assert_eq!(m.rows()[2..], [group(&[3, 4], false), Row::Entry(6), group(&[], true)], "a user message ends the group; the stream stays last");
         assert_eq!(m.result_for("c1").unwrap().seq, 5);

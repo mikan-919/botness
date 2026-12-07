@@ -249,7 +249,20 @@ impl BotnessApp {
                 Seg::Other(el) => el,
             })
             .collect();
-        if live {
+        // 流れている思考は、最新の 1 行だけを幅で切って出す（記録された思考と同じく、全文は確定後に開いて読む）
+        let thought = live.then(|| self.model.live_thinking.get(&bot)).flatten().and_then(|t| t.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);
+        if let Some(line) = thought {
+            items.push(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(c(pal::FAINT))
+                    .child(ico(Ico::Brain, c(pal::FAINT)))
+                    .child(div().min_w_0().flex_1().truncate().child(line))
+                    .into_any_element(),
+            );
+        }
+        if live && self.model.live.get(&bot).is_some_and(|l| !l.is_empty()) {
             // 描画が重くならないように末尾だけ持つ
             let live_text = self.model.live.get(&bot).cloned().unwrap_or_default();
             let tail: Vec<&str> = live_text.lines().rev().take(LIVE_KEEP_LINES).collect::<Vec<_>>().into_iter().rev().collect();

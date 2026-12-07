@@ -399,7 +399,8 @@ impl BotnessApp {
         if !running.is_empty() {
             body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Working now")));
             for b in &running {
-                let what = self.model.live.get(&b.bot_id).and_then(|s| s.lines().rev().map(str::trim).find(|l| !l.is_empty())).unwrap_or("").to_string();
+                let last_line = |m: &HashMap<String, String>| m.get(&b.bot_id).and_then(|s| s.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);
+                let what = last_line(&self.model.live).or_else(|| last_line(&self.model.live_thinking)).unwrap_or_default();
                 body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, Icon::new(IconName::LoaderCircle), t("Working").into(), what, None, false));
             }
         }
