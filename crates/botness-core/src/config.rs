@@ -205,6 +205,23 @@ impl Home {
         }
         Ok(())
     }
+    /// ワーカーグループのメンバーに足すマウント: エージェントの認証情報（Claude Code・Codex・gh）を groups/<g>/auth/ に置いて
+    /// 全メンバーで共有する。1 台でログインすれば、自動で増えたメンバーも認証済みで動く。
+    /// メンバーは同じ UID で動くので、ホストの利用者と合わせてグループ書込可（setgid）にしておく
+    pub fn group_auth_mounts(&self, bot_id: &str) -> Vec<String> {
+        let Some((g, _, _)) = self.group_of(bot_id) else { return vec![] };
+        let mut out = vec![];
+        for d in [".claude", ".codex", ".config/gh"] {
+            let host = self.groups_dir().join(&g).join("auth").join(d);
+            if std::fs::create_dir_all(&host).is_err() {
+                continue;
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o2770));
+            out.push(format!("{}:/workspace/.botness-home/{d}", host.display()));
+        }
+        out
+    }
     /// グループに 1 台足す（max_workers まで）。足した bot_id を返す
     pub fn scale_up_group(&self, group: &str) -> std::io::Result<Option<String>> {
         let (Some((_, max)), Some(members)) = (self.group_size(group), self.group_members(group)) else { return Ok(None) };
@@ -1053,6 +1070,12 @@ mod policy_tests {
         assert_eq!(home.group_members("web").unwrap().len(), 3);
         assert_eq!(home.group_of("web-3"), Some(("web".into(), 3, 2)));
         assert_eq!(home.group_of("web-4"), None);
+        // 認証情報のディレクトリはグループで 1 つ（メンバーには同じ場所がマウントされる）
+        let m = home.group_auth_mounts("web-3");
+        assert_eq!(m, home.group_auth_mounts("web-1"));
+        assert!(m[0].ends_with("/groups/web/auth/.claude:/workspace/.botness-home/.claude"), "{m:?}");
+        assert!(home.groups_dir().join("web/auth/.config/gh").is_dir());
+        assert!(home.group_auth_mounts("solo").is_empty());
         std::fs::remove_dir_all(&home.root).unwrap();
     }
 }

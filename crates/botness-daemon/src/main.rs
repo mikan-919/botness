@@ -357,7 +357,7 @@ impl Daemon {
             cpus: cfg.cpus,
             pids_limit: cfg.pids_limit,
             network: cfg.network.clone(),
-            mounts: cfg.mounts.clone(),
+            mounts: cfg.mounts.iter().cloned().chain(self.home.group_auth_mounts(&cfg.bot_id)).collect(),
         }
     }
 
