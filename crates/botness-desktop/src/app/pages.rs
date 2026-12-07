@@ -838,8 +838,9 @@ impl BotnessApp {
             .when(self.model_picker_open, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
             .when(!self.model_picker_open, |d| d.hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
             .child(Icon::new(Ico::Brain).size_3p5().text_color(if self.model_picker_open { c(pal::AMBER) } else { c(pal::FAINT) }))
-            .child(div().truncate().child(b.model_id.clone()))
-            .child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT)))
+            // ACP の Bot はエージェントがモデルを選ぶので、モデル名の代わりに harness を出し、ピッカーは開かない
+            .child(div().truncate().child(if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_id.clone() }))
+            .when(!b.harness.starts_with("acp:"), |d| d.child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT))))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)));
         let perm = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
         let (perm_label, perm_color) = match perm {

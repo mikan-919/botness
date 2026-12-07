@@ -169,6 +169,8 @@ const JA: &[(&str, &str)] = &[
     ("Search models", "モデルを検索"),
     ("Loading models…", "モデルの一覧を取得しています…"),
     ("Couldn't list models ({e}). Check the API key, or type the model id.", "モデルの一覧を取得できませんでした（{e}）。API キーを確かめるか、モデル名を入力してください。"),
+    ("Couldn't list models ({e}). Type the model id.", "モデルの一覧を取得できませんでした（{e}）。モデル名を入力して Enter で切り替えます。"),
+    ("Switch model", "モデルを切り替える"),
     ("The provider returned no models. Type the model id.", "プロバイダからモデルが返りませんでした。モデル名を入力してください。"),
     ("OpenAI compatible", "OpenAI 互換"),
     ("Create bot", "Bot を作る"),

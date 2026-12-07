@@ -220,6 +220,9 @@ pub struct BotSummary {
     /// 使用中のプロバイダ名（config.toml の [providers.<name>]）
     #[serde(default)]
     pub provider_name: String,
+    /// Bot を動かす仕組み（"builtin" か "acp:<agent>"）。ACP の Bot では model_id を使わない
+    #[serde(default)]
+    pub harness: String,
 }
 
 /// `.botness/project.toml` で定義されたプロジェクト共通スクリプト
@@ -446,6 +449,8 @@ pub enum TuiToDaemon {
     Setup { provider: String, base_url: Option<String>, model_id: String, api_key: String, bot_id: String, name: String },
     /// プロバイダのモデル一覧 API を呼び、Models で返す（provider は Setup と同じ）。request_id は Models にそのまま返す
     ListModels { request_id: String, provider: String, base_url: Option<String>, api_key: String },
+    /// bot_id が使っているプロバイダ（設定済みのキー）のモデル一覧を Models で返す（モデルの切り替え用）
+    ListBotModels { request_id: String, bot_id: String },
     /// 直近 days 日（今日を含む）の LLM の使用量を Usage で返す。日の区切りは tz_offset_min（UTC からの分）で決める
     GetUsage { days: u32, tz_offset_min: i32 },
     /// Web Push の applicationServerKey（VAPID の公開鍵）を PushKey で返す

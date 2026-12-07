@@ -99,6 +99,8 @@ const WS_MIN_WINDOW: f32 = 1100.;
 
 /// ストリーム出力のうち持っておく末尾の行数
 const LIVE_KEEP_LINES: usize = 200;
+/// プロバイダから取ったモデル一覧か、取れなかった理由
+type ModelList = Result<Vec<String>, String>;
 /// 実行中のツールの出力を何行出すかの選択肢（設定画面）
 const OUTPUT_LINE_CHOICES: [usize; 4] = [1, 3, 10, 30];
 /// 開閉の矢印の回転と、開いた中身が現れるまでの時間
@@ -234,6 +236,8 @@ pub struct BotnessApp {
     /// T3 Code 風のインライン・モデル切替ピッカー
     model_picker_open: bool,
     model_picker_input: Entity<InputState>,
+    /// ピッカーを開いたときに取りに行った、その Bot のプロバイダのモデル一覧（要求 id と、届いた結果。None なら取得中）
+    picker_models: Option<(String, Option<ModelList>)>,
     /// Orca 風の 2 Bot 同時表示スプリットペイン
     split_bot: Option<String>,
     split_list: ListState,
@@ -384,11 +388,16 @@ impl BotnessApp {
                 }
             }),
             cx.subscribe_in(&model_picker_input, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    let m = this.model_picker_input.read(cx).value().trim().to_string();
-                    if !m.is_empty() {
-                        this.apply_inline_model(m, window, cx);
+                match ev {
+                    InputEvent::PressEnter { .. } => {
+                        let m = this.model_picker_input.read(cx).value().trim().to_string();
+                        if !m.is_empty() {
+                            this.apply_inline_model(m, window, cx);
+                        }
                     }
+                    // 打った文字で一覧を絞り込む
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
                 }
             }),
             // API キーや URL を打ち終えたら、モデルの一覧を取りに行く
@@ -522,6 +531,7 @@ impl BotnessApp {
             diff_draft_comments: vec![],
             model_picker_open: false,
             model_picker_input,
+            picker_models: None,
             split_bot: None,
             split_list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
             split_rows: vec![],
@@ -621,7 +631,12 @@ impl BotnessApp {
                     self.global_input.update(cx, |s, cx| s.set_value(toml, window, cx));
                 }
                 DaemonToTui::Models { request_id, models, error } => {
-                    if self.setup.models_req.as_ref().is_some_and(|(id, _)| *id == request_id) {
+                    if let Some((_, got)) = self.picker_models.as_mut().filter(|(id, _)| *id == request_id) {
+                        *got = Some(match error {
+                            Some(e) => Err(e),
+                            None => Ok(models),
+                        });
+                    } else if self.setup.models_req.as_ref().is_some_and(|(id, _)| *id == request_id) {
                         match error {
                             Some(e) => self.setup.models_note = Some(tf("Couldn't list models ({e}). Check the API key, or type the model id.", &[("e", &e)])),
                             None => self.show_models(models, window, cx),
@@ -1155,15 +1170,23 @@ impl BotnessApp {
 
     /// T3 Code 風のインライン・モデル切替ピッカーを開閉する
     fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // ACP の Bot はモデルを使わない（エージェントが自分で選ぶ）
+        if self.model.selected_bot().is_some_and(|b| b.harness.starts_with("acp:")) {
+            return;
+        }
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.stash_open = false;
             if let Some(b) = self.model.selected_bot() {
-                let cur_model = b.model_id.clone();
+                let bot_id = b.bot_id.clone();
+                // 入力欄は空にして、一覧の全体が見えるようにする（打つと絞り込む）
                 self.model_picker_input.update(cx, |s, cx| {
-                    s.set_value(cur_model, window, cx);
+                    s.set_value("", window, cx);
                     s.focus(window, cx);
                 });
+                let request_id = format!("picker-{bot_id}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+                self.picker_models = Some((request_id.clone(), None));
+                self.send(TuiToDaemon::ListBotModels { request_id, bot_id });
             }
         }
         cx.notify();
@@ -1182,7 +1205,8 @@ impl BotnessApp {
         };
         self.send(TuiToDaemon::SetBotModel { bot_id: bot_id.clone(), provider, model_id });
         self.model_picker_open = false;
-        self.model.set_status(format!("Switched {bot_id} model → {spec}"));
+        // 切り替えられたかは daemon の返事（BotConfig か Error）で分かるので、ここでは「切り替え中」とだけ出す
+        self.model.set_status(format!("Switching {bot_id} model → {spec}…"));
         self.prompt.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }

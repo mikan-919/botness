@@ -298,6 +298,7 @@ fn summary(home: &Home, store: &Store, id: &str) -> Option<BotSummary> {
                 icon: look.as_ref().and_then(|c| c.icon.clone()),
                 permission_mode: look.as_ref().map(|c| c.permission_mode.clone()).unwrap_or_else(|| "ask".into()),
                 provider_name: look.as_ref().map(|c| c.provider_name.clone()).unwrap_or_default(),
+                harness: look.as_ref().map(|c| c.harness.clone()).unwrap_or_default(),
             }))
         })
         .ok()
@@ -1579,6 +1580,18 @@ impl Daemon {
                     });
                 });
             }
+            TuiToDaemon::ListBotModels { request_id, bot_id } => {
+                known(&bot_id)?;
+                let cfg = config::load_bot(&self.home, Some(&bot_id)).map_err(anyhow::Error::msg)?;
+                let llm = Llm::from_provider(&cfg.provider, &config::load_env(&self.home));
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(match llm.list_models().await {
+                        Ok(models) => DaemonToTui::Models { request_id, models, error: None },
+                        Err(e) => DaemonToTui::Models { request_id, models: vec![], error: Some(format!("{e:#}")) },
+                    });
+                });
+            }
             TuiToDaemon::Setup { provider, base_url, model_id, api_key, bot_id, name } => {
                 let (pname, kind, key_env) = setup::provider(&provider)?;
                 let (model_id, api_key) = (model_id.trim(), api_key.trim());
@@ -1607,10 +1620,18 @@ impl Daemon {
                 known(&bot_id)?;
                 let model_id = model_id.trim().to_string();
                 anyhow::ensure!(!model_id.is_empty(), "model_id cannot be empty");
+                // 「provider/model」の provider は、config.toml に定義されたプロバイダ名のときだけそう読む。
+                // それ以外は名前に / を含むモデル（deepseek-ai/deepseek-v4.1-flash など）の一部なので、元に戻す
+                let defined = config::load_global(&self.home).map(|g| g.providers).unwrap_or_default();
+                let (provider, model_id) = match provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(p) if defined.contains_key(p) => (Some(p.to_string()), model_id),
+                    Some(p) => (None, format!("{p}/{model_id}")),
+                    None => (None, model_id),
+                };
                 let path = self.home.bot_dir(&bot_id).join("bot.toml");
                 let old = std::fs::read_to_string(&path)?;
                 let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
-                if let Some(p) = provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(p) = &provider {
                     doc["model_provider"] = toml_edit::value(p);
                 }
                 doc["model_id"] = toml_edit::value(&model_id);

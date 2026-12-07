@@ -177,17 +177,19 @@ impl BotnessApp {
             return None;
         }
         let cur = self.model.selected_bot().map(|b| b.model_id.clone()).unwrap_or_default();
-        let mut models: Vec<String> = Vec::new();
-        for b in &self.model.bots {
-            if !b.model_id.is_empty() && !models.contains(&b.model_id) {
-                models.push(b.model_id.clone());
-            }
+        // その Bot のプロバイダが返したモデル一覧を、打った文字で絞り込む。今のモデルを先頭に置く
+        let typed = self.model_picker_input.read(cx).value().trim().to_lowercase();
+        let fetched = self.picker_models.as_ref().and_then(|(_, r)| r.as_ref());
+        let mut models: Vec<String> = vec![cur.clone()];
+        if let Some(Ok(list)) = fetched {
+            models.extend(list.iter().filter(|m| **m != cur).cloned());
         }
-        for preset in ["claude-sonnet-4-5", "claude-opus-4-1", "gpt-5", "gpt-5-mini", "gemini-2.5-pro", "gemini-2.5-flash"] {
-            if !models.iter().any(|m| m == preset) {
-                models.push(preset.into());
-            }
-        }
+        let models: Vec<String> = models.into_iter().filter(|m| !m.is_empty() && (typed.is_empty() || m.to_lowercase().contains(&typed))).take(200).collect();
+        let note = match fetched {
+            None => Some(t("Loading models…").to_string()),
+            Some(Err(e)) => Some(tf("Couldn't list models ({e}). Type the model id.", &[("e", e)])),
+            Some(Ok(_)) => None,
+        };
         let mono = cx.theme().mono_font_family.clone();
         let list = models.into_iter().enumerate().map(|(i, m)| {
             let active = m == cur;
@@ -230,7 +232,7 @@ impl BotnessApp {
                             h_flex()
                                 .px_1()
                                 .items_center()
-                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child("Switch model"))
+                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Switch model")))
                                 .child(
                                     div()
                                         .id("model-picker-close")
@@ -248,7 +250,7 @@ impl BotnessApp {
                                 ),
                         )
                         .child(Input::new(&self.model_picker_input).text_xs())
-                        .child(div().px_1().text_xs().text_color(c(pal::FAINT)).child("Type model or provider/model + Enter"))
+                        .children(note.map(|n| div().px_1().text_xs().text_color(c(pal::FAINT)).child(n)))
                         .child(v_flex().max_h(px(220.)).overflow_y_scrollbar().gap_0p5().children(list)),
                 )
                 .into_any_element(),
