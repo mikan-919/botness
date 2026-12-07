@@ -793,7 +793,16 @@ impl BotnessApp {
                     .child(div().text_color(c(pal::MUTED)).child(self.model.name_of(&t.target_bot)))
                     .child(div().text_color(c(pal::FAINT)).child("·"))
                     .child(div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::FAINT)).child(t.task_id.clone())),
-            );
+            )
+            // 失敗したタスクは未着手に戻して、空いた Bot に最初からやり直させる
+            .when(t.status == "failed", |d| {
+                let task_id = t.task_id.clone();
+                d.child(h_flex().pt_1().child(button("task-retry", crate::i18n::t("Retry"), Kind::Primary).on_click(cx.listener(move |this, _, _, cx| {
+                    this.send(TuiToDaemon::RetrySharedTask { task_id: task_id.clone() });
+                    this.send(TuiToDaemon::GetSharedTask { task_id: task_id.clone() });
+                    cx.notify();
+                }))))
+            });
         // 待っているタスク・待たれているタスク
         let link_rows = |list: &[botness_protocol::SharedTaskSummary]| -> Vec<AnyElement> {
             list.iter()

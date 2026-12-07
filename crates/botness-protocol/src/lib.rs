@@ -429,6 +429,8 @@ pub enum TuiToDaemon {
     AttachFile { bot_id: String, request_id: String, name: String, data_base64: String },
     /// 共有タスク 1 つの中身を SharedTaskDetail で返す
     GetSharedTask { task_id: String },
+    /// 失敗した shared task を未着手に戻し、最初からやり直させる（失敗の知らせが開いていれば、それも閉じる）
+    RetrySharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
     GetWorkspace { bot_id: String },
     /// 人が使う端末を Bot のコンテナで開く（作業場所で bash）。term_id は画面が決める。出力は TermOutput、終われば TermExit

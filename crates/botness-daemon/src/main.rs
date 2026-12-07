@@ -1356,6 +1356,27 @@ impl Daemon {
                 let paths = tokio::task::spawn_blocking(move || attach::list_files(&root)).await?;
                 let _ = tx.send(DaemonToTui::WorkspaceFiles { bot_id, paths });
             }
+            TuiToDaemon::RetrySharedTask { task_id } => {
+                let t = self.store.with(|db| db.shared_task(&task_id))?.ok_or_else(|| anyhow::anyhow!("unknown shared task `{task_id}`"))?;
+                anyhow::ensure!(t.status == "failed", "only a failed task can be retried (this one is {})", t.status);
+                // 失敗の知らせが開いていれば、その「やり直す」と同じ扱いにして閉じる（受信箱に残さない）
+                let notice = self
+                    .store
+                    .with(|db| db.open_items(None))?
+                    .into_iter()
+                    .find(|i| i.payload["failed_task"].as_str() == Some(task_id.as_str()));
+                match notice {
+                    Some(i) => {
+                        self.engine.resolve_item(&i.item_id, botness_protocol::ItemDecision::Approve)?;
+                    }
+                    None => {
+                        self.store.with(|db| db.reopen_shared_task(&task_id))?;
+                    }
+                }
+                eprintln!("botnessd: shared task {task_id} retried");
+                self.dispatch.notify_one();
+                self.emit(self.snapshot());
+            }
             TuiToDaemon::GetSharedTask { task_id } => {
                 let all = self.store.with(|db| db.shared_tasks(None))?;
                 let t = all.iter().find(|t| t.task_id == task_id).ok_or_else(|| anyhow::anyhow!("unknown shared task `{task_id}`"))?;

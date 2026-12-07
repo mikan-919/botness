@@ -17,6 +17,7 @@ pub const USAGE: &str = "usage: botness ctl <command>
                  | changes <summary> [path:line:comment ...]
   start|stop|cancel|reload <bot>
   delete <bot>                   stop the bot, remove its container and move its files to trash/
+  retry <task>                   put a failed shared task back in the queue to run again from the start
   mode <bot> <ask|auto|plan>     switch a bot's permission mode (bounded by [policy])
   model <bot> [provider/]model   switch a bot's model (and optional provider)
   checkpoint <bot> [label]       create a timeline + git snapshot checkpoint
@@ -136,6 +137,12 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
                 return expect_no_error(&mut c).await;
             }
             wait_ack(&mut c, Duration::from_secs(120)).await
+        }
+        ["retry", task] => {
+            c.send(&TuiToDaemon::Subscribe { bot_id: None }).await?;
+            c.recv().await?;
+            c.send(&TuiToDaemon::RetrySharedTask { task_id: task.to_string() }).await?;
+            wait_ack(&mut c, Duration::from_secs(10)).await
         }
         ["share", bot] => {
             c.send(&TuiToDaemon::CreateGuestLink { bot_id: bot.to_string() }).await?;
