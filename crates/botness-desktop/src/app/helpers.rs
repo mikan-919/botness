@@ -97,7 +97,7 @@ pub(super) fn composer_button(id: &'static str, icon: impl Into<Icon>, tip: &'st
         .rounded(px(8.))
         .cursor_pointer()
         .when(primary, |d| d.bg(c(pal::TEXT)).text_color(c(pal::BG)).hover(|s| s.bg(c(pal::MUTED))))
-        .when(!primary, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+        .when(!primary, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))))
         .child(Icon::new(icon).size_4())
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
 }
@@ -346,6 +346,11 @@ pub(super) fn decode_image(v: &Value) -> Option<std::sync::Arc<gpui::Image>> {
 /// 前に保存した画面の状態（設定の値）
 pub(super) fn saved(name: &str) -> Option<String> {
     botness_client::setting(name).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// 会話の行の時刻。group の行に乗せたときだけ見える（見えない間も場所は取る）
+pub(super) fn hover_time(at: i64, group: &'static str) -> Div {
+    div().flex_none().text_xs().text_color(c(pal::FAINT)).whitespace_nowrap().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(clock_hm(at))
 }
 
 /// 出来事の時刻。今日なら時:分、それより前なら月/日

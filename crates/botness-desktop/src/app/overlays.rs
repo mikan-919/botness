@@ -449,11 +449,11 @@ impl BotnessApp {
             ));
 
         let composer = v_flex()
-            .rounded(px(14.))
-            .bg(c(pal::SIDEBAR))
+            // T3 Code の入力欄: 角丸 16、地より少し明るい面、白 7% の縁、影なし（判断待ちのときは縁を琥珀にする）
+            .rounded(px(16.))
+            .bg(c(pal::SURFACE).opacity(0.5))
             .border_1()
-            .border_color(c(if decision.is_some() { pal::AMBER } else { pal::LINE }))
-            .shadow_sm()
+            .border_color(if decision.is_some() { c(pal::AMBER) } else { gpui::white().opacity(0.07) })
             .overflow_hidden()
             .children(decision)
             .when(more > 0, |d| {

@@ -70,7 +70,7 @@ impl BotnessApp {
                     .into_any_element()
             }
         });
-        let row = self.fold_row(id.clone(), icon, parts, color, running, body, cx);
+        let row = self.fold_row(id.clone(), Some(icon), parts, color, running, body, cx);
         // 実行中のツールが流している出力は、行の下に末尾の数行（設定。既定 1 行）だけ出す
         let bot = self.model.selected.clone().unwrap_or_default();
         let live: Vec<String> = running
@@ -112,7 +112,7 @@ impl BotnessApp {
                     let key = format!("summary-{}", e.seq);
                     let open = self.expanded.contains(&key);
                     return v_flex()
-                        .px_8()
+                        .px(px(LANE_PAD))
                         .py_3()
                         .child(
                             h_flex()
@@ -128,7 +128,7 @@ impl BotnessApp {
                                 .child(div().flex_1().h(px(1.)).bg(c(pal::LINE)))
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
                         )
-                        .when(open, |d| d.child(div().pt_3().pl(px(44.)).text_sm().text_color(c(pal::MUTED)).child(summary)))
+                        .when(open, |d| d.child(div().pt_3().text_sm().text_color(c(pal::MUTED)).child(summary)))
                         .into_any_element();
                 }
                 let source = e.payload["source"].as_str().unwrap_or("user");
@@ -173,18 +173,18 @@ impl BotnessApp {
         }
     }
 
-    /// 番号の列だけ揃えた、見出しの無い詰めた行。Bot への依頼は作業の始まりなので、上を空けて下の作業に寄せる
+    /// 見出しの無い詰めた行。Bot への依頼は作業の始まりなので、上を空けて下の作業に寄せる。
+    /// 時刻は T3 Code と同じく、行に乗せたときだけ右端に出す（いつも並べると時刻の列が目立つ）
     pub(super) fn compact(at: Option<i64>, body: impl IntoElement) -> Div {
         h_flex()
+            .group("compact")
             .items_start()
-            .px_8()
+            .px(px(LANE_PAD))
             .pt_4()
             .pb_0p5()
             .gap_3()
-            .child(
-                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock_hm).unwrap_or_default()),
-            )
             .child(div().flex_1().min_w_0().child(body))
+            .when_some(at, |d, at| d.child(hover_time(at, "compact").pt(px(3.))))
     }
 
     /// Bot や人ではない文（Bot への依頼、botness の注記、共有コンテキスト）を畳んだ 1 行。開くと全文。
@@ -207,7 +207,7 @@ impl BotnessApp {
             .child(text(full))
             .when_some(ctx, |d, (_, ctx)| d.child(div().pt_1().text_xs().text_color(c(pal::FAINT)).child(t("Shared context"))).child(text(&ctx)))
             .into_any_element();
-        self.fold_row(key, icon, parts, c(if prompt { pal::MUTED } else { pal::FAINT }), false, Some(body), cx)
+        self.fold_row(key, Some(icon), parts, c(if prompt { pal::MUTED } else { pal::FAINT }), false, Some(body), cx)
     }
 
     /// 思考 1 つを畳んだ 1 行。脳のアイコンと書き出しだけを薄く出す（開くと全文）
@@ -216,7 +216,7 @@ impl BotnessApp {
         let body = div().text_sm().italic().text_color(c(pal::FAINT)).child(thinking.to_string()).into_any_element();
         let first = thinking.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
         let parts = vec![div().min_w_0().truncate().child(first).into_any_element()];
-        self.fold_row(format!("think-{seq}"), icon, parts, c(pal::FAINT), false, Some(body), cx)
+        self.fold_row(format!("think-{seq}"), Some(icon), parts, c(pal::FAINT), false, Some(body), cx)
     }
 
     /// 続けて呼んだツールをまとめた 1 行（「3 個のコマンドを実行しました」）。開くと 1 つずつの行が並ぶ
@@ -250,7 +250,7 @@ impl BotnessApp {
         let parts = vec![div().min_w_0().truncate().child(label.join(t(", "))).into_any_element()];
         let body = v_flex().gap_1().children(calls.iter().map(|c| self.render_call(c, cx))).into_any_element();
         let key = format!("calls-{}", calls[0]["id"].as_str().unwrap_or(""));
-        self.fold_row(key, icon, parts, c(pal::MUTED), pending && !waiting, Some(body), cx)
+        self.fold_row(key, Some(icon), parts, c(pal::MUTED), pending && !waiting, Some(body), cx)
     }
 
     /// 続けて動いた Bot の応答 1 まとまり。途中の発言はそのまま並べ、続けて呼んだツールは 1 行にまとめる。
@@ -314,7 +314,6 @@ impl BotnessApp {
             Seg::Calls(v) => self.calls_row(&v, cx),
             Seg::Other(el) => el,
         };
-        let menu = || ico(IconName::Menu, c(pal::FAINT)).into_any_element();
         let mut items: Vec<AnyElement> = vec![];
         if active {
             // 今の作業は最近の手順だけを出し、それより前は 1 行に畳む（開くとその行の下に出る）。畳むのは 3 手順以上
@@ -325,18 +324,30 @@ impl BotnessApp {
                 let hidden: usize = segs.iter().map(|s| if let Seg::Calls(v) = s { v.len() } else { 1 }).sum();
                 let body = self.expanded.contains(&earlier_key).then(|| v_flex().gap_1().children(segs.into_iter().map(|s| render_seg(s, cx))).into_any_element());
                 let parts = vec![div().min_w_0().truncate().child(tf("{n} earlier steps", &[("n", &hidden)])).into_any_element()];
-                items.push(self.fold_row(earlier_key, menu(), parts, c(pal::FAINT), false, body, cx));
+                items.push(self.fold_row(earlier_key, None, parts, c(pal::FAINT), false, body, cx));
                 items.extend(recent.into_iter().map(|s| render_seg(s, cx)));
             } else {
                 items.extend(segs.into_iter().map(|s| render_seg(s, cx)));
             }
         } else if !segs.is_empty() {
-            // 終わった作業は 1 行に畳む。中の行は開いたときだけ作る
+            // 終わった作業は、かかった時間とツールの回数を添えた 1 行に畳む（T3 Code の「Worked for 2m」の行）。中の行は開いたときだけ作る
             let log_key = format!("log-{key}");
             let body = self.expanded.contains(&log_key).then(|| v_flex().gap_1().children(segs.into_iter().map(|s| render_seg(s, cx))).into_any_element());
-            let label = if n_calls > 0 { tf("Work log ({n} tool calls)", &[("n", &n_calls)]) } else { t("Work log").to_string() };
+            let secs = match (entries.first(), entries.last()) {
+                (Some(a), Some(b)) => ((b.created_at - a.created_at).max(0) / 1000) as u64,
+                _ => 0,
+            };
+            let time = fmt_secs(secs);
+            let label = match (secs > 0, n_calls > 0) {
+                (true, true) => tf("Work log ({time}, {n} tool calls)", &[("time", &time), ("n", &n_calls)]),
+                (true, false) => tf("Work log ({time})", &[("time", &time)]),
+                (false, true) => tf("Work log ({n} tool calls)", &[("n", &n_calls)]),
+                (false, false) => t("Work log").to_string(),
+            };
             let parts = vec![div().min_w_0().truncate().child(label).into_any_element()];
-            items.push(self.fold_row(log_key, menu(), parts, c(pal::MUTED), false, body, cx));
+            let log = self.fold_row(log_key, None, parts, c(pal::MUTED), false, body, cx);
+            // 返答が続くときは、作業と返答の間に細い線を引く
+            items.push(if answer.is_some() { div().pb_2().mb_1().border_b_1().border_color(c(pal::LINE)).child(log).into_any_element() } else { log });
         }
         // 流れている思考は、最新の 1 行だけを幅で切って出す（記録された思考と同じく、全文は確定後に開いて読む）
         let thought = live.then(|| self.model.live_thinking.get(&bot)).flatten().and_then(|t| t.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);

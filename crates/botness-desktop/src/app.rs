@@ -60,13 +60,17 @@ pub fn c(hex: u32) -> Hsla {
     theme::color(hex)
 }
 
-/// 本文の列の最大幅（1 行が長くなりすぎないように）
+/// ページ（出来事・設定など）の列の最大幅
 const COLUMN: f32 = 820.;
-/// 通し番号の溝と間隔の幅。見出し・判断の帯・入力欄を本文の左端にそろえる
-const GUTTER: f32 = 44.;
-/// 本文の列（最大 COLUMN 幅）を中央に置く。子の幅が決まるので長い文も折り返す
+/// 会話の本文の最大幅と、その左右の余白（T3 Code の --chat-content-max-width: 46rem）。
+/// 会話の行・判断待ち・入力欄の縁は、どれもこの幅の左右の端にそろえる
+const LANE: f32 = 736.;
+const LANE_PAD: f32 = 24.;
+/// サイドバーの幅（T3 Code のスレッド一覧の既定 16rem）
+const SIDEBAR_W: f32 = 256.;
+/// 会話の本文の列（最大 LANE 幅と左右の余白）を中央に置く。子の幅が決まるので長い文も折り返す
 fn centered(child: impl IntoElement) -> Div {
-    h_flex().w_full().justify_center().child(div().w_full().max_w(px(COLUMN)).min_w_0().child(child))
+    h_flex().w_full().justify_center().child(div().w_full().max_w(px(LANE + 2. * LANE_PAD)).min_w_0().child(child))
 }
 
 /// 秘密の n 番目の欄に出す名前と入力例（2 欄以上なら何欄目か）
@@ -114,8 +118,12 @@ type ModelList = Result<Vec<String>, String>;
 const OUTPUT_LINE_CHOICES: [usize; 4] = [1, 3, 10, 30];
 /// 開閉の矢印の回転と、開いた中身が現れるまでの時間
 const MORPH: Duration = Duration::from_millis(220);
-/// サイドバーの Bot の行の高さ（選んだ行の背景を行の番号から置くので揃える）
-const BOT_ROW: f32 = 32.;
+/// サイドバーの行の高さ（T3 Code の h-9。選んだ行の背景を行の番号から置くので、Bot もグループの見出しも同じ高さ）
+const BOT_ROW: f32 = 36.;
+/// サイドバーの行の内側の左右の余白、アイコンと文字の間、アイコン（アバター）の幅（T3 Code の px-2.5・gap-2.5）
+const ROW_PAD: f32 = 10.;
+const ROW_GAP: f32 = 10.;
+const ROW_ICON: f32 = 18.;
 /// 返答で終わっていない作業のまとまりで、畳まずに出す最近の手順の数
 const RECENT_STEPS: usize = 4;
 /// 伸ばしながら出す中身の高さが分からないときの仮の値
@@ -1752,7 +1760,7 @@ impl BotnessApp {
     /// サイドバーで選んだ Bot の行の背景。選び直した直後は前の行の位置から補間して動かす
     fn sel_highlight(&self) -> Option<AnyElement> {
         let to = self.sel_ix? as f32 * BOT_ROW;
-        let hl = div().absolute().left(px(8.)).right(px(8.)).h(px(BOT_ROW)).rounded(px(6.)).bg(c(pal::SURFACE));
+        let hl = div().absolute().left(px(8.)).right(px(8.)).h(px(BOT_ROW)).rounded(px(8.)).bg(c(pal::SURFACE));
         Some(match self.sel_from {
             Some((Some(from), at)) if at.elapsed() < MORPH => {
                 let from = from as f32 * BOT_ROW;
@@ -2195,11 +2203,11 @@ impl Render for BotnessApp {
                             .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))),
                     );
                 let composer = v_flex()
-                    .rounded(px(14.))
-                    .bg(c(pal::SIDEBAR))
+                    // T3 Code の入力欄: 角丸 16、地より少し明るい面、白 7% の縁、影なし（判断待ちのときは縁を琥珀にする）
+                    .rounded(px(16.))
+                    .bg(c(pal::SURFACE).opacity(0.5))
                     .border_1()
-                    .border_color(c(if decision.is_some() { pal::AMBER } else { pal::LINE }))
-                    .shadow_sm()
+                    .border_color(if decision.is_some() { c(pal::AMBER) } else { gpui::white().opacity(0.07) })
                     .overflow_hidden()
                     .children(decision)
                     .when(more > 0, |d| {
@@ -2263,8 +2271,8 @@ impl Render for BotnessApp {
                     .size_full()
                     .relative()
                     .child(self.render_header())
-                    .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx)))
-                    .when(sel.is_none(), |d| d.children(self.render_setup(cx)))
+                    .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx).map(centered)))
+                    .when(sel.is_none(), |d| d.children(self.render_setup(cx).map(centered)))
                     .child(
                         v_flex()
                             .flex_1()
@@ -2324,7 +2332,7 @@ impl Render for BotnessApp {
                 side_w = if side.is_some() { panel_w } else { 0. };
                 let split_pane = self.render_split_pane(window, cx);
                 let main_area = if let Some(sp) = split_pane {
-                    let avail = (f32::from(view.width) - 232. - side_w).max(400.);
+                    let avail = (f32::from(view.width) - SIDEBAR_W - side_w).max(400.);
                     let left_w = (avail * self.split_ratio).clamp(260., (avail - 260.).max(260.));
                     // メイン Bot のツールバーが右ペインの Swap / × に重ならないよう、右ペイン分だけ左へ寄せる
                     side_w += (avail - left_w).max(0.);
@@ -2410,8 +2418,8 @@ impl Render for BotnessApp {
                     Drag::Term => this.term_height = (f32::from(view.height) - f32::from(ev.position.y)).clamp(120., f32::from(view.height) * 0.7),
                     Drag::Split => {
                         let sw = if this.diff_pane.is_some() { this.ws_width } else { 0. };
-                        let avail = (f32::from(view.width) - 232. - sw).max(400.);
-                        let x = f32::from(ev.position.x) - 232.;
+                        let avail = (f32::from(view.width) - SIDEBAR_W - sw).max(400.);
+                        let x = f32::from(ev.position.x) - SIDEBAR_W;
                         this.split_ratio = (x / avail).clamp(0.25, 0.75);
                     }
                 }

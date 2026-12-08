@@ -775,28 +775,28 @@ impl BotnessApp {
         wrap(body).into_any_element()
     }
 
-    /// 発言者名と本文を、左の通し番号の溝とそろえて並べる
+    /// 発言者名と本文を、会話の本文の幅に並べる。at があれば、行に乗せたときだけ下の右端に時刻を出す（T3 Code の吹き出しと同じ）
     pub(super) fn turn(at: Option<i64>, who: Option<impl IntoElement>, body: impl IntoElement) -> Div {
-        h_flex()
-            .items_start()
-            .px_8()
+        v_flex()
+            .group("turn")
+            .px(px(LANE_PAD))
             // 発言はやり取りの始まりなので上を空ける（Bot の作業のまとまりは呼ぶ側で詰める）
             .pt_4()
             .pb_1()
-            .gap_3()
-            .child(
-                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock_hm).unwrap_or_default()),
-            )
-            .child(v_flex().flex_1().min_w_0().gap_1().children(who).child(body))
+            .gap_1()
+            .children(who)
+            .child(body)
+            .when_some(at, |d, at| d.child(h_flex().justify_end().child(hover_time(at, "turn"))))
     }
 
     /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す。
-    /// 色を指定していない部品は color で描き、行に乗せると明るくする
+    /// 色を指定していない部品は color で描き、行に乗せると明るくする。アイコンの無い行（作業の記録の見出し）は、
+    /// 見出しも開いた中身も本文の左端から始める
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fold_row(
         &self,
         key: String,
-        icon: AnyElement,
+        icon: Option<AnyElement>,
         parts: Vec<AnyElement>,
         color: Hsla,
         pulse: bool,
@@ -804,6 +804,7 @@ impl BotnessApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let open = self.expanded.contains(&key);
+        let indent = if icon.is_some() { 26. } else { 0. };
         let k = key.clone();
         // 部品をこの行の flex に直接並べる。間に箱を挟むと長いコマンドが省略されずに列からはみ出す
         let row = h_flex()
@@ -817,7 +818,7 @@ impl BotnessApp {
             .text_color(color)
             .cursor_pointer()
             .hover(|s| s.text_color(c(pal::TEXT)))
-            .child(div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(icon))
+            .children(icon.map(|i| div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(i)))
             .children(parts)
             // 開閉の矢印は、行に乗せたときと開いているときだけ出す（全部の行に並ぶとうるさい）
             .child(
@@ -841,7 +842,7 @@ impl BotnessApp {
             .w_full()
             .min_w_0()
             .child(row)
-            .when_some(body.filter(|_| open), |d, b| d.child(self.appear(&key, div().pl(px(26.)).pt_1().pb_1p5().child(b))))
+            .when_some(body.filter(|_| open), |d, b| d.child(self.appear(&key, div().pl(px(indent)).pt_1().pb_1p5().child(b))))
             .into_any_element()
     }
 }

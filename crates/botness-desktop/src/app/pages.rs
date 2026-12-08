@@ -117,17 +117,18 @@ impl BotnessApp {
         let status = [BotStatus::Error, BotStatus::WaitingItem, BotStatus::Running].into_iter().find(|s| bots.iter().any(|b| b.status == *s)).unwrap_or(BotStatus::Idle);
         let key = format!("group-{name}");
         let toggle = name.clone();
+        // T3 Code のフォルダの見出しと同じく、名前は中太の明るい字にしてメンバーの行と分ける
         h_flex()
             .id(("group", rix))
             .mx_2()
-            .px_2()
+            .px(px(ROW_PAD))
             .h(px(BOT_ROW))
-            .gap_2()
-            .rounded(px(6.))
+            .gap(px(ROW_GAP))
+            .rounded(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(c(pal::HOVER)))
-            .child(div().w(px(20.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
-            .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::MUTED)).child(name))
+            .child(div().w(px(ROW_ICON)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
+            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT).opacity(0.9)).child(name))
             .when(blocking > 0, |d| d.child(badge(blocking, true)))
             .child(status_dot(("group-dot", rix), status))
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -145,17 +146,17 @@ impl BotnessApp {
         let nav = |id: &'static str, icon: Icon, label: &'static str, on: bool, count: usize, amber: bool| {
             h_flex()
                 .id(id)
-                .h(px(30.))
+                .h(px(BOT_ROW))
                 .mx_2()
-                .px_2()
-                .gap_2()
+                .px(px(ROW_PAD))
+                .gap(px(ROW_GAP))
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(8.))
                 .text_sm()
                 .cursor_pointer()
                 .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
                 .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                .child(icon.size_4().text_color(if on { c(pal::TEXT) } else { c(pal::FAINT) }))
+                .child(div().w(px(ROW_ICON)).flex_none().flex().justify_center().child(icon.size_4().text_color(if on { c(pal::TEXT) } else { c(pal::FAINT) })))
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .when(count > 0, |d| d.child(badge(count, amber)))
         };
@@ -178,19 +179,27 @@ impl BotnessApp {
             } else {
                 c(pal::MUTED)
             };
+            // T3 Code の一覧と同じく、選んでいない・動いていない Bot のアバターは薄くして一歩下げる（行に乗せると戻す）
+            let recede = !is_sel && matches!(b.status, BotStatus::Idle | BotStatus::Sleeping | BotStatus::Stopped);
             h_flex()
                 .id(("bot", ix))
                 // 横に並べて開くボタンは、行に乗せたときと開いているときだけ出す
                 .group("bot-row")
                 .mx_2()
-                .pl(px(if nested { 48. } else { 8. }))
-                .pr_2()
+                // メンバーの名前は、グループの名前より一段下げる
+                .pl(px(if nested { ROW_PAD + ROW_ICON + ROW_GAP + 12. } else { ROW_PAD }))
+                .pr(px(ROW_PAD))
                 .h(px(BOT_ROW))
-                .gap_2()
-                .rounded(px(6.))
+                .gap(px(ROW_GAP))
+                .rounded(px(8.))
                 .cursor_pointer()
                 .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .when(!nested, |d| d.child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.)))
+                .when(!nested, |d| {
+                    d.child(
+                        avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, ROW_ICON)
+                            .when(recede, |a| a.opacity(0.5).group_hover("bot-row", |s| s.opacity(1.))),
+                    )
+                })
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(name_color).child(label))
                 .when(!is_sel, |d| {
                     d.child(
@@ -243,10 +252,11 @@ impl BotnessApp {
                 window.focus(&this.new_bot_input.focus_handle(cx));
                 cx.notify();
             }));
+        // 見出しと名前は、行の中の文字と同じ左端（サイドバーの端から 8 + 10）に置く
         let bots_heading = h_flex()
-            .pl_4()
+            .pl(px(8. + ROW_PAD))
             .pr_3()
-            .pt_5()
+            .pt_4()
             .pb_1()
             .items_center()
             .child(div().flex_1().text_xs().text_color(c(pal::FAINT)).child(t("Bots")))
@@ -266,30 +276,31 @@ impl BotnessApp {
         });
         let open_tasks = self.model.tasks.iter().filter(|t| t.status != "done").count();
         v_flex()
-            .w(px(232.))
+            .w(px(SIDEBAR_W))
             .h_full()
             .flex_none()
             .bg(c(pal::SIDEBAR))
             .border_r_1()
             .border_color(c(pal::LINE))
-            // 名前と、つないでいる botnessd の場所（同じ行の右に薄く）
+            // 名前と、つないでいる botnessd の場所（同じ行の右に薄く）。高さは右の列の見出しの帯（52px）にそろえる
             .child(
                 h_flex()
-                    .px_4()
-                    .pt_5()
-                    .pb_1()
+                    .h(px(SIDE_TOP))
+                    .flex_none()
+                    .pl(px(8. + ROW_PAD))
+                    .pr_4()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_none().text_lg().font_weight(FontWeight::SEMIBOLD).child("botness"))
+                    .child(div().flex_none().text_base().font_weight(FontWeight::SEMIBOLD).child("botness"))
                     .when_some(self.model.daemon_host.clone().filter(|_| connected), |d, host| {
-                        d.child(div().flex_1().min_w_0().pt(px(3.)).text_right().truncate().text_xs().text_color(c(pal::FAINT)).child(host))
+                        d.child(div().flex_1().min_w_0().text_right().truncate().text_xs().text_color(c(pal::FAINT)).child(host))
                     }),
             )
-            .when_some(conn, |d, msg| d.child(div().px_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
+            .when_some(conn, |d, msg| d.child(div().pl(px(8. + ROW_PAD)).pr_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
             // 全 Bot にまたがるページ: 出来事（未読の数）、判断待ち（待っている数）、共有タスク（終わっていない数）
             .child(
                 v_flex()
-                    .pt_3()
+                    .pt_1()
                     .gap_0p5()
                     .child(nav("activity", Icon::new(IconName::Bell), t("Events"), self.activity_page, self.activity_unread(), false).on_click(cx.listener(|this, _, _, cx| this.open_activity(cx))))
                     .child(nav("inbox", Icon::new(IconName::Inbox), t("Waiting on you"), self.inbox, self.model.items.len(), true).on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))))
@@ -336,7 +347,7 @@ impl BotnessApp {
                 .absolute()
                 .left(px(10.))
                 .bottom(px(10.))
-                .w(px(232. - 20.))
+                .w(px(SIDEBAR_W - 20.))
                 .px_3()
                 .py_2()
                 .rounded(px(10.))
@@ -444,8 +455,13 @@ impl BotnessApp {
                 k if k.starts_with("resolved:") => tf("Closed ({status})", &[("status", &status_word_item(&k[9..]))]),
                 k => k.to_string(),
             };
-            // 依頼の本文には botness が前に付けた共有コンテキストの更新や [shared_task …] の行があるので、それを飛ばした最初の行
-            let text = if e.title.is_empty() { first_line(&split_context(&e.text, None).1) } else { e.title.clone() };
+            // 依頼の本文には botness が前に付けた共有コンテキストの更新や [shared_task …] の行があるので、それを飛ばした最初の行。
+            // 人の判断を伝えた文は、会話の画面と同じ日本語の 1 文にする
+            let text = match (e.title.is_empty(), e.kind.as_str()) {
+                (false, _) => e.title.clone(),
+                (true, "woke:item_decision") => note_summary(&split_context(&e.text, None).1),
+                (true, _) => first_line(&split_context(&e.text, None).1),
+            };
             let unread = e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"));
             let at = div().text_xs().text_color(c(pal::FAINT)).child(clock_hm(e.at)).into_any_element();
             body = body.child(row(format!("act-{ix}"), &e.bot_id, at, label, text, unread));
@@ -807,10 +823,9 @@ impl BotnessApp {
         });
         Some(
             v_flex()
-                .px_8()
-                .pl(px(32. + GUTTER))
+                .px(px(LANE_PAD))
                 .gap_3()
-                .max_w(px(560. + 32. + GUTTER))
+                .max_w(px(560. + 2. * LANE_PAD))
                 .child(div().text_color(c(pal::TEXT)).child(t("Which WSL distribution should run botnessd?")))
                 .child(div().text_sm().text_color(c(pal::MUTED)).child(t("botness installs botnessd into ~/.botness/bin of the distribution you pick and starts it there. Docker must work inside it.")))
                 .child(v_flex().rounded(px(12.)).overflow_hidden().bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
@@ -857,10 +872,9 @@ impl BotnessApp {
         }));
         Some(
             v_flex()
-                .px_8()
-                .pl(px(32. + GUTTER))
+                .px(px(LANE_PAD))
                 .gap_4()
-                .max_w(px(640. + 32. + GUTTER))
+                .max_w(px(640. + 2. * LANE_PAD))
                 .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Set up your first bot")))
                 .child(div().text_sm().text_color(c(pal::MUTED)).child(t(
                     "Pick the model provider and paste its API key. The key is saved to ~/.botness/.env on the machine running botnessd, and the provider becomes the default for every bot in config.toml.",
@@ -891,7 +905,7 @@ impl BotnessApp {
                 Conn::Connected => t("Pick a bot on the left to see what it is doing."),
                 _ => t("Waiting for botnessd. Start it with `botnessd` and this window connects on its own."),
             };
-            return h_flex().px_8().pl(px(32. + GUTTER)).pt_8().pb_4().child(div().text_color(c(pal::MUTED)).child(msg));
+            return centered(div().px(px(LANE_PAD)).pt_8().pb_4().text_color(c(pal::MUTED)).child(msg));
         };
         let status_color = match b.status {
             BotStatus::WaitingItem => c(pal::AMBER),
@@ -1133,8 +1147,7 @@ impl BotnessApp {
         });
         Some(
             div()
-                .pr_8()
-                .pl(px(32. + GUTTER))
+                .px(px(LANE_PAD))
                 .pb_2()
                 .child(
                     v_flex()
@@ -1189,8 +1202,7 @@ impl BotnessApp {
         );
         Some(
             h_flex()
-                .pl(px(32. + GUTTER))
-                .pr_8()
+                .px(px(LANE_PAD))
                 .pb_2()
                 .gap_2()
                 .items_center()
