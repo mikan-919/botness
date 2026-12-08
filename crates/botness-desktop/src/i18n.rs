@@ -415,6 +415,84 @@ const JA: &[(&str, &str)] = &[
     ("Output", "出力"),
     ("Cache read", "キャッシュ読み"),
     ("Cost", "費用"),
+    // ワークスペース欄・差分
+    ("Workspace", "ワークスペース"),
+    ("clean", "変更なし"),
+    ("{n} uncommitted", "未コミット {n} 件"),
+    ("… {n} more", "… ほか {n} 件"),
+    ("interrupted", "中断"),
+    ("{n} files", "{n} ファイル"),
+    ("Save", "保存"),
+    ("Checkpoints", "チェックポイント"),
+    ("Saved a checkpoint", "チェックポイントを保存しました"),
+    ("Save a checkpoint", "チェックポイントを保存"),
+    ("Saved a checkpoint for {bot}", "{bot} のチェックポイントを保存しました"),
+    ("Rewind", "巻き戻す"),
+    ("With files", "ファイルも戻す"),
+    ("Rewound {bot} to {checkpoint}", "{bot} を「{checkpoint}」まで巻き戻しました"),
+    ("Rewound {bot} to {checkpoint} and restored the files", "{bot} を「{checkpoint}」まで巻き戻し、ファイルも戻しました"),
+    ("Pick a checkpoint in the workspace panel to rewind", "ワークスペース欄のチェックポイントから巻き戻せます"),
+    ("Unified", "統合"),
+    ("Split", "分割"),
+    ("Send {n}", "{n} 件を送る"),
+    ("Add", "追加"),
+    ("Send to the bot", "Bot に送る"),
+    ("Comment on this line (Enter to add)", "この行へのコメント（Enter で追加）"),
+    ("Sent the review comments to the bot", "レビューのコメントを Bot に送りました"),
+    ("{n} comment(s)", "コメント {n} 件"),
+    ("(no output)", "（出力なし）"),
+    // 入力欄の下の行・退避
+    ("Stash", "退避"),
+    ("Stash ({n})", "退避（{n}）"),
+    ("Stash the draft", "下書きを退避"),
+    ("Stashed drafts", "退避した下書き"),
+    ("No stashed drafts", "退避した下書きはありません"),
+    ("Stashed the draft ({n} saved)", "下書きを退避しました（{n} 件）"),
+    ("(empty)", "（空）"),
+    ("Model id (Enter to switch)", "モデル名（Enter で切り替え）"),
+    ("Switching {bot} to {model}…", "{bot} のモデルを {model} に切り替えています…"),
+    ("Mode must be ask, auto, or plan", "モードは ask、auto、plan のどれかです"),
+    ("{bot} is now in {mode} mode", "{bot} を {mode} モードにしました"),
+    ("Theme", "テーマ"),
+    ("Theme: {name}", "テーマ: {name}"),
+    // 2 つ目の Bot を並べる表示
+    ("Open side by side", "横に並べて開く"),
+    ("Swap", "入れ替える"),
+    ("Stop", "止める"),
+    ("Message {who}…", "{who} にメッセージ…"),
+    // 全体の設定・診断
+    ("Diagnostics", "診断"),
+    ("bot id (a-z 0-9 _ -)", "bot id（a-z 0-9 _ -）"),
+    ("Delete {bot}? Its conversation, memory and container are removed, and unfinished shared tasks for it are dropped. Its settings and workspace are moved to ~/.botness/trash/.", "{bot} を削除しますか？会話・メモリ・コンテナを消し、この Bot 宛ての終わっていない共有タスクも取り下げます。設定とワークスペースは ~/.botness/trash/ に移します。"),
+    ("~/.botness/config.toml: providers, [defaults] and [profiles.*] for every bot. Saving reloads all bots; settings any bot cannot read are rolled back. daemon_tcp and runner_path apply after restarting botnessd.", "~/.botness/config.toml: すべての Bot に効くプロバイダ、[defaults]、[profiles.*]。保存するとすべての Bot が読み直し、読めない設定は元に戻します。daemon_tcp と runner_path は botnessd を起動し直すと効きます。"),
+    ("botnessd v{ver} · protocol v{proto}", "botnessd v{ver} · プロトコル v{proto}"),
+    ("up {time} · this app speaks protocol v{proto} · {route}", "起動から {time} · このアプリはプロトコル v{proto} · {route}"),
+    ("container running · idle {time}", "コンテナ稼働中 · 無操作 {time}"),
+    ("No MCP servers", "MCP サーバーはありません"),
+    ("{transport} · {n} tools", "{transport} · ツール {n} 個"),
+    ("Version mismatch: botnessd v{version} speaks protocol v{proto}, this app expects v{want}", "バージョンが合いません: botnessd v{version} はプロトコル v{proto}、このアプリは v{want} です"),
+    ("default", "既定"),
+    ("botness installs botnessd into ~/.botness/bin of the distribution you pick and starts it there. Docker must work inside it.", "選んだディストリビューションの ~/.botness/bin に botnessd を入れて起動します。その中で Docker が使える必要があります。"),
+    ("Pick the model provider and paste its API key. The key is saved to ~/.botness/.env on the machine running botnessd, and the provider becomes the default for every bot in config.toml.", "モデルのプロバイダを選び、API キーを貼り付けてください。キーは botnessd を動かすマシンの ~/.botness/.env に保存し、プロバイダは config.toml ですべての Bot の既定になります。"),
+    // スラッシュコマンド（slash.rs の desc）
+    ("Ask a quick side question without changing the current plan", "今の計画を変えずに、短い質問をする"),
+    ("Switch the bot's model inline", "Bot のモデルを切り替える"),
+    ("Switch permission mode (plan is kernel read-only)", "承認モードを切り替える（plan はカーネルで読み取り専用）"),
+    ("Save a timeline + git snapshot checkpoint", "タイムラインと git の状態をチェックポイントに保存する"),
+    ("Open Workspace checkpoints to rewind timeline or files", "チェックポイントからタイムラインかファイルを巻き戻す"),
+    ("Stash current draft or pop the latest stashed prompt", "書きかけを退避する（pop で最新を戻す）"),
+    ("Ask this bot to hand off structured context to another bot", "ほかの Bot への引き継ぎを書かせる"),
+    ("Open or refresh the Changes diff pane", "変更の差分を開く"),
+    ("Toggle split view with a second bot", "2 つ目の Bot を並べて表示する"),
+    ("Toggle the container terminal drawer", "コンテナのターミナルを開閉する"),
+    ("Toggle the Workspace panel", "ワークスペース欄を開閉する"),
+    ("Cycle the color theme", "テーマを切り替える"),
+    ("Cancel the bot's current run", "Bot の今の作業を中断する"),
+    ("Ask the bot to condense finished turns", "終わったやり取りを要約させる"),
+    ("Set the bot's working directory", "Bot の作業場所を変える"),
+    ("Reset focus to /workspace", "作業場所を /workspace に戻す"),
+    ("Open daemon & MCP diagnostics", "daemon と MCP の診断を開く"),
+    ("Open bot settings", "Bot の設定を開く"),
 ];
 
 #[cfg(test)]
@@ -459,11 +537,25 @@ mod tests {
 
     #[test]
     fn every_string_has_a_japanese_translation_with_the_same_holes() {
-        let srcs = [include_str!("app.rs"), include_str!("model.rs"), include_str!("bridge.rs"), include_str!("local.rs"), include_str!("settings.rs")];
+        let srcs = [
+            include_str!("app.rs"),
+            include_str!("app/helpers.rs"),
+            include_str!("app/overlays.rs"),
+            include_str!("app/pages.rs"),
+            include_str!("app/slash.rs"),
+            include_str!("app/timeline.rs"),
+            include_str!("app/workspace.rs"),
+            include_str!("model.rs"),
+            include_str!("bridge.rs"),
+            include_str!("local.rs"),
+            include_str!("settings.rs"),
+        ];
         assert!(table().contains_key("Auto (system)"));
         // 設定のフォームの見出し・項目名・説明は表から引く（ソースには t("…") の形で書いていない）
         let form = crate::settings::SECTIONS.iter().flat_map(|(title, fs)| std::iter::once(title.to_string()).chain(fs.iter().flat_map(|f| [f.label.to_string(), f.hint.to_string()])));
-        let missing: Vec<String> = srcs.iter().flat_map(|s| keys(s)).chain(form).filter(|k| !k.is_empty() && !table().contains_key(k.as_str())).collect();
+        // スラッシュコマンドの説明も、描くときに t() で引く
+        let slash = crate::app::slash::COMMANDS.iter().map(|c| c.desc.to_string());
+        let missing: Vec<String> = srcs.iter().flat_map(|s| keys(s)).chain(form).chain(slash).filter(|k| !k.is_empty() && !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "no Japanese for:\n{}", missing.join("\n"));
         for (en, ja) in JA {
             assert_eq!(holes(en), holes(ja), "placeholders differ: {en}");

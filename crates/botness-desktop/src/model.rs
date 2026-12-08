@@ -428,9 +428,9 @@ impl Model {
                 self.daemon_version = (!version.is_empty()).then_some(version.clone());
                 self.daemon_protocol = (protocol_version > 0).then_some(protocol_version);
                 if protocol_version > 0 && protocol_version != botness_protocol::PROTOCOL_VERSION {
-                    self.set_status(format!(
-                        "Version mismatch: botnessd v{version} uses protocol v{protocol_version}, desktop expects v{}",
-                        botness_protocol::PROTOCOL_VERSION
+                    self.set_status(tf(
+                        "Version mismatch: botnessd v{version} speaks protocol v{proto}, this app expects v{want}",
+                        &[("version", &version), ("proto", &protocol_version), ("want", &botness_protocol::PROTOCOL_VERSION)],
                     ));
                 }
             }

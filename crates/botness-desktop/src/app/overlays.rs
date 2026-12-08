@@ -147,7 +147,7 @@ impl BotnessApp {
                 .when(on, |d| d.bg(c(pal::SURFACE)))
                 .when(!on, |d| d.hover(|s| s.bg(c(pal::HOVER))))
                 .child(div().w(px(140.)).flex_none().font_family(mono.clone()).text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(cmd.usage))
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(cmd.desc))
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(t(cmd.desc)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.accept_slash(Some(i), window, cx);
                     cx.stop_propagation();
@@ -251,7 +251,7 @@ impl BotnessApp {
                         )
                         .child(Input::new(&self.model_picker_input).text_xs())
                         .children(note.map(|n| div().px_1().text_xs().text_color(c(pal::FAINT)).child(n)))
-                        .child(v_flex().max_h(px(220.)).overflow_y_scrollbar().gap_0p5().children(list)),
+                        .child(div().max_h(px(220.)).child(v_flex().gap_0p5().children(list)).overflow_y_scrollbar()),
                 )
                 .into_any_element(),
         )
@@ -263,7 +263,7 @@ impl BotnessApp {
             return None;
         }
         let rows = self.prompt_stash.iter().enumerate().map(|(i, text)| {
-            let preview = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("(empty)").to_string();
+            let preview = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(t("(empty)")).to_string();
             h_flex()
                 .id(("stash-row", i))
                 .px_2p5()
@@ -312,7 +312,7 @@ impl BotnessApp {
                             h_flex()
                                 .px_1()
                                 .items_center()
-                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child("Prompt stash"))
+                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Stashed drafts")))
                                 .child(
                                     div()
                                         .id("stash-close")
@@ -329,8 +329,8 @@ impl BotnessApp {
                                         })),
                                 ),
                         )
-                        .when(self.prompt_stash.is_empty(), |d| d.child(div().px_2().py_1().text_xs().text_color(c(pal::FAINT)).child("No stashed prompts yet. Type a draft and click Stash.")))
-                        .child(v_flex().gap_0p5().max_h(px(220.)).overflow_y_scrollbar().children(rows)),
+                        .when(self.prompt_stash.is_empty(), |d| d.child(div().px_2().py_1().text_xs().text_color(c(pal::FAINT)).child(t("No stashed drafts"))))
+                        .child(div().max_h(px(220.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar()),
                 )
                 .into_any_element(),
         )
@@ -452,7 +452,7 @@ impl BotnessApp {
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(b.name.clone()))
                         .child(status_dot("split-dot", b.status))
                         .child(div().flex_1().text_xs().text_color(c(pal::FAINT)).truncate().child(b.model_id.clone()))
-                        .child(button("split-focus", "Swap", Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
+                        .child(button("split-focus", t("Swap"), Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
                             let prev = this.model.selected.clone();
                             this.select_bot(focus_id.clone(), window, cx);
                             this.split_bot = prev;

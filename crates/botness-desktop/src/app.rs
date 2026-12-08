@@ -27,7 +27,7 @@ mod diff;
 mod helpers;
 mod overlays;
 mod pages;
-mod slash;
+pub(crate) mod slash;
 mod theme;
 mod timeline;
 mod workspace;
@@ -370,7 +370,7 @@ impl BotnessApp {
         let global_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let form_inputs = settings::fields().map(|f| cx.new(|cx| InputState::new(window, cx).placeholder(t(f.hint)))).collect();
         let form_vals = settings::fields().map(|_| String::new()).collect();
-        let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder("bot id (a-z 0-9 _ -)"));
+        let new_bot_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("bot id (a-z 0-9 _ -)")));
         let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Type a command or a bot name")));
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Find in conversation")));
         let setup = Setup {
@@ -388,9 +388,9 @@ impl BotnessApp {
             busy: false,
         };
         theme::init();
-        let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder("Comment on this line… (Enter to add)"));
-        let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder("Model ID (Enter to switch)…"));
-        let split_prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder("Message split bot…"));
+        let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Comment on this line (Enter to add)")));
+        let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Model id (Enter to switch)")));
+        let split_prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder(t("Message a bot")));
         let subs = vec![
             cx.subscribe_in(&split_prompt, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { secondary } = ev {
@@ -680,11 +680,12 @@ impl BotnessApp {
                         ws.checkpoints = checkpoints;
                     }
                 }
-                DaemonToTui::Rewound { bot_id, checkpoint_id, entry_seq, files_restored } => {
-                    self.model.set_status(format!(
-                        "Rewound {bot_id} to {checkpoint_id} (seq #{entry_seq}{})",
-                        if files_restored { ", files restored" } else { "" }
-                    ));
+                DaemonToTui::Rewound { bot_id, checkpoint_id, files_restored, .. } => {
+                    // チェックポイントは id ではなく、欄に出している名前で言う
+                    let to = self.ws.as_ref().and_then(|w| w.checkpoints.iter().find(|c| c.checkpoint_id == checkpoint_id)).map_or(checkpoint_id, |c| c.label.clone());
+                    let args: &[(&str, &dyn std::fmt::Display)] = &[("bot", &self.model.name_of(&bot_id)), ("checkpoint", &to)];
+                    let msg = if files_restored { tf("Rewound {bot} to {checkpoint} and restored the files", args) } else { tf("Rewound {bot} to {checkpoint}", args) };
+                    self.model.set_status(msg);
                     self.send(TuiToDaemon::GetWorkspace { bot_id });
                 }
                 DaemonToTui::SharedTaskDetail { detail } => {
@@ -865,11 +866,15 @@ impl BotnessApp {
     }
 
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
-    /// 例 `palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）
+    /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
+    /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
+    /// status:<知らせ> / open:<畳んだ行の鍵> /
+    /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
         for step in demo.split(',') {
             let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
             match cmd {
+                "bot" => self.select_bot(arg.to_string(), window, cx),
                 "palette" => {
                     self.open_palette(window, cx);
                     self.palette_input.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
@@ -880,12 +885,79 @@ impl BotnessApp {
                     self.find_update(cx);
                 }
                 "events" => self.open_activity(cx),
+                "inbox" => self.open_inbox(cx),
+                "usage" => self.open_usage(cx),
+                "settings" => self.open_app_settings(arg.parse().ok(), cx),
+                "botsettings" => {
+                    if let Some(b) = self.model.selected.clone() {
+                        self.open_settings(b, window, cx);
+                    }
+                }
+                "ws" => self.toggle_ws(cx),
+                "term" => self.toggle_term(window, cx),
+                "model" => self.toggle_model_picker(window, cx),
+                "type" => {
+                    self.prompt.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
+                    self.update_mention(cx);
+                }
+                "split" => self.toggle_split_bot(arg.to_string(), cx),
+                "task" => {
+                    if let Some(t) = self.model.tasks.iter().rev().nth(arg.parse().unwrap_or(0)) {
+                        self.pick_task(t.task_id.clone(), cx);
+                    }
+                }
+                "sample" => {
+                    if let Some(bot_id) = self.model.selected.clone() {
+                        let (title, payload_json) = match arg {
+                            "approval" => ("bash", serde_json::json!({"tool_name": "bash", "args": {"cmd": "rm -rf build && npm run build"}})),
+                            "secret" => (
+                                "GITHUB_TOKEN",
+                                serde_json::json!({"name": "GITHUB_TOKEN", "reason": "Push the branch and open a pull request", "url": "https://github.com/settings/tokens"}),
+                            ),
+                            _ => ("Which palette?", serde_json::json!({"question": "Which palette should the title screen use?", "options": ["Amber", "Teal", "Gray"]})),
+                        };
+                        let kind = if matches!(arg, "approval" | "secret") { arg } else { "ask" };
+                        self.model.items.push(BotItemSummary {
+                            item_id: format!("demo-{kind}"),
+                            bot_id,
+                            kind: kind.into(),
+                            blocks_bot: true,
+                            title: title.into(),
+                            payload_json,
+                            status: "open".into(),
+                            created_at: 0,
+                        });
+                    }
+                }
                 "steer" => {
                     self.prompt.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
                     self.submit_prompt(true, window, cx);
                 }
+                "status" => self.model.set_status(arg.to_string()),
+                // 畳んだ行を開く（expanded の鍵。dock-done-open など）
+                "open" => self.toggle(arg.to_string(), cx),
                 _ => {}
             }
+        }
+        cx.notify();
+    }
+
+    /// 全体の設定画面を開く。tab（0 = Bot、1 = config.toml、2 = 診断）を渡さなければ前に見ていたタブ
+    fn open_app_settings(&mut self, tab: Option<u8>, cx: &mut Context<Self>) {
+        if let Some(tab) = tab {
+            self.app_tab = tab;
+        }
+        self.app_settings = true;
+        self.inbox = false;
+        self.usage_page = false;
+        self.activity_page = false;
+        self.confirm_delete = None;
+        self.review = None;
+        self.settings = None;
+        self.action = None;
+        self.send(TuiToDaemon::GetGlobalConfig);
+        if self.app_tab == 2 {
+            self.send(TuiToDaemon::GetHealth);
         }
         cx.notify();
     }
@@ -959,7 +1031,7 @@ impl BotnessApp {
                 if let Some(bot) = self.model.selected.clone() {
                     let label = (!arg.is_empty()).then(|| arg.to_string());
                     self.send(TuiToDaemon::CreateCheckpoint { bot_id: bot.clone(), label });
-                    self.model.set_status(format!("Saved checkpoint for {bot}"));
+                    self.model.set_status(tf("Saved a checkpoint for {bot}", &[("bot", &bot)]));
                 }
                 true
             }
@@ -970,7 +1042,7 @@ impl BotnessApp {
                 if let Some(bot) = self.model.selected.clone() {
                     self.send(TuiToDaemon::GetWorkspace { bot_id: bot });
                 }
-                self.model.set_status("Pick a checkpoint in the Workspace panel to rewind.".into());
+                self.model.set_status(t("Pick a checkpoint in the workspace panel to rewind").into());
                 true
             }
             "/stash" => {
@@ -1014,7 +1086,7 @@ impl BotnessApp {
                 } else {
                     theme::cycle()
                 };
-                self.model.set_status(format!("Theme: {}", th.label));
+                self.model.set_status(tf("Theme: {name}", &[("name", &th.label)]));
                 true
             }
             "/settings" => {
@@ -1223,7 +1295,7 @@ impl BotnessApp {
         self.send(TuiToDaemon::SetBotModel { bot_id: bot_id.clone(), provider, model_id });
         self.model_picker_open = false;
         // 切り替えられたかは daemon の返事（BotConfig か Error）で分かるので、ここでは「切り替え中」とだけ出す
-        self.model.set_status(format!("Switching {bot_id} model → {spec}…"));
+        self.model.set_status(tf("Switching {bot} to {model}…", &[("bot", &bot_id), ("model", &spec)]));
         self.prompt.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -1232,12 +1304,12 @@ impl BotnessApp {
         let Some(bot_id) = self.model.selected.clone() else { return };
         let mode = mode.trim().to_ascii_lowercase();
         if !matches!(mode.as_str(), "ask" | "auto" | "plan") {
-            self.model.set_status("Mode must be ask, auto, or plan".into());
+            self.model.set_status(t("Mode must be ask, auto, or plan").into());
             cx.notify();
             return;
         }
         self.send(TuiToDaemon::SetPermissionMode { bot_id: bot_id.clone(), mode: mode.clone() });
-        self.model.set_status(format!("{bot_id} mode → {mode}"));
+        self.model.set_status(tf("{bot} is now in {mode} mode", &[("bot", &bot_id), ("mode", &mode)]));
         cx.notify();
     }
 
@@ -1279,13 +1351,13 @@ impl BotnessApp {
                 self.persist_drafts();
             }
         }
-        self.model.set_status(format!("Stashed prompt ({} saved)", self.prompt_stash.len()));
+        self.model.set_status(tf("Stashed the draft ({n} saved)", &[("n", &self.prompt_stash.len())]));
         cx.notify();
     }
 
     fn pop_stash(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.prompt_stash.len() {
-            self.model.set_status("Prompt stash is empty".into());
+            self.model.set_status(t("No stashed drafts").into());
             cx.notify();
             return;
         }
@@ -1308,15 +1380,7 @@ impl BotnessApp {
     }
 
     fn open_diagnostics(&mut self, cx: &mut Context<Self>) {
-        self.app_settings = true;
-        self.app_tab = 2;
-        self.inbox = false;
-        self.usage_page = false;
-        self.activity_page = false;
-        self.review = None;
-        self.settings = None;
-        self.send(TuiToDaemon::GetHealth);
-        cx.notify();
+        self.open_app_settings(Some(2), cx);
     }
 
     /// `.botness/project.toml` のスクリプトをコンテナ端末でワンクリック実行する
@@ -1418,7 +1482,7 @@ impl BotnessApp {
             msg.push_str(&format!("- `{path}:{line}`: {body}\n"));
         }
         self.send(TuiToDaemon::SendPrompt { bot_id: bot, request_id: request_id(), content: msg });
-        self.model.set_status("Sent diff review comments to bot.".into());
+        self.model.set_status(t("Sent the review comments to the bot").into());
         cx.notify();
     }
 
@@ -1717,13 +1781,13 @@ impl BotnessApp {
         v.push((t("Waiting on you").into(), format!("{m}+Shift+I"), Cmd::Inbox));
         v.push((t("Usage").into(), String::new(), Cmd::Usage));
         v.push((t("Settings").into(), String::new(), Cmd::Settings));
-        v.push(("Diagnostics & MCP Health".into(), "/health".into(), Cmd::Diagnostics));
+        v.push((t("Diagnostics").into(), "/health".into(), Cmd::Diagnostics));
         if let Some(b) = self.model.selected_bot() {
-            v.push(("Workspace".into(), format!("{m}+B"), Cmd::ToggleWorkspace));
+            v.push((t("Workspace").into(), format!("{m}+B"), Cmd::ToggleWorkspace));
             v.push((t("Terminal").into(), format!("{m}+`"), Cmd::ToggleTerminal));
             v.push((t("Find in conversation").into(), format!("{m}+F"), Cmd::Find));
-            v.push(("Save checkpoint".into(), "/checkpoint".into(), Cmd::Checkpoint));
-            v.push(("Stash prompt".into(), "/stash".into(), Cmd::Stash));
+            v.push((t("Save a checkpoint").into(), "/checkpoint".into(), Cmd::Checkpoint));
+            v.push((t("Stash the draft").into(), "/stash".into(), Cmd::Stash));
             v.push((t("Edit settings").into(), String::new(), Cmd::BotSettings));
             match b.status {
                 BotStatus::Running => v.push((t("Interrupt").into(), String::new(), Cmd::Interrupt)),
@@ -1768,13 +1832,7 @@ impl BotnessApp {
             Cmd::Events => self.open_activity(cx),
             Cmd::Inbox => self.open_inbox(cx),
             Cmd::Usage => self.open_usage(cx),
-            Cmd::Settings => {
-                self.app_settings = true;
-                self.inbox = false;
-                self.usage_page = false;
-                self.activity_page = false;
-                self.send(TuiToDaemon::GetGlobalConfig);
-            }
+            Cmd::Settings => self.open_app_settings(None, cx),
             Cmd::ToggleWorkspace => self.toggle_ws(cx),
             Cmd::ToggleTerminal => self.toggle_term(window, cx),
             Cmd::Find => self.open_find(window, cx),
@@ -1786,7 +1844,7 @@ impl BotnessApp {
             Cmd::Share => self.send(TuiToDaemon::CreateGuestLink { bot_id: bot }),
             Cmd::Checkpoint => {
                 self.send(TuiToDaemon::CreateCheckpoint { bot_id: bot.clone(), label: None });
-                self.model.set_status(format!("Saved checkpoint for {bot}"));
+                self.model.set_status(tf("Saved a checkpoint for {bot}", &[("bot", &bot)]));
             }
             Cmd::Stash => self.stash_current(window, cx),
             Cmd::Diagnostics => self.open_diagnostics(cx),
@@ -2315,10 +2373,11 @@ impl Render for BotnessApp {
             .size_full()
             .bg(c(pal::BG))
             .text_color(c(pal::TEXT))
-            .child(self.render_sidebar(cx))
+            .child(self.render_sidebar(window, cx))
             .child(div().flex_1().h_full().min_w_0().child(column))
             .relative()
             .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(side_w + WS_MARGIN)).child(t)))
+            .children(self.render_toast(cx))
             // 右の欄の幅と端末の高さを、境目のドラッグに合わせて変える
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let Some(drag) = this.drag else { return };

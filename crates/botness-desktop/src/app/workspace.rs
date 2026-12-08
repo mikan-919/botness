@@ -135,7 +135,7 @@ impl BotnessApp {
             let label = h_flex()
                 .gap_2()
                 .child(div().text_color(c(pal::TEXT)).child(t("Changes")))
-                .child(div().text_color(c(pal::FAINT)).child(if r.files.is_empty() { "clean".to_string() } else { format!("{} uncommitted", r.files.len()) }))
+                .child(div().text_color(c(pal::FAINT)).child(if r.files.is_empty() { t("clean").to_string() } else { tf("{n} uncommitted", &[("n", &r.files.len())]) }))
                 .into_any_element();
             let changes = row(SharedString::from(format!("ws-changes-{ix}")), ico(Ico::FileDiff, c(pal::MUTED)), label, Some(counts));
             let changes = if r.files.is_empty() {
@@ -168,7 +168,7 @@ impl BotnessApp {
                     );
                 }
                 if r.files.len() > 12 {
-                    sec = sec.child(div().pl(px(36.)).pb_1().text_xs().text_color(c(pal::FAINT)).child(format!("… {} more", r.files.len() - 12)));
+                    sec = sec.child(div().pl(px(36.)).pb_1().text_xs().text_color(c(pal::FAINT)).child(tf("… {n} more", &[("n", &(r.files.len() - 12))])));
                 }
             }
             card = card.child(sec);
@@ -176,19 +176,6 @@ impl BotnessApp {
 
         // この Bot が走らせたサブエージェント（新しい順）。行を押すと、頼んだ内容・使ったツール・最終報告を開く
         let bot_running = self.model.bots.iter().any(|b| b.bot_id == bot && b.status == BotStatus::Running);
-        let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-        let ago = |ms: i64| {
-            let s = ((now_ms - ms).max(0) / 1000) as u64;
-            if s < 60 {
-                tf("{n}s ago", &[("n", &s)])
-            } else if s < 3600 {
-                tf("{n}m ago", &[("n", &(s / 60))])
-            } else if s < 86_400 {
-                tf("{n}h ago", &[("n", &(s / 3600))])
-            } else {
-                tf("{n}d ago", &[("n", &(s / 86_400))])
-            }
-        };
         let mut subs = section();
         if ws.subagents.is_empty() {
             subs = subs.child(row("ws-nosub".into(), ico(IconName::Bot, c(pal::FAINT)), muted(t("No subagents yet").into()), None));
@@ -214,8 +201,10 @@ impl BotnessApp {
             let key = format!("ws-sub-{}", s.run_id);
             let open = self.expanded.contains(&key);
             let state = match s.status.as_str() {
-                "running" if live => crate::i18n::t("running").to_string(),
-                "running" => "interrupted".to_string(),
+                "running" if live => t("running").to_string(),
+                "running" => t("interrupted").to_string(),
+                "completed" => t("done").to_string(),
+                "failed" => t("failed").to_string(),
                 st => st.to_string(),
             };
             let right = div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(pal::MUTED)).child(tf("{n} steps · {state}", &[("n", &s.steps), ("state", &if live { state.clone() } else { ago(s.updated_at) })]));
@@ -308,7 +297,13 @@ impl BotnessApp {
         }
         for (ix, a) in ws.artifacts.iter().take(5).enumerate() {
             let path = format!("{}/{}", ws.artifacts_root, a.task_id);
-            let right = div().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(pal::MUTED)).child(if a.files.is_empty() { a.status.clone() } else { format!("{} · {}", a.files.len(), a.status) });
+            let (word, color) = task_status(&a.status);
+            let right = h_flex()
+                .gap_1p5()
+                .text_size(px(11.))
+                .font_weight(FontWeight::NORMAL)
+                .when(!a.files.is_empty(), |d| d.child(div().text_color(c(pal::FAINT)).child(tf("{n} files", &[("n", &a.files.len())]))))
+                .child(div().text_color(color).child(word));
             arts = arts.child(
                 row(SharedString::from(format!("ws-art-{ix}")), ico(Ico::Package, c(pal::MUTED)), muted(a.scope.clone()), Some(right.into_any_element()))
                     .cursor_pointer()
@@ -348,13 +343,17 @@ impl BotnessApp {
             .cursor_pointer()
             .text_color(c(pal::MUTED))
             .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
-            .child("+ Save")
+            .child(t("Save"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.send(TuiToDaemon::CreateCheckpoint { bot_id: save_bot.clone(), label: None });
-                this.model.set_status("Saved checkpoint".into());
+                this.model.set_status(t("Saved a checkpoint").into());
                 cx.notify();
             }));
-        cps = cps.child(row("ws-cp-head".into(), ico(Ico::Refresh, c(pal::FAINT)), muted("Checkpoints".into()), Some(save_btn.into_any_element())));
+        cps = cps.child(row("ws-cp-head".into(), ico(IconName::Undo2, c(pal::FAINT)), muted(t("Checkpoints").into()), Some(save_btn.into_any_element())));
+        // 巻き戻しのボタン。ファイルも戻すほうは琥珀（作業の中身を書き換える）
+        let rewind_btn = |id: (&'static str, usize), label: &'static str, color: Hsla| {
+            div().id(id).px_1p5().py_0p5().rounded(px(4.)).cursor_pointer().text_color(color).hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT))).child(label)
+        };
         for (ix, cp) in ws.checkpoints.iter().take(5).enumerate() {
             let id_tl = cp.checkpoint_id.clone();
             let id_fs = cp.checkpoint_id.clone();
@@ -370,33 +369,11 @@ impl BotnessApp {
                     .rounded(px(6.))
                     .text_xs()
                     .hover(|s| s.bg(c(pal::HOVER)))
-                    .child(div().flex_none().font_family(mono.clone()).text_color(c(pal::FAINT)).child(format!("t{}", cp.turn)))
                     .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(cp.label.clone()))
-                    .child(
-                        div()
-                            .id(("ws-cp-tl", ix))
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_color(c(pal::MUTED))
-                            .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
-                            .child("Rewind")
-                            .on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_tl.clone(), false, cx))),
-                    )
+                    .child(div().flex_none().text_color(c(pal::FAINT)).child(ago(cp.created_at)))
+                    .child(rewind_btn(("ws-cp-tl", ix), t("Rewind"), c(pal::MUTED)).on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_tl.clone(), false, cx))))
                     .when(has_repos, |d| {
-                        d.child(
-                            div()
-                                .id(("ws-cp-fs", ix))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_color(c(pal::AMBER))
-                                .hover(|s| s.bg(c(pal::LINE)))
-                                .child("+Files")
-                                .on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_fs.clone(), true, cx))),
-                        )
+                        d.child(rewind_btn(("ws-cp-fs", ix), t("With files"), c(pal::AMBER)).on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_fs.clone(), true, cx))))
                     }),
             );
         }
@@ -458,12 +435,12 @@ impl BotnessApp {
                     .bg(c(pal::BG))
                     .border_1()
                     .border_color(c(pal::LINE))
-                    .child(mode_btn("diff-mode-uni", "Unified", !self.diff_split, false))
-                    .child(mode_btn("diff-mode-split", "Split", self.diff_split, true)),
+                    .child(mode_btn("diff-mode-uni", t("Unified"), !self.diff_split, false))
+                    .child(mode_btn("diff-mode-split", t("Split"), self.diff_split, true)),
             )
             .when(draft_n > 0, |d| {
                 d.child(
-                    button("diff-send-all", format!("Send {draft_n}"), Kind::Primary)
+                    button("diff-send-all", tf("Send {n}", &[("n", &draft_n)]), Kind::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.send_diff_comments(cx))),
                 )
             })
@@ -592,10 +569,10 @@ impl BotnessApp {
                                                         this.diff_comment_target = None;
                                                         cx.notify();
                                                     })))
-                                                    .child(button("dc-s-add", "Add", Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
+                                                    .child(button("dc-s-add", t("Add"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
                                                         this.commit_diff_comment(false, window, cx);
                                                     })))
-                                                    .child(button("dc-s-send", "Send to bot", Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
+                                                    .child(button("dc-s-send", t("Send to the bot"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
                                                         this.commit_diff_comment(true, window, cx);
                                                     }))),
                                             ),
@@ -698,10 +675,10 @@ impl BotnessApp {
                                                 this.diff_comment_target = None;
                                                 cx.notify();
                                             })))
-                                            .child(button("dc-add", "Add", Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
+                                            .child(button("dc-add", t("Add"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
                                                 this.commit_diff_comment(false, window, cx);
                                             })))
-                                            .child(button("dc-send", "Send to bot", Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
+                                            .child(button("dc-send", t("Send to the bot"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
                                                 this.commit_diff_comment(true, window, cx);
                                             }))),
                                     ),
@@ -720,7 +697,7 @@ impl BotnessApp {
         v_flex()
             .size_full()
             .child(head)
-            .child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()))
+            .child(div().flex_1().min_h_0().child(div().child(body).overflow_y_scrollbar()))
             .into_any_element()
     }
 
@@ -728,12 +705,6 @@ impl BotnessApp {
     pub(super) fn render_task_preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.task_preview.clone()?;
         let height = f32::from(window.viewport_size().height) - 2. * WS_MARGIN;
-        let status_of = |s: &str| match s {
-            "done" => (crate::i18n::t("done"), c(pal::GREEN)),
-            "failed" => (crate::i18n::t("failed"), c(pal::ROSE)),
-            "claimed" => (crate::i18n::t("in progress"), c(pal::AMBER)),
-            _ => (crate::i18n::t("queued"), c(pal::FAINT)),
-        };
         let heading = |s: &'static str| div().px_5().pt_3().pb_1().text_xs().text_color(c(pal::FAINT)).child(s);
         let section = || v_flex().pb_3().border_t_1().border_color(c(pal::LINE));
         let mut card = v_flex()
@@ -757,7 +728,7 @@ impl BotnessApp {
             card = card.child(div().px_5().py_4().text_sm().text_color(c(pal::MUTED)).child(t("Loading…")));
             return Some(deferred(anchored().position(point(px(240.), px(WS_MARGIN))).child(card)).with_priority(2).into_any_element());
         };
-        let (word, color) = status_of(&t.status);
+        let (word, color) = task_status(&t.status);
         let head = v_flex()
             .px_5()
             .pt_4()
@@ -808,7 +779,7 @@ impl BotnessApp {
         let link_rows = |list: &[botness_protocol::SharedTaskSummary]| -> Vec<AnyElement> {
             list.iter()
                 .map(|d| {
-                    let (w, col) = status_of(&d.status);
+                    let (w, col) = task_status(&d.status);
                     h_flex()
                         .h(px(28.))
                         .px_5()
@@ -871,7 +842,7 @@ impl BotnessApp {
             .py_2p5()
             .gap_3()
             .child(
-                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
+                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock_hm).unwrap_or_default()),
             )
             .child(v_flex().flex_1().min_w_0().gap_1().children(who).child(body))
     }

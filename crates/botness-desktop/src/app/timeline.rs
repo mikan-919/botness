@@ -58,7 +58,7 @@ impl BotnessApp {
                     .text_xs()
                     .line_height(relative(1.55))
                     .text_color(if err { c(pal::ROSE) } else { c(pal::MUTED) })
-                    .child(if text.is_empty() { "(no output)".to_string() } else { text })
+                    .child(if text.is_empty() { t("(no output)").to_string() } else { text })
                     .into_any_element()
             }
         });
@@ -174,7 +174,7 @@ impl BotnessApp {
             .py_1()
             .gap_3()
             .child(
-                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock).unwrap_or_default()),
+                div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock_hm).unwrap_or_default()),
             )
             .child(div().flex_1().min_w_0().child(body))
     }
@@ -513,7 +513,7 @@ impl BotnessApp {
 
         let card = v_flex()
             // 入力欄の中では、入力の上の区切られた段として出す
-            .when(in_panel, |d| d.mx_3().mb_2().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
+            .when(in_panel, |d| d.mx_3().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
             .when(!in_panel, |d| d.border_b_1().border_color(c(pal::LINE)))
             .p_4()
             .gap_2()
@@ -647,6 +647,17 @@ impl BotnessApp {
         // 次の描画で、メッセージ欄の placeholder を付け直させる
         self.placeholder_for = Some(String::new());
         self.summary_input.update(cx, |s, cx| s.set_placeholder(t("What should change overall? (optional)"), window, cx));
+        // 作るときに placeholder を付けた欄も付け直す
+        for (input, text) in [
+            (&self.palette_input, t("Type a command or a bot name")),
+            (&self.find_input, t("Find in conversation")),
+            (&self.new_bot_input, t("bot id (a-z 0-9 _ -)")),
+            (&self.diff_comment_input, t("Comment on this line (Enter to add)")),
+            (&self.model_picker_input, t("Model id (Enter to switch)")),
+        ] {
+            input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
+        }
+        self.split_placeholder_for = None;
         for (f, input) in settings::fields().zip(&self.form_inputs) {
             input.update(cx, |s, cx| s.set_placeholder(t(f.hint), window, cx));
         }
@@ -796,7 +807,7 @@ impl BotnessApp {
         let body: AnyElement = if self.settings_raw {
             div().size_full().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()).into_any_element()
         } else {
-            div().size_full().child(self.render_form(cx).overflow_y_scrollbar()).into_any_element()
+            div().size_full().child(div().child(self.render_form(cx)).overflow_y_scrollbar()).into_any_element()
         };
         v_flex()
             .size_full()
@@ -903,8 +914,7 @@ impl BotnessApp {
                             .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(r.title.clone()))
                             .child(div().text_sm().text_color(c(pal::MUTED)).child(match r.comments.len() {
                                 0 => t("Click a line to leave a comment.").to_string(),
-                                1 => "1 comment".to_string(),
-                                n => format!("{n} comments"),
+                                n => tf("{n} comment(s)", &[("n", &n)]),
                             })),
                     )
                     .child(button("close-review", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {

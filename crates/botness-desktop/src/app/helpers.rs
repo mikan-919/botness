@@ -43,6 +43,23 @@ pub(super) fn usage_table(head: &'static str, rows: Vec<(String, UsageSum)>) -> 
         }))
 }
 
+/// 数を入れた丸い札。判断待ちの数は琥珀
+pub(super) fn badge(n: usize, amber: bool) -> Div {
+    div()
+        .flex_none()
+        .min_w(px(18.))
+        .h(px(18.))
+        .px_1p5()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .text_xs()
+        .when(amber, |d| d.bg(c(pal::AMBER_BG)).text_color(c(pal::AMBER)))
+        .when(!amber, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::MUTED)))
+        .child(n.to_string())
+}
+
 /// 文字だけの控えめなボタン。主操作だけ琥珀で塗る
 pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
     let base = div().id(id).px_3().py_1().rounded(px(6.)).text_sm().cursor_pointer().whitespace_nowrap();
@@ -201,10 +218,35 @@ pub(super) fn note_summary(text: &str) -> &str {
     }
 }
 
-/// 会話の左に出す時刻（ローカル時刻の分:秒）。created_at はミリ秒
-pub(super) fn clock(ms: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local.timestamp_millis_opt(ms).single().map(|t| t.format("%M:%S").to_string()).unwrap_or_default()
+/// 経過時間（45s、3m 05s、2h 10m）
+pub(super) fn fmt_secs(s: u64) -> String {
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// UNIX ミリ秒の時刻が今からどれだけ前か（30 秒前、5 分前）
+pub(super) fn ago(ms: i64) -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let s = ((now - ms).max(0) / 1000) as u64;
+    match s {
+        0..60 => tf("{n}s ago", &[("n", &s)]),
+        60..3600 => tf("{n}m ago", &[("n", &(s / 60))]),
+        3600..86_400 => tf("{n}h ago", &[("n", &(s / 3600))]),
+        _ => tf("{n}d ago", &[("n", &(s / 86_400))]),
+    }
+}
+
+/// 共有タスクの状態の語と色
+pub(super) fn task_status(s: &str) -> (&'static str, Hsla) {
+    match s {
+        "done" => (t("done"), c(pal::GREEN)),
+        "failed" => (t("failed"), c(pal::ROSE)),
+        "claimed" => (t("in progress"), c(pal::AMBER)),
+        _ => (t("queued"), c(pal::FAINT)),
+    }
 }
 
 /// ツールの結果の画像（mime と base64）を描ける形にする。同じ画像は 1 回だけ読み解く
@@ -308,8 +350,7 @@ pub(super) fn provider_down_text(notice: &str, elapsed: u64) -> Option<String> {
     Some(if left == 0 {
         tf("The model provider is not responding ({n} failed tries); checking now", &[("n", &tries)])
     } else {
-        let when = if left < 60 { format!("{left}s") } else { format!("{}m {:02}s", left / 60, left % 60) };
-        tf("The model provider is not responding ({n} failed tries); next check in {when}", &[("n", &tries), ("when", &when)])
+        tf("The model provider is not responding ({n} failed tries); next check in {when}", &[("n", &tries), ("when", &fmt_secs(left))])
     })
 }
 
