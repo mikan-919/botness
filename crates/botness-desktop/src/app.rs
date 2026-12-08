@@ -69,6 +69,17 @@ fn centered(child: impl IntoElement) -> Div {
     h_flex().w_full().justify_center().child(div().w_full().max_w(px(COLUMN)).min_w_0().child(child))
 }
 
+/// 秘密の n 番目の欄に出す名前と入力例（2 欄以上なら何欄目か）
+fn secret_prompt(fields: &[Value], n: usize) -> String {
+    let f = &fields[n];
+    let label = f["label"].as_str().or(f["name"].as_str()).unwrap_or("");
+    let s = match f["placeholder"].as_str().filter(|s| !s.is_empty()) {
+        Some(ex) => format!("{label}: {ex}"),
+        None => label.to_string(),
+    };
+    if fields.len() > 1 { format!("{s} ({}/{})", n + 1, fields.len()) } else { s }
+}
+
 /// ツールの出力を開いたときに見せる最大行数
 const OUTPUT_LINES: usize = 400;
 
@@ -198,6 +209,8 @@ pub struct BotnessApp {
     action: Option<Action>,
     /// 選択肢つきの質問で選んだもの（item_id → 選択肢の番号）
     picked: HashMap<String, Vec<usize>>,
+    /// 秘密を求める項目で、入れ終えた欄の値（欄は 1 つずつ順に入れる）
+    secret_vals: Vec<String>,
     review: Option<Review>,
     /// bot.toml を編集中の Bot と、保存の返事待ちか
     settings: Option<String>,
@@ -510,6 +523,7 @@ impl BotnessApp {
             summary_input,
             action: None,
             picked: HashMap::new(),
+            secret_vals: Vec::new(),
             review: None,
             settings: None,
             saving: false,
@@ -1468,8 +1482,16 @@ impl BotnessApp {
     }
 
     fn start_action(&mut self, action: Action, prefill: String, window: &mut Window, cx: &mut Context<Self>) {
-        // 秘密を求める項目への返事は伏せ字で打つ
-        let secret = matches!(&action, Action::Reply(id) if self.model.items.iter().any(|i| &i.item_id == id && i.kind == "secret"));
+        if let Action::Reply(id) = &action {
+            if !self.secret_fields(id).is_empty() {
+                self.secret_vals.clear();
+                self.action = Some(action.clone());
+                self.prompt_secret_field(id, window, cx);
+                window.focus(&self.action_input.focus_handle(cx));
+                cx.notify();
+                return;
+            }
+        }
         let placeholder = match &action {
             Action::Reply(_) => t("Write a reply").to_string(),
             Action::Deny(_) => t("Why not? The bot sees this (optional)").into(),
@@ -1478,12 +1500,36 @@ impl BotnessApp {
         };
         self.action_input.update(cx, |s, cx| {
             s.set_placeholder(placeholder, window, cx);
-            s.set_masked(secret, window, cx);
+            s.set_masked(false, window, cx);
             s.set_value(prefill, window, cx);
         });
         self.action = Some(action);
         window.focus(&self.action_input.focus_handle(cx));
         cx.notify();
+    }
+
+    /// 秘密を求める項目の欄（name, label, placeholder, secret）。秘密の項目でなければ空。fields の無い古い項目は name の 1 欄
+    pub(super) fn secret_fields(&self, item_id: &str) -> Vec<Value> {
+        let Some(i) = self.model.items.iter().find(|i| i.item_id == item_id && i.kind == "secret") else { return vec![] };
+        let p = &i.payload_json;
+        match p["fields"].as_array() {
+            Some(f) => f.clone(),
+            None => vec![serde_json::json!({"name": p["name"], "label": p["name"], "placeholder": "", "secret": true})],
+        }
+    }
+
+    /// 次に入れる欄の名前と入力例を入力欄に出し、伏せ字にするかを切り替える
+    fn prompt_secret_field(&mut self, item_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let fields = self.secret_fields(item_id);
+        let n = self.secret_vals.len();
+        let Some(f) = fields.get(n) else { return };
+        let placeholder = secret_prompt(&fields, n);
+        let masked = f["secret"].as_bool().unwrap_or(true);
+        self.action_input.update(cx, |s, cx| {
+            s.set_placeholder(placeholder, window, cx);
+            s.set_masked(masked, window, cx);
+            s.set_value("", window, cx);
+        });
     }
 
     fn resolve(&mut self, item_id: String, decision: ItemDecision, cx: &mut Context<Self>) {
@@ -1496,6 +1542,28 @@ impl BotnessApp {
         let Some(action) = self.action.clone() else { return };
         let text = self.action_input.read(cx).value().to_string();
         match action {
+            // 秘密は欄を 1 つずつ入れ、最後の欄で渡す。2 欄以上は {"NAME": "値"} の JSON で渡す
+            Action::Reply(id) if !self.secret_fields(&id).is_empty() => {
+                let fields = self.secret_fields(&id);
+                if text.trim().is_empty() {
+                    return;
+                }
+                self.secret_vals.push(text.trim().to_string());
+                if self.secret_vals.len() < fields.len() {
+                    self.prompt_secret_field(&id, window, cx);
+                    cx.notify();
+                    return;
+                }
+                let vals = std::mem::take(&mut self.secret_vals);
+                let message = match fields.len() {
+                    1 => vals.into_iter().next().unwrap_or_default(),
+                    _ => {
+                        let m: serde_json::Map<String, Value> = fields.iter().zip(vals).map(|(f, v)| (f["name"].as_str().unwrap_or("").to_string(), Value::from(v))).collect();
+                        Value::Object(m).to_string()
+                    }
+                };
+                self.resolve(id, ItemDecision::Reply { message }, cx)
+            }
             Action::Reply(id) => {
                 // 選んだ選択肢を 1 行目に、自由回答をその下に
                 let opts = self.model.items.iter().find(|i| i.item_id == id).map(|i| i.payload_json["options"].clone()).unwrap_or_default();

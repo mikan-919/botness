@@ -630,7 +630,10 @@ impl Engine {
         }
 
         let mut decided: Option<ToolOutput> = None;
+        // 欄の名前が使えない形なら、人に聞く前に Bot へ返す
+        let bad_secret = if name == "request_secret" { tools::secret_fields(&args).err() } else { None };
         match tools::policy(&bot.cfg, name, &args) {
+            _ if bad_secret.is_some() => decided = bad_secret.map(ToolOutput::error),
             Policy::Deny => decided = Some(ToolOutput::error(format!("`{name}` is denied by the approval policy of this bot"))),
             Policy::Allow => {}
             Policy::Ask => {
@@ -638,6 +641,12 @@ impl Engine {
                     Some(i) => i,
                     None => {
                         let item = self.create_wait_item(bot, a, call)?;
+                        // 秘密は人しか渡せないので、auto モードでも人を待つ（人のいない unattended では断る）
+                        let on_wait = match on_wait {
+                            OnWait::AutoApprove if name == "request_secret" && bot.cfg.unattended => OnWait::Deny,
+                            OnWait::AutoApprove if name == "request_secret" => OnWait::Block,
+                            w => w,
+                        };
                         match on_wait {
                             OnWait::Block => {
                                 self.emit(DaemonToTui::ItemCreated { item: item.summary() });
@@ -671,8 +680,11 @@ impl Engine {
                         }
                     }
                     "commented" if name == "request_secret" => {
-                        let n = args["name"].as_str().unwrap_or("");
-                        decided = Some(ToolOutput::text(format!("Stored. ${n} is now set as an environment variable in your bash commands. Use it by name; never print or echo it.")))
+                        let names: Vec<String> = tools::secret_fields(&args).unwrap_or_default().iter().filter_map(|f| f["name"].as_str().map(|n| format!("${n}"))).collect();
+                        decided = Some(ToolOutput::text(format!(
+                            "Stored. {} now set as environment variables in your bash commands. Use them by name; never print or echo them.",
+                            names.join(", ")
+                        )))
                     }
                     _ if name == "request_secret" => decided = Some(ToolOutput::error("the human did not provide the secret")),
                     "commented" if name == "ask_user" => {
@@ -766,8 +778,11 @@ impl Engine {
         let (kind, title, payload) = if call.name == "ask_user" {
             ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name, "options": call.arguments["options"], "multiple": call.arguments["multiple"]}))
         } else if call.name == "request_secret" {
-            let n = call.arguments["name"].as_str().unwrap_or("");
-            ("secret", format!("Secret: {n}"), json!({"tool_name": call.name, "name": n, "reason": call.arguments["reason"]}))
+            let a = &call.arguments;
+            let fields = tools::secret_fields(a).unwrap_or_default();
+            let names = fields.iter().filter_map(|f| f["name"].as_str()).collect::<Vec<_>>().join(", ");
+            let title = a["label"].as_str().filter(|s| !s.trim().is_empty()).map_or_else(|| format!("Secret: {names}"), String::from);
+            ("secret", title, json!({"tool_name": call.name, "name": names, "reason": a["reason"], "url": a["url"], "fields": fields}))
         } else if call.name == "propose_soul_edit" {
             ("approval", "SOUL.md edit".to_string(), json!({"tool_name": call.name, "args": call.arguments}))
         } else {
@@ -1009,8 +1024,14 @@ impl Engine {
             }
             // 秘密の値はここで Bot の secrets.env に移し、記録には残さない
             ItemDecision::Reply { message } if item.kind == "secret" => {
-                let name = item.payload["name"].as_str().unwrap_or("");
-                self.home.save_secret(&item.bot_id, name, message.trim())?;
+                // fields の無い古い項目は、name の 1 欄として読む
+                let fields = match item.payload["fields"].as_array() {
+                    Some(f) => f.clone(),
+                    None => tools::secret_fields(&item.payload).map_err(anyhow::Error::msg)?,
+                };
+                for (name, value) in tools::secret_values(&fields, message).map_err(anyhow::Error::msg)? {
+                    self.home.save_secret(&item.bot_id, &name, &value)?;
+                }
                 ("commented", Some(json!({"message": "(stored)"})))
             }
             ItemDecision::Reply { message } => ("commented", Some(json!({"message": message}))),
@@ -1374,6 +1395,26 @@ mod tests {
         // 完了後は active_mode がクリアされる
         let bot_row = engine.store.with(|db| db.bot("alice")).unwrap().unwrap();
         assert_eq!(bot_row.active_mode, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// auto モードでも秘密は人を待ち、2 欄の返事を両方 secrets.env に入れる
+    #[tokio::test]
+    async fn request_secret_waits_in_auto_mode_and_stores_every_field() {
+        let args = json!({"reason": "login", "fields": [{"name": "EMAIL", "secret": false}, {"name": "PASSWORD"}]});
+        let r1 = sse_response("", &[("c1", "request_secret", args)]);
+        let r2 = sse_response("logged in", &[]);
+        let (dir, engine, rt, _) = make_fixture(vec![r1, r2], None).await;
+        engine.ingest("alice", "req-1", "user", "log in").unwrap();
+        let end1 = engine.wake(&rt, Mode::Normal, OnWait::AutoApprove, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end1, WakeEnd::Waiting);
+        let items = engine.store.with(|db| db.open_items(Some("alice"))).unwrap();
+        assert_eq!(items[0].kind, "secret");
+        assert!(engine.resolve_item(&items[0].item_id, ItemDecision::Reply { message: "only-one".into() }).is_err());
+        engine.resolve_item(&items[0].item_id, ItemDecision::Reply { message: r#"{"EMAIL":"a@b.c","PASSWORD":"pw1234"}"#.into() }).unwrap();
+        assert_eq!(engine.home.secrets("alice"), vec![("EMAIL".into(), "a@b.c".into()), ("PASSWORD".into(), "pw1234".into())]);
+        let end2 = engine.wake(&rt, Mode::Normal, OnWait::AutoApprove, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end2, WakeEnd::Done("logged in".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -164,7 +164,7 @@ function card(i: Item): HTMLElement {
                   ? "成果物"
                   : "提案";
   const main = secret
-    ? `${p.name ?? i.title}${p.reason ? ` — ${p.reason}` : ""}`
+    ? `${i.title}${p.reason ? ` — ${p.reason}` : ""}`
     : guest
       ? String(p.text ?? i.title)
       : gate
@@ -213,15 +213,26 @@ function card(i: Item): HTMLElement {
   const bar = el("div", { className: "bar" });
 
   if (secret) {
-    // 秘密の値は必ず伏せ字入力にし、送信直後に欄を消す（会話・DB には残らない）
-    const pw = el("input", { type: "password", autocomplete: "off", placeholder: `${p.name ?? "SECRET"} の値を入力` });
-    c.append(pw);
+    // 欄ごとに入れ、伏せない指定（email など）以外は伏せ字にする。送信直後に欄を消す（会話・DB には残らない）
+    // fields の無い古い項目は name の 1 欄。2 欄以上は {"NAME": "値"} の JSON で渡す
+    const fields: { name: string; label?: string; placeholder?: string; secret?: boolean }[] = Array.isArray(p.fields) ? p.fields : [{ name: p.name ?? "SECRET" }];
+    const inputs = fields.map((f) => {
+      const label = f.label || f.name;
+      const input = el("input", { type: f.secret === false ? "text" : "password", autocomplete: "off", placeholder: f.placeholder ? `${label}: ${f.placeholder}` : `${label} の値を入力` });
+      c.append(input);
+      return input;
+    });
+    if (typeof p.url === "string" && /^https?:\/\//.test(p.url)) {
+      const url = p.url;
+      bar.append(btn("ページを開く", "", () => window.open(url, "_blank", "noopener")));
+    }
     bar.append(
       btn("渡す", "primary", () => {
-        const val = pw.value;
-        if (!val) return;
-        pw.value = "";
-        decide({ action: "reply", message: val });
+        const vals = inputs.map((x) => x.value.trim());
+        if (vals.some((v) => !v)) return;
+        inputs.forEach((x) => (x.value = ""));
+        const message = vals.length === 1 ? vals[0] : JSON.stringify(Object.fromEntries(fields.map((f, n) => [f.name, vals[n]])));
+        decide({ action: "reply", message });
       }),
       btn("断る", "danger", () => decide({ action: "deny", reason: null })),
     );

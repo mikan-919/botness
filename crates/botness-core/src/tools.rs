@@ -56,8 +56,23 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "request_secret" => def(
             "request_secret",
-            "Ask the human for a secret (an API key, a token, a password) in a private field. The value never enters this conversation: it is stored for this bot and set as the environment variable `name` in your bash commands, and it is masked in every tool output. Use it when a task needs a credential you do not have.",
-            obj(json!({"name": {"type": "string", "description": "environment variable name, A-Z 0-9 _ (e.g. STRIPE_API_KEY)"}, "reason": {"type": "string", "description": "what it is for, shown to the human"}}), &["name", "reason"]),
+            "Ask the human for a secret (an API key, a token, a password) in a private card, one value per single-line field. The values never enter this conversation: each is stored for this bot and set as the environment variable of its name in your bash commands, and masked in every tool output. Use it when a task needs a credential you do not have. Several values that belong together (email + password) go in one card with `fields`.",
+            obj(
+                json!({
+                    "name": {"type": "string", "description": "environment variable name, A-Z 0-9 _ (e.g. STRIPE_API_KEY). Not needed with fields"},
+                    "label": {"type": "string", "description": "short title of the card"},
+                    "reason": {"type": "string", "description": "what it is for, shown to the human"},
+                    "placeholder": {"type": "string", "description": "the expected shape of the value (e.g. sk-ant-oat01-...)"},
+                    "url": {"type": "string", "description": "sign-in or setup page where the human gets the value, shown as a button"},
+                    "fields": {"type": "array", "description": "several values in one card", "items": obj(json!({
+                        "name": {"type": "string", "description": "environment variable name"},
+                        "label": s,
+                        "placeholder": s,
+                        "secret": {"type": "boolean", "description": "false shows the typed value in the card (e.g. an email); the stored value is still masked in tool output"}
+                    }), &["name"])}
+                }),
+                &["reason"],
+            ),
         ),
         "fs_read" => def(
             "fs_read",
@@ -1256,6 +1271,66 @@ pub fn redact(s: &str, secrets: &[(String, String)]) -> String {
         }
     }
     out
+}
+
+/// request_secret の引数から、人に入れてもらう欄の一覧（name, label, placeholder, secret）を作る。
+/// fields が無ければ name と placeholder の 1 欄にする
+pub fn secret_fields(args: &Value) -> Result<Vec<Value>, String> {
+    let raw = match args["fields"].as_array().filter(|f| !f.is_empty()) {
+        Some(f) => f.clone(),
+        None => vec![json!({"name": args["name"], "placeholder": args["placeholder"]})],
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for f in raw {
+        let name = f["name"].as_str().unwrap_or("").trim().to_string();
+        if !crate::config::valid_secret_name(&name) {
+            return Err(format!("`{name}` is not a valid secret name (use A-Z, 0-9 and _)"));
+        }
+        if out.iter().any(|o| o["name"] == name.as_str()) {
+            return Err(format!("`{name}` is asked twice"));
+        }
+        let label = f["label"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(&name).to_string();
+        out.push(json!({"name": name, "label": label, "placeholder": f["placeholder"].as_str().unwrap_or(""), "secret": f["secret"].as_bool().unwrap_or(true)}));
+    }
+    Ok(out)
+}
+
+/// 人の返事を欄ごとの値にする。1 欄なら返事がそのまま値、2 欄以上なら {"NAME": "値"} の JSON。どれかが空なら受け取らない
+pub fn secret_values(fields: &[Value], message: &str) -> Result<Vec<(String, String)>, String> {
+    let names: Vec<&str> = fields.iter().filter_map(|f| f["name"].as_str()).collect();
+    let got: serde_json::Map<String, Value> = match names.as_slice() {
+        [one] => [(one.to_string(), Value::from(message))].into_iter().collect(),
+        _ => serde_json::from_str(message).map_err(|_| format!("reply with a JSON object of {}", names.join(", ")))?,
+    };
+    names
+        .iter()
+        .map(|n| match got.get(*n).and_then(Value::as_str).map(str::trim) {
+            Some(v) if !v.is_empty() && !v.contains('\n') => Ok((n.to_string(), v.to_string())),
+            _ => Err(format!("`{n}` needs a single-line value")),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+    #[test]
+    fn fields_and_values() {
+        let one = secret_fields(&json!({"name": "API_KEY", "placeholder": "sk-..."})).unwrap();
+        assert_eq!(one, vec![json!({"name": "API_KEY", "label": "API_KEY", "placeholder": "sk-...", "secret": true})]);
+        assert_eq!(secret_values(&one, " abc \n").unwrap(), vec![("API_KEY".into(), "abc".into())]);
+        assert!(secret_values(&one, "  ").is_err());
+
+        let two = secret_fields(&json!({"fields": [{"name": "EMAIL", "label": "Email", "secret": false}, {"name": "PASSWORD"}]})).unwrap();
+        assert_eq!(two[0]["secret"], false);
+        assert_eq!(two[1]["label"], "PASSWORD");
+        assert_eq!(secret_values(&two, r#"{"EMAIL":"a@b.c","PASSWORD":"pw12"}"#).unwrap(), vec![("EMAIL".into(), "a@b.c".into()), ("PASSWORD".into(), "pw12".into())]);
+        assert!(secret_values(&two, r#"{"EMAIL":"a@b.c"}"#).is_err());
+        assert!(secret_values(&two, "pw12").is_err());
+
+        assert!(secret_fields(&json!({"name": "bad-name"})).is_err());
+        assert!(secret_fields(&json!({"fields": [{"name": "A"}, {"name": "A"}]})).is_err());
+    }
 }
 
 /// 外部サービスへ代理投稿するときに末尾へ「asked by ...」の署名を添える（空ならそのまま）

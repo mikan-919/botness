@@ -309,6 +309,7 @@ const JA: &[(&str, &str)] = &[
     ("Copied a guest link (valid 10 minutes, once)", "ゲスト用のリンクを写しました（10 分間、1 回だけ使えます）"),
     ("Secret", "秘密の値"),
     ("{who} asks for a secret", "{who} が秘密の値を求めています"),
+    ("Open the page", "ページを開く"),
     ("Looking at an image", "画像を見ています"),
     ("Viewed image", "画像を見た"),
     ("Edit settings", "Bot の設定"),

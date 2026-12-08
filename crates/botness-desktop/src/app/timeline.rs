@@ -375,7 +375,7 @@ impl BotnessApp {
             "ask" => (tf("{who} asks", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "deliverable" => (tf("{who} submitted work for review", &[("who", &who)]), i.title.clone()),
             "gate" => (tf("{who}'s workflow is waiting for your approval", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
-            "secret" => (tf("{who} asks for a secret", &[("who", &who)]), p["name"].as_str().unwrap_or("").to_string()),
+            "secret" => (tf("{who} asks for a secret", &[("who", &who)]), i.title.clone()),
             "guest" => (tf("Guest {guest} wants to send this to {who}", &[("guest", &p["guest"].as_str().unwrap_or("")), ("who", &who)]), p["text"].as_str().unwrap_or("").to_string()),
             _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
         };
@@ -478,7 +478,13 @@ impl BotnessApp {
             // 質問は自由回答の欄をいつも出すので、返信のボタンは要らない
             "ask" => {}
             // 秘密は伏せ字の欄にだけ入れる（返信の欄を下に出す）
-            "secret" => {}
+            // 値を手に入れるページがあれば、ブラウザで開くボタンを置く
+            "secret" => {
+                if let Some(url) = p["url"].as_str().filter(|u| u.starts_with("https://") || u.starts_with("http://")) {
+                    let url = url.to_string();
+                    actions = actions.child(button(k("open-url"), t("Open the page"), Kind::Quiet).on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))));
+                }
+            }
             "gate" => {
                 actions = actions
                     .child(button(k("pass"), t("Approve"), Kind::Primary).on_click(decide(ItemDecision::Approve)))
@@ -534,7 +540,10 @@ impl BotnessApp {
                         .text_sm()
                         .text_color(c(pal::FAINT))
                         .cursor_text()
-                        .child(t("Write a reply"))
+                        .child(match self.secret_fields(&id).as_slice() {
+                            [] => t("Write a reply").to_string(),
+                            f => secret_prompt(f, 0),
+                        })
                         .on_click(act(Action::Reply, String::new())),
                 )
             })
