@@ -57,6 +57,9 @@ pub(crate) fn apply_theme(cx: &mut App) {
     col.scrollbar_thumb_hover = c(pal::FAINT);
     col.list_hover = c(pal::HOVER);
     col.list_active = c(pal::SURFACE);
+    // 文中の `code` の背景もこの色。既定のままだと地より暗い箱が文の中に穴のように並ぶ
+    col.accent = c(pal::SURFACE);
+    col.accent_foreground = c(pal::TEXT);
 }
 
 /// botness:// のリンクで、このアプリが開くようにする（HKCU なので管理者の権限は要らない）。

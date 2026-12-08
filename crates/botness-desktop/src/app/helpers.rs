@@ -175,9 +175,10 @@ pub(super) fn split_context(text: &str, context_len: Option<u64>) -> (Option<Str
     (Some(ctx), text[at..].to_string())
 }
 
-/// 依頼の本文の書き出し。[shared_task …] のような botness が付けた行を飛ばした最初の行
+/// 依頼の本文の書き出し。[shared_task …] のような botness が付けた行を飛ばした最初の行。共有タスクの `scope: ` は外して題だけにする
 pub(super) fn first_line(body: &str) -> String {
-    body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
+    let l = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("");
+    l.strip_prefix("scope: ").unwrap_or(l).to_string()
 }
 
 /// bot.toml に color が無い Bot の色。bot_id から決め、同じ Bot はいつも同じ色になる
@@ -251,7 +252,15 @@ pub(super) fn tool_icon(name: &str) -> Icon {
 }
 
 /// botness の注記を 1 行で言うと何か
-pub(super) fn note_summary(text: &str) -> &str {
+pub(super) fn note_summary(text: &str) -> String {
+    // condense が差し込んだ要約: `[condensed turns 1..56 (seq …); originals via read_history(seq)]`
+    if let Some(range) = text.strip_prefix("[condensed turns ").and_then(|r| r.split_whitespace().next()) {
+        return tf("Condensed turns {range} into a summary", &[("range", &range.replace("..", "–"))]);
+    }
+    // コンテキストの使用量の知らせ: `[context] Your context is about 51k of 200k tokens (25%). Condense …`
+    if let Some(pct) = text.strip_prefix("[context] ").and_then(|r| r.split_once("tokens (")).and_then(|(_, r)| r.split_once("%)")).map(|(p, _)| p) {
+        return tf("Context is {pct}% full; asked to condense old turns", &[("pct", &pct)]);
+    }
     if text.contains("not called `finish_task`") || text.contains("You replied without calling a tool") {
         t("Stopped without a tool call; asked to continue or call finish_task")
     } else if text.contains("cut off by the output token limit") {
@@ -263,6 +272,7 @@ pub(super) fn note_summary(text: &str) -> &str {
     } else {
         text.lines().map(|l| l.trim().trim_start_matches("[botness]").trim()).find(|l| !l.is_empty()).unwrap_or("")
     }
+    .to_string()
 }
 
 /// 経過時間（45s、3m 05s、2h 10m）
@@ -438,13 +448,18 @@ pub(super) fn call_verb(name: &str) -> String {
         "mention" => t("Mentioned"),
         "expand" => t("Opened artifacts of"),
         "apply" => t("Applied artifact"),
+        "finish_task" => t("Finished the task"),
         _ => return name.strip_prefix("mcp__").map(|n| n.replacen("__", " · ", 1)).unwrap_or_else(|| name.to_string()),
     }
     .to_string()
 }
 
 pub(super) fn key_arg(args: &Value) -> String {
-    for k in ["path", "cmd", "name", "query", "objective", "prompt", "task_id", "target_bot", "title", "content"] {
+    // condense は要約したやり取りの範囲（1–56）
+    if let (Some(from), Some(to)) = (args["from_turn"].as_u64(), args["to_turn"].as_u64()) {
+        return format!("{from}–{to}");
+    }
+    for k in ["path", "cmd", "name", "query", "objective", "prompt", "task_id", "target_bot", "title", "content", "summary"] {
         if let Some(v) = args[k].as_str() {
             return short(v, 140);
         }

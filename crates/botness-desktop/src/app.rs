@@ -119,7 +119,7 @@ const MORPH: Duration = Duration::from_millis(220);
 /// サイドバーの Bot の行の高さ（選んだ行の背景を行の番号から置くので揃える）
 const BOT_ROW: f32 = 32.;
 /// 返答で終わっていない作業のまとまりで、畳まずに出す最近の手順の数
-const RECENT_STEPS: usize = 10;
+const RECENT_STEPS: usize = 4;
 /// 伸ばしながら出す中身の高さが分からないときの仮の値
 const GROW_GUESS: f32 = 240.;
 /// 端末の文字の大きさ・行の高さ・枠の高さ・内側の余白・遡れる行数
@@ -2414,15 +2414,18 @@ impl Render for BotnessApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_color, c, first_line, fmt_secs, initials, split_answer, split_context};
+    use super::{bot_color, c, first_line, fmt_secs, initials, note_summary, split_answer, split_context};
 
     #[test]
     fn durations_and_first_lines_read_naturally() {
         assert_eq!((fmt_secs(45), fmt_secs(185), fmt_secs(7_800)), ("45s".into(), "3m 05s".into(), "2h 10m".into()));
         // 出来事の依頼の行は、前に付いた共有コンテキストの更新と [shared_task …] の行を飛ばす
         let prompt = "[shared_context updates]\n#1 @qa fact: done\n\n[shared_task t-1]\nscope: game: kana\nbuild it";
-        assert_eq!(first_line(&split_context(prompt, None).1), "scope: game: kana");
+        assert_eq!(first_line(&split_context(prompt, None).1), "game: kana");
         assert_eq!(first_line("\n  plain  \n"), "plain");
+        // botness の注記は、要約した範囲やコンテキストの使用率を人の言葉にする
+        assert_eq!(note_summary("[condensed turns 1..56 (seq 1..117); originals via read_history(seq)]\nsum"), "Condensed turns 1–56 into a summary");
+        assert_eq!(note_summary("[context] Your context is about 51k of 200k tokens (25%). Condense now."), "Context is 25% full; asked to condense old turns");
     }
 
     #[test]

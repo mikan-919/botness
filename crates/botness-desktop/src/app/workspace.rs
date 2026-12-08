@@ -840,7 +840,9 @@ impl BotnessApp {
         h_flex()
             .items_start()
             .px_8()
-            .py_2p5()
+            // 発言はやり取りの始まりなので上を空ける（Bot の作業のまとまりは呼ぶ側で詰める）
+            .pt_4()
+            .pb_1()
             .gap_3()
             .child(
                 div().w(px(32.)).flex_none().pt(px(2.)).text_xs().text_color(c(pal::FAINT)).text_right().whitespace_nowrap().child(at.map(clock_hm).unwrap_or_default()),
@@ -848,7 +850,8 @@ impl BotnessApp {
             .child(v_flex().flex_1().min_w_0().gap_1().children(who).child(body))
     }
 
-    /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す
+    /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す。
+    /// 色を指定していない部品は color で描き、行に乗せると明るくする
     #[allow(clippy::too_many_arguments)]
     pub(super) fn fold_row(
         &self,
@@ -865,6 +868,7 @@ impl BotnessApp {
         // 部品をこの行の flex に直接並べる。間に箱を挟むと長いコマンドが省略されずに列からはみ出す
         let row = h_flex()
             .id(SharedString::from(format!("fold-{key}")))
+            .group("fold")
             .w_full()
             .min_w_0()
             .gap_1p5()
@@ -875,7 +879,13 @@ impl BotnessApp {
             .hover(|s| s.text_color(c(pal::TEXT)))
             .child(div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(icon))
             .children(parts)
-            .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
+            // 開閉の矢印は、行に乗せたときと開いているときだけ出す（全部の行に並ぶとうるさい）
+            .child(
+                div()
+                    .flex_none()
+                    .when(!open, |d| d.opacity(0.).group_hover("fold", |s| s.opacity(1.)))
+                    .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))),
+            )
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)));
         let row = if pulse {
             row.with_animation(

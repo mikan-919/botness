@@ -394,7 +394,7 @@ impl BotnessApp {
                 Some(e) => self.render_entry(&e, window, cx),
                 None => div().into_any_element(),
             },
-            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, window, cx),
+            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, ix + 1 == self.split_rows.len(), window, cx),
             None => div().into_any_element(),
         };
         std::mem::swap(&mut self.model.selected, &mut target);
