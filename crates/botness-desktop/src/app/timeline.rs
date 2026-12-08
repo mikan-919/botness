@@ -412,7 +412,7 @@ impl BotnessApp {
     }
 
     /// 判断待ちの帯（選択中の Bot の項目だけ、入力欄の直上に出す）
-    pub(super) fn render_decision(&self, ix: usize, i: &BotItemSummary, in_panel: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_decision(&self, ix: usize, i: &BotItemSummary, in_panel: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let id = i.item_id.clone();
         let p = &i.payload_json;
         let tool = p["tool_name"].as_str().map(String::from);
@@ -451,6 +451,37 @@ impl BotnessApp {
             "ask" if failed => p["question"].as_str().map(String::from),
             _ => None,
         };
+        // 承認を求められたコマンドや引数は、枠に入れて本文と分ける。成果物の説明などの文は Markdown として描き、
+        // 長いときは最初の DETAIL_LINES 行だけを出して、残りは「続きを読む」で開く
+        let more_key = format!("dec-more-{id}");
+        let more_open = self.expanded.contains(&more_key);
+        let mut more_lines = 0;
+        let detail: Option<AnyElement> = detail.map(|text| {
+            if i.kind == "approval" {
+                return div()
+                    .font_family(mono.clone())
+                    .text_xs()
+                    .line_height(relative(1.6))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(c(pal::BG))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .text_color(c(pal::TEXT))
+                    .child(text)
+                    .into_any_element();
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            let shown = if lines.len() > DETAIL_LINES + 2 && !more_open {
+                more_lines = lines.len() - DETAIL_LINES;
+                lines[..DETAIL_LINES].join("\n")
+            } else {
+                text.clone()
+            };
+            div().text_sm().text_color(c(pal::MUTED)).child(md(format!("md-dec-{id}-{more_open}"), &shown, window, cx)).into_any_element()
+        });
+        let long = more_open || more_lines > 0;
         let editing = matches!(&self.action, Some(Action::Reply(x) | Action::Deny(x) | Action::Edit(x)) if *x == id);
         let decide = |d: ItemDecision| {
             let id = id.clone();
@@ -580,14 +611,18 @@ impl BotnessApp {
             .gap_2()
             .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
             .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
-            .when_some(detail, |d, text| {
-                let is_code = i.kind == "approval";
-                // 承認を求められたコマンドや引数は、枠に入れて本文と分ける
+            .children(detail)
+            .when(long, |d| {
+                let key = more_key.clone();
                 d.child(
                     div()
-                        .when(is_code, |d| d.font_family(mono.clone()).text_xs().line_height(relative(1.6)).px_3().py_2().rounded(px(8.)).bg(c(pal::BG)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)))
-                        .when(!is_code, |d| d.text_sm().text_color(c(pal::MUTED)))
-                        .child(text),
+                        .id(k("more"))
+                        .text_xs()
+                        .text_color(c(pal::MUTED))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(c(pal::TEXT)))
+                        .child(if more_open { t("Show less").to_string() } else { tf("Show the rest ({n} lines)", &[("n", &more_lines)]) })
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
                 )
             })
             .when(!options.is_empty(), |d| d.child(v_flex().gap_0p5().children(options)))

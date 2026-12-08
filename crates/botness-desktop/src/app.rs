@@ -86,6 +86,8 @@ fn secret_prompt(fields: &[Value], n: usize) -> String {
 
 /// ツールの出力を開いたときに見せる最大行数
 const OUTPUT_LINES: usize = 400;
+/// 判断待ちのカードで、成果物の説明などを畳まずに出す行数
+const DETAIL_LINES: usize = 10;
 
 /// 差分の欄の幅
 const DIFF_WIDTH: f32 = 560.;
@@ -2101,7 +2103,7 @@ impl Render for BotnessApp {
             _ if self.inbox => h_flex()
                 .size_full()
                 .justify_center()
-                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_inbox(cx)))
+                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_inbox(window, cx)))
                 .into_any_element(),
             _ if self.usage_page => h_flex()
                 .size_full()
@@ -2126,7 +2128,7 @@ impl Render for BotnessApp {
                 let sel = self.model.selected_bot().map(|b| b.bot_id.clone());
                 // 判断待ち（質問・承認など）は入力欄の中、入力の上に出す。2 件目からは数だけ出して判断待ちのページへ
                 let pending: Vec<(usize, &BotItemSummary)> = self.model.items.iter().enumerate().filter(|(_, i)| Some(&i.bot_id) == sel.as_ref()).collect();
-                let decision = pending.first().map(|(ix, i)| self.render_decision(*ix, i, false, cx));
+                let decision = pending.first().map(|(ix, i)| self.render_decision(*ix, i, false, window, cx));
                 let more = pending.len().saturating_sub(1);
                 let term = self.render_term(window, cx);
                 // 入力欄の上に出すポップアップ。入力欄の箱は角丸のためにはみ出しを切る（overflow_hidden）ので、

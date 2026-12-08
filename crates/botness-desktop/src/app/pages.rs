@@ -371,11 +371,11 @@ impl BotnessApp {
     }
 
     /// 判断待ちの一覧。全 Bot の未処理の項目を Bot ごとにまとめ、その場で答えられる
-    pub(super) fn render_inbox(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_inbox(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut body = v_flex().px_5().pb_8().gap_2();
         for b in &self.model.bots {
             let items: Vec<AnyElement> =
-                self.model.items.iter().enumerate().filter(|(_, i)| i.bot_id == b.bot_id).map(|(ix, i)| self.render_decision(ix, i, true, cx)).collect();
+                self.model.items.iter().enumerate().filter(|(_, i)| i.bot_id == b.bot_id).map(|(ix, i)| self.render_decision(ix, i, true, window, cx)).collect();
             if items.is_empty() {
                 continue;
             }

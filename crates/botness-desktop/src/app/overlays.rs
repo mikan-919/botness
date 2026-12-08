@@ -424,7 +424,7 @@ impl BotnessApp {
             .map(|(ix, i)| (ix, i.clone()))
             .collect();
         let more = waiting.len().saturating_sub(1);
-        let decision = waiting.first().map(|(ix, i)| self.render_decision(*ix, i, false, cx));
+        let decision = waiting.first().map(|(ix, i)| self.render_decision(*ix, i, false, window, cx));
 
         let focus_id = bot_id.clone();
         let stop_id = bot_id.clone();
