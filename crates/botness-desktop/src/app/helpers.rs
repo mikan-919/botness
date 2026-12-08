@@ -21,10 +21,14 @@ pub(super) fn usage_short(s: &UsageSum) -> String {
     }
 }
 
-/// 使用量の表。1 列目は head、残りは呼び出し数・トークン数・費用
+/// 使用量の表。1 列目は head、残りは呼び出し数・トークン数・費用。値段の分かる行が 1 つも無ければ費用の列は出さない
 pub(super) fn usage_table(head: &'static str, rows: Vec<(String, UsageSum)>) -> Div {
-    let line = |cells: [String; 6], strong: bool| {
-        let [name, rest @ ..] = cells;
+    let with_cost = rows.iter().any(|(_, s)| s.cost.is_some());
+    let line = |mut cells: Vec<String>, strong: bool| {
+        if !with_cost {
+            cells.pop();
+        }
+        let name = cells.remove(0);
         h_flex()
             .mx_3()
             .py_1()
@@ -34,12 +38,12 @@ pub(super) fn usage_table(head: &'static str, rows: Vec<(String, UsageSum)>) -> 
             .border_color(c(pal::LINE))
             .text_color(if strong { c(pal::TEXT) } else { c(pal::MUTED) })
             .child(div().flex_1().min_w_0().truncate().child(name))
-            .children(rest.into_iter().map(|v| div().w(px(84.)).flex_none().text_right().child(v)))
+            .children(cells.into_iter().map(|v| div().w(px(84.)).flex_none().text_right().child(v)))
     };
     v_flex()
-        .child(line([head.into(), t("Calls").into(), t("Input").into(), t("Output").into(), t("Cache read").into(), t("Cost").into()], false).text_xs())
+        .child(line(vec![head.into(), t("Calls").into(), t("Input").into(), t("Output").into(), t("Cache read").into(), t("Cost").into()], false).text_xs())
         .children(rows.into_iter().map(|(k, s)| {
-            line([k, s.calls.to_string(), fmt_tokens(s.input), fmt_tokens(s.output), fmt_tokens(s.cache_read), fmt_cost(s.cost)], true)
+            line(vec![k, s.calls.to_string(), fmt_tokens(s.input), fmt_tokens(s.output), fmt_tokens(s.cache_read), fmt_cost(s.cost)], true)
         }))
 }
 
@@ -58,6 +62,44 @@ pub(super) fn badge(n: usize, amber: bool) -> Div {
         .when(amber, |d| d.bg(c(pal::AMBER_BG)).text_color(c(pal::AMBER)))
         .when(!amber, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::MUTED)))
         .child(n.to_string())
+}
+
+/// 選択肢を枠に入れて並べる（設定の言語・テーマ・承認モードなど）。中身は segment で作る
+pub(super) fn segmented(options: impl IntoIterator<Item = AnyElement>) -> Div {
+    h_flex().p_0p5().gap_0p5().rounded(px(8.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(options)
+}
+
+/// segmented の選択肢 1 つ。選んでいるものは背景を上げる
+pub(super) fn segment(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(28.))
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .rounded(px(6.))
+        .text_sm()
+        .cursor_pointer()
+        .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+        .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
+}
+
+/// 入力欄の右に置くアイコンだけのボタン（30px 角）。送信は琥珀で塗る。何のボタンかはツールチップで出す
+pub(super) fn composer_button(id: &'static str, icon: impl Into<Icon>, tip: &'static str, primary: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .when(primary, |d| d.bg(c(pal::AMBER)).text_color(c(pal::BG)).hover(|s| s.opacity(0.88)))
+        .when(!primary, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+        .child(Icon::new(icon).size_4())
+        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
 }
 
 /// 文字だけの控えめなボタン。主操作だけ琥珀で塗る

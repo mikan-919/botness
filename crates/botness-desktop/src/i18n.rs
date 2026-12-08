@@ -119,6 +119,7 @@ const JA: &[(&str, &str)] = &[
     ("Save and reload", "保存して読み直す"),
     ("Save and reload all", "保存してすべて読み直す"),
     ("Edit as TOML", "TOML で編集"),
+    ("{name} settings", "{name} の設定"),
     ("Back to the form", "フォームに戻る"),
     ("Back to conversation", "会話に戻る"),
     ("Saved. {bot_id} reloaded its settings.", "保存しました。{bot_id} が設定を読み直しました。"),

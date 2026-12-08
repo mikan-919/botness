@@ -495,21 +495,42 @@ impl BotnessApp {
 
     /// 全体の設定画面。Bot の一覧と削除、config.toml の編集
     pub(super) fn render_app_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        // Bot の行。押すとその Bot の設定を開く。削除は控えめに置き、押すと確かめる
         let rows = self.model.bots.iter().enumerate().map(|(ix, b)| {
             let id = b.bot_id.clone();
+            let open_id = id.clone();
             let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
+            let model = if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_id.clone() };
             let row = h_flex()
+                .id(("settings-bot", ix))
                 .px_4()
-                .py_3()
+                .py_2p5()
                 .gap_3()
-                .child(status_dot(("settings-dot", ix), b.status))
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::HOVER)))
+                .child(self.bot_avatar(&b.bot_id, 22.))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
+                        .gap_0p5()
                         .child(h_flex().gap_2().child(div().text_sm().child(b.name.clone())).when(b.name != b.bot_id, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id)))))
-                        .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("{} · {}", b.model_id, status_word(b.status)))),
-                );
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(c(pal::FAINT))
+                                .child(div().min_w_0().truncate().child(model))
+                                .child("·")
+                                .when(!matches!(b.status, BotStatus::Idle | BotStatus::Stopped), |d| d.child(status_dot(("settings-dot", ix), b.status)))
+                                .child(div().flex_none().child(status_word(b.status))),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_bot(open_id.clone(), window, cx);
+                    this.open_settings(open_id.clone(), window, cx);
+                }));
             let row = if confirming {
                 let del = id.clone();
                 row.child(
@@ -517,76 +538,129 @@ impl BotnessApp {
                         this.send(TuiToDaemon::DeleteBot { bot_id: del.clone() });
                         this.model.set_status(tf("Deleting {del}…", &[("del", &del)]));
                         this.confirm_delete = None;
+                        cx.stop_propagation();
                         cx.notify();
                     })),
                 )
                 .child(button(("delete-cancel", ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
                     this.confirm_delete = None;
+                    cx.stop_propagation();
                     cx.notify();
                 })))
             } else {
-                row.child(button(("delete", ix), t("Delete"), Kind::Danger).on_click(cx.listener(move |this, _, _, cx| {
-                    this.confirm_delete = Some(id.clone());
-                    cx.notify();
-                })))
+                row.child(
+                    div()
+                        .id(("delete", ix))
+                        .px_3()
+                        .py_1()
+                        .rounded(px(6.))
+                        .text_sm()
+                        .cursor_pointer()
+                        .text_color(c(pal::FAINT))
+                        .hover(|s| s.bg(c(pal::DEL_BG)).text_color(c(pal::ROSE)))
+                        .child(t("Delete"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_delete = Some(id.clone());
+                            cx.stop_propagation();
+                            cx.notify();
+                        })),
+                )
             };
             v_flex()
                 .when(ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
                 .child(row)
                 .when(confirming, |d| {
-                    d.child(div().px_4().pb_3().pl(px(36.)).text_xs().text_color(c(pal::ROSE)).child(tf(
+                    d.child(div().px_4().pb_3().pl(px(50.)).text_xs().text_color(c(pal::ROSE)).child(tf(
                         "Delete {bot}? Its conversation, memory and container are removed, and unfinished shared tasks for it are dropped. Its settings and workspace are moved to ~/.botness/trash/.",
                         &[("bot", &b.bot_id)],
                     )))
                 })
         });
+        // 下線で今のタブを示す（上の選択肢のボタンと見分ける）
         let tab = |id: &'static str, label: &'static str, idx: u8| {
             let on = self.app_tab == idx;
-            button(id, label, Kind::Quiet).when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))).on_click(cx.listener(move |this, _, _, cx| {
-                this.app_tab = idx;
-                if idx == 2 {
-                    this.send(TuiToDaemon::GetHealth);
-                }
-                cx.notify();
-            }))
+            div()
+                .id(id)
+                .mr_5()
+                .pb_2()
+                .mb(px(-1.))
+                .border_b_2()
+                .border_color(if on { c(pal::TEXT) } else { gpui::transparent_black() })
+                .text_sm()
+                .cursor_pointer()
+                .text_color(if on { c(pal::TEXT) } else { c(pal::MUTED) })
+                .hover(|s| s.text_color(c(pal::TEXT)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.app_tab = idx;
+                    if idx == 2 {
+                        this.send(TuiToDaemon::GetHealth);
+                    }
+                    cx.notify();
+                }))
         };
+        // 選択肢の行。見出しの幅をそろえ、選択肢は枠に入れて並べる
+        let option_row = |label: &'static str, options: Vec<AnyElement>| {
+            h_flex().gap_3().items_center().child(div().w(px(140.)).flex_none().text_sm().text_color(c(pal::MUTED)).child(label)).child(segmented(options))
+        };
+        let option = |id: SharedString, on: bool| segment(id, on);
+        let langs = crate::i18n::Lang::ALL
+            .into_iter()
+            .map(|l| {
+                option(SharedString::from(format!("lang-{l:?}")), crate::i18n::chosen() == l)
+                    .child(l.label())
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_language(l, window, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        // テーマは地の色の四角に差し色の点を入れた見本を添える
+        let themes = theme::THEMES
+            .iter()
+            .map(|th| {
+                let id = th.id;
+                let swatch = div().size(px(14.)).flex_none().flex().items_center().justify_center().rounded(px(4.)).bg(rgb(th.bg)).border_1().border_color(rgb(th.line)).child(div().size(px(5.)).rounded_full().bg(rgb(th.amber)));
+                option(SharedString::from(format!("theme-{id}")), theme::current().id == id)
+                    .child(swatch)
+                    .child(th.label)
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        theme::select(id);
+                        crate::apply_theme(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let lines = OUTPUT_LINE_CHOICES
+            .into_iter()
+            .map(|n| {
+                option(SharedString::from(format!("outlines-{n}")), self.output_lines == n)
+                    .child(n.to_string())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.output_lines = n;
+                        let _ = botness_client::save_setting("tool_output_lines", &n.to_string());
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
         let head = v_flex()
             .px_8()
             .pt_8()
             .pb_4()
-            .gap_4()
-            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Settings")))
-            .child(h_flex().gap_3().items_center().child(div().text_sm().text_color(c(pal::MUTED)).child(t("Language"))).child(h_flex().gap_1().children(
-                crate::i18n::Lang::ALL.into_iter().map(|l| {
-                    button(SharedString::from(format!("lang-{l:?}")), l.label(), Kind::Quiet)
-                        .when(crate::i18n::chosen() == l, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.set_language(l, window, cx)))
-                }),
-            )))
-            .child(h_flex().gap_3().items_center().child(div().text_sm().text_color(c(pal::MUTED)).child(t("Theme"))).child(h_flex().gap_1().children(
-                theme::THEMES.iter().map(|th| {
-                    let id = th.id;
-                    let on = theme::current().id == id;
-                    button(SharedString::from(format!("theme-{id}")), th.label, Kind::Quiet)
-                        .when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                        .on_click(cx.listener(move |_this, _, _, cx| {
-                            theme::select(id);
-                            cx.notify();
-                        }))
-                }),
-            )))
-            .child(h_flex().gap_3().items_center().child(div().text_sm().text_color(c(pal::MUTED)).child(t("Tool output lines"))).child(h_flex().gap_1().children(
-                OUTPUT_LINE_CHOICES.into_iter().map(|n| {
-                    button(SharedString::from(format!("outlines-{n}")), n.to_string(), Kind::Quiet)
-                        .when(self.output_lines == n, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.output_lines = n;
-                            let _ = botness_client::save_setting("tool_output_lines", &n.to_string());
-                            cx.notify();
-                        }))
-                }),
-            )))
-            .child(h_flex().gap_1().child(tab("tab-bots", t("Bots"), 0)).child(tab("tab-config", "config.toml", 1)).child(tab("tab-diag", t("Diagnostics"), 2)));
+            .gap_3()
+            .child(div().pb_1().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Settings")))
+            .child(option_row(t("Language"), langs))
+            .child(option_row(t("Theme"), themes))
+            .child(option_row(t("Tool output lines"), lines))
+            .child(
+                h_flex()
+                    .mt_4()
+                    .border_b_1()
+                    .border_color(c(pal::LINE))
+                    .child(tab("tab-bots", t("Bots"), 0))
+                    .child(tab("tab-config", "config.toml", 1))
+                    .child(tab("tab-diag", t("Diagnostics"), 2)),
+            );
         if self.app_tab == 1 {
             let mono = cx.theme().mono_font_family.clone();
             return v_flex()
@@ -701,17 +775,14 @@ impl BotnessApp {
             // overflow_y_scrollbar は付けた要素の gap を外の枠に移すので、並べた中身は内側の要素に持たせる
             return v_flex().size_full().child(head).child(div().flex_1().min_h_0().child(div().child(body).overflow_y_scrollbar())).into_any_element();
         }
-        v_flex()
-            .size_full()
-            .child(head)
-            .child(
-                v_flex()
-                    .px_8()
-                    .gap_2()
-                    .child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
-                    .when(self.model.bots.is_empty(), |d| d.child(div().text_sm().text_color(c(pal::MUTED)).child(t("No bots.")))),
-            )
-            .into_any_element()
+        let list = v_flex()
+            .px_8()
+            .pb_8()
+            .gap_2()
+            .child(v_flex().rounded(px(12.)).overflow_hidden().bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
+            .when(self.model.bots.is_empty(), |d| d.child(div().text_sm().text_color(c(pal::MUTED)).child(t("No bots."))));
+        // Bot が多いと窓に収まらないので、一覧はスクロールさせる
+        v_flex().size_full().child(head).child(div().flex_1().min_h_0().child(div().child(list).overflow_y_scrollbar())).into_any_element()
     }
 
     // ------------------------------------------------------------------
@@ -748,7 +819,7 @@ impl BotnessApp {
                 .max_w(px(560. + 32. + GUTTER))
                 .child(div().text_color(c(pal::TEXT)).child(t("Which WSL distribution should run botnessd?")))
                 .child(div().text_sm().text_color(c(pal::MUTED)).child(t("botness installs botnessd into ~/.botness/bin of the distribution you pick and starts it there. Docker must work inside it.")))
-                .child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
+                .child(v_flex().rounded(px(12.)).overflow_hidden().bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
                 .into_any_element(),
         )
     }

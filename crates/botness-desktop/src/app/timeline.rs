@@ -785,18 +785,19 @@ impl BotnessApp {
                 let ix = i;
                 i += 1;
                 let control: AnyElement = match f.kind {
+                    // 全体の設定の選択肢と同じ、枠に入れた並び
                     settings::Kind::Choice(opts) => h_flex()
-                        .gap_1()
-                        .children(opts.iter().enumerate().map(|(oi, o)| {
+                        .child(segmented(opts.iter().enumerate().map(|(oi, o)| {
                             let on = self.form_vals[ix] == *o;
                             let o = o.to_string();
-                            button(SharedString::from(format!("form-choice-{ix}-{oi}")), o.clone(), Kind::Quiet)
-                                .when(on, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                            segment(SharedString::from(format!("form-choice-{ix}-{oi}")), on)
+                                .child(o.clone())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.form_vals[ix] = o.clone();
                                     cx.notify();
                                 }))
-                        }))
+                                .into_any_element()
+                        })))
                         .into_any_element(),
                     _ => Input::new(&self.form_inputs[ix]).into_any_element(),
                 };
@@ -843,7 +844,7 @@ impl BotnessApp {
                         v_flex()
                             .flex_1()
                             .gap_1()
-                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(format!("{} settings", self.model.name_of(bot))))
+                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(tf("{name} settings", &[("name", &self.model.name_of(bot))])))
                             .child(div().text_sm().text_color(c(pal::MUTED)).child(tf("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", &[("bot", &bot)]))),
                     )
                     .child(button("close-settings", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {

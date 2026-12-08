@@ -434,13 +434,14 @@ impl BotnessApp {
             .gap_2()
             .items_center()
             .child(div().flex_1().min_w_0().child(Input::new(&self.split_prompt).appearance(false)))
+            // 左の入力欄と同じアイコンのボタン。作業中は中断のボタンも出す
             .when(is_running, |d| {
-                d.child(button("split-stop", t("Stop"), Kind::Danger).on_click(cx.listener(move |this, _, _, cx| {
+                d.child(composer_button("split-stop", Ico::Stop, t("Interrupt"), false).on_click(cx.listener(move |this, _, _, cx| {
                     this.send(TuiToDaemon::CancelBot { bot_id: stop_id.clone() });
                     cx.notify();
                 })))
             })
-            .child(button("split-send", t("Send"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
+            .child(composer_button("split-send", IconName::ArrowUp, t("Send"), true).on_click(cx.listener(|this, _, window, cx| {
                 this.send_split_prompt(false, window, cx);
             })));
 
@@ -477,9 +478,7 @@ impl BotnessApp {
             .items_center()
             .text_xs()
             .text_color(c(pal::FAINT))
-            .child(h_flex().gap_1().items_center().child(Icon::new(Ico::Brain).size_3p5()).child(b.model_id.clone()))
-            .child(div().flex_1())
-            .child(status_word(b.status));
+            .child(h_flex().gap_1().items_center().child(Icon::new(Ico::Brain).size_3p5()).child(if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_id.clone() }));
 
         Some(
             v_flex()
@@ -496,8 +495,17 @@ impl BotnessApp {
                         .border_color(c(pal::LINE))
                         .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 22.))
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(b.name.clone()))
-                        .child(status_dot("split-dot", b.status))
-                        .child(div().flex_1().text_xs().text_color(c(pal::FAINT)).truncate().child(b.model_id.clone()))
+                        // 状態は左の見出しと同じ印と語。モデルは下の行に出す
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .gap_1()
+                                .items_center()
+                                .text_xs()
+                                .text_color(if b.status == BotStatus::WaitingItem { c(pal::AMBER) } else { c(pal::MUTED) })
+                                .when(!matches!(b.status, BotStatus::Idle | BotStatus::Stopped), |d| d.child(status_dot("split-dot", b.status)))
+                                .child(status_word(b.status)),
+                        )
                         .child(button("split-focus", t("Swap"), Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
                             let prev = this.model.selected.clone();
                             this.select_bot(focus_id.clone(), window, cx);

@@ -27,8 +27,8 @@ const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf"),
 ];
 
-/// gpui-component の部品（入力欄、スクロールバーなど）も同じ配色にする
-fn apply_theme(cx: &mut App) {
+/// gpui-component の部品（入力欄、スクロールバー、ツールチップなど）も同じ配色にする。テーマを変えるたびに呼ぶ
+pub(crate) fn apply_theme(cx: &mut App) {
     Theme::change(ThemeMode::Dark, None, cx);
     let t = Theme::global_mut(cx);
     t.font_family = "IBM Plex Sans".into();

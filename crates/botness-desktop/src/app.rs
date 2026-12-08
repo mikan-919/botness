@@ -393,6 +393,8 @@ impl BotnessApp {
             busy: false,
         };
         theme::init();
+        // 保存してあったテーマを入力欄などの部品にも効かせる（main で塗った時点では既定のテーマ）
+        crate::apply_theme(cx);
         let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Comment on this line (Enter to add)")));
         let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Model id (Enter to switch)")));
         let split_prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder(t("Message a bot")));
@@ -1094,6 +1096,7 @@ impl BotnessApp {
                 } else {
                     theme::cycle()
                 };
+                crate::apply_theme(cx);
                 self.model.set_status(tf("Theme: {name}", &[("name", &th.label)]));
                 true
             }
@@ -2155,39 +2158,8 @@ impl Render for BotnessApp {
                     // ファイルを入力欄に落としても添付できる
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
                     // 添付と送信はアイコンだけのボタン（何のボタンかはツールチップで出す）
-                    .child(
-                        div()
-                            .id("attach")
-                            .size(px(30.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .text_color(c(pal::MUTED))
-                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                            .child(Icon::new(Ico::Paperclip).size_4())
-                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Attach")).build(window, cx))
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))),
-                    )
-                    .child(
-                        div()
-                            .id("send")
-                            .size(px(30.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .cursor_pointer()
-                            .bg(c(pal::AMBER))
-                            .text_color(c(pal::BG))
-                            .hover(|s| s.opacity(0.88))
-                            .child(Icon::new(IconName::ArrowUp).size_4())
-                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Send")).build(window, cx))
-                            .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))),
-                    );
+                    .child(composer_button("attach", Ico::Paperclip, t("Attach"), false).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
+                    .child(composer_button("send", IconName::ArrowUp, t("Send"), true).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))));
                 let composer = v_flex()
                     .rounded(px(14.))
                     .bg(c(pal::SIDEBAR))
