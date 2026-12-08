@@ -175,6 +175,11 @@ pub(super) fn split_context(text: &str, context_len: Option<u64>) -> (Option<Str
     (Some(ctx), text[at..].to_string())
 }
 
+/// 依頼の本文の書き出し。[shared_task …] のような botness が付けた行を飛ばした最初の行
+pub(super) fn first_line(body: &str) -> String {
+    body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
+}
+
 /// bot.toml に color が無い Bot の色。bot_id から決め、同じ Bot はいつも同じ色になる
 const BOT_COLORS: [u32; 8] = [0x6CA0DC, 0x8FBF8A, 0xB48EDB, 0x5FB8B0, 0xD7727C, 0xD99A62, 0xD9C26C, 0x9AA7B8];
 

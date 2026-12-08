@@ -2414,7 +2414,16 @@ impl Render for BotnessApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{bot_color, c, initials, split_answer, split_context};
+    use super::{bot_color, c, first_line, fmt_secs, initials, split_answer, split_context};
+
+    #[test]
+    fn durations_and_first_lines_read_naturally() {
+        assert_eq!((fmt_secs(45), fmt_secs(185), fmt_secs(7_800)), ("45s".into(), "3m 05s".into(), "2h 10m".into()));
+        // 出来事の依頼の行は、前に付いた共有コンテキストの更新と [shared_task …] の行を飛ばす
+        let prompt = "[shared_context updates]\n#1 @qa fact: done\n\n[shared_task t-1]\nscope: game: kana\nbuild it";
+        assert_eq!(first_line(&split_context(prompt, None).1), "scope: game: kana");
+        assert_eq!(first_line("\n  plain  \n"), "plain");
+    }
 
     #[test]
     fn splits_question_and_answer() {

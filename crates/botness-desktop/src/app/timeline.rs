@@ -157,7 +157,7 @@ impl BotnessApp {
                 let preview = if source == "system" {
                     note_summary(&body).to_string()
                 } else {
-                    body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
+                    first_line(&body)
                 };
                 let main = self.system_row(format!("sys-{}", e.seq), source_label(source), &preview, &body, cx);
                 Self::compact(Some(e.created_at), v_flex().children(ctx_row).child(main)).into_any_element()

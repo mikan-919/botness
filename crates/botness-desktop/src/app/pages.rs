@@ -453,12 +453,7 @@ impl BotnessApp {
                 k => (Icon::new(IconName::Info), k.to_string()),
             };
             // 依頼の本文には botness が前に付けた共有コンテキストの更新や [shared_task …] の行があるので、それを飛ばした最初の行
-            let text = if e.title.is_empty() {
-                let (_, body) = split_context(&e.text, None);
-                body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
-            } else {
-                e.title.clone()
-            };
+            let text = if e.title.is_empty() { first_line(&split_context(&e.text, None).1) } else { e.title.clone() };
             let unread = e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"));
             body = body.child(row(format!("act-{ix}"), &e.bot_id, icon.size_4().into_any_element(), label, text, Some(e.at), unread));
         }
