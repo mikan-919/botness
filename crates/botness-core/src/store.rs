@@ -949,7 +949,10 @@ impl Db<'_> {
         for row in rows {
             let (bot_id, seq, role, payload, at) = row?;
             let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-            let text = p["text"].as_str().unwrap_or("").trim().to_string();
+            let full = p["text"].as_str().unwrap_or("");
+            // 依頼の前に付いた共有コンテキストの更新は外す。先頭だけを送るので、更新が長いと依頼の本文が切れて消える
+            let body = p["context_len"].as_u64().and_then(|n| full.get(n as usize..)).unwrap_or(full);
+            let text = body.trim().to_string();
             let kind = match role.as_str() {
                 "assistant" if !text.is_empty() && p["tool_calls"].as_array().is_none_or(|c| c.is_empty()) => "replied".to_string(),
                 // 人が書いた指示、要約、botness の内部の注記（コンテキストの量など）は出さない。ルーチン・Webhook・答え・バックグラウンドの終わりなど、Bot を起こしたもの
@@ -1116,10 +1119,15 @@ mod tests {
             db.insert_entry("a", &NewEntry::new(1, "assistant", json!({"text": "", "tool_calls": [{"id": "c", "name": "bash"}]})))?;
             db.insert_entry("a", &NewEntry::new(1, "assistant", json!({"text": "done"})))?;
             db.insert_entry("a", &NewEntry::new(2, "user", json!({"text": "cron fired", "source": "schedule"})))?;
+            // 共有コンテキストの更新が前に付いた依頼は、更新を外した本文を出す（長い更新で本文が切れないように）
+            let ctx = format!("[shared_context updates]\n{}\n\n", "#1 @b fact: x\n".repeat(60));
+            db.insert_entry("a", &NewEntry::new(3, "user", json!({"text": format!("{ctx}[shared_task t-1]\nscope: kana"), "source": "shared_task", "context_len": ctx.len()})))?;
             let ev = db.activity(10)?;
             let kinds: Vec<&str> = ev.iter().map(|e| e.kind.as_str()).collect();
             assert!(kinds.contains(&"replied") && kinds.contains(&"woke:schedule"), "{kinds:?}");
-            assert_eq!(kinds.len(), 2, "the human message and the tool call are not events");
+            assert_eq!(kinds.len(), 3, "the human message and the tool call are not events");
+            let task = ev.iter().find(|e| e.kind == "woke:shared_task").unwrap();
+            assert_eq!(task.text, "[shared_task t-1]\nscope: kana");
             Ok(())
         })
         .unwrap();
