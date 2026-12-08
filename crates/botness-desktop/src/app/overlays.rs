@@ -13,14 +13,41 @@ impl BotnessApp {
         self.select_bot(id, window, cx);
     }
 
-    /// コマンドパレット。画面の上の中央に重ね、打った語で絞った項目を並べる。↑↓ で選び、Enter で実行、Esc か外を押すと閉じる
+    /// コマンドパレットの行の頭の印。Bot はアバター、ほかはすることのアイコン
+    fn palette_glyph(&self, cmd: &crate::keys::Cmd) -> AnyElement {
+        use crate::keys::Cmd;
+        let icon: Icon = match cmd {
+            Cmd::Bot(id) => return self.bot_avatar(id, 18.).into_any_element(),
+            Cmd::Events => IconName::Bell.into(),
+            Cmd::Inbox => IconName::Inbox.into(),
+            Cmd::Usage => IconName::ChartPie.into(),
+            Cmd::Settings => IconName::Settings.into(),
+            Cmd::Diagnostics => IconName::Info.into(),
+            Cmd::ToggleWorkspace => IconName::PanelRight.into(),
+            Cmd::ToggleTerminal => IconName::SquareTerminal.into(),
+            Cmd::Find => IconName::Search.into(),
+            Cmd::Checkpoint => IconName::Undo2.into(),
+            Cmd::Stash => Ico::Package.into(),
+            Cmd::BotSettings => IconName::Settings2.into(),
+            Cmd::Interrupt => Ico::Stop.into(),
+            Cmd::Start => Ico::Play.into(),
+            Cmd::Stop => Ico::Power.into(),
+            Cmd::Reload => Ico::Refresh.into(),
+            Cmd::Share => IconName::Globe.into(),
+        };
+        icon.size_4().text_color(c(pal::MUTED)).into_any_element()
+    }
+
+    /// コマンドパレット。画面を少し暗くして上の中央に重ね、打った語で絞った項目を並べる。↑↓ で選び（選んだ行が見えるように中を送る）、
+    /// Enter で実行、Esc か外を押すと閉じる
     pub(super) fn render_palette(&self, cx: &mut Context<Self>) -> AnyElement {
         let entries = self.palette_entries(cx);
         let sel = self.palette_sel.min(entries.len().saturating_sub(1));
-        let rows = entries.iter().take(14).enumerate().map(|(ix, (label, hint, _))| {
+        let rows = entries.iter().enumerate().map(|(ix, (label, hint, cmd))| {
             h_flex()
                 .id(("palette", ix))
-                .h(px(32.))
+                .flex_none()
+                .h(px(34.))
                 .px(px(10.))
                 .gap(px(10.))
                 .rounded(px(8.))
@@ -29,11 +56,12 @@ impl BotnessApp {
                 .cursor_pointer()
                 .when(ix == sel, |d| d.bg(c(pal::LINE)))
                 .hover(|s| s.bg(c(pal::LINE)))
+                .child(div().w(px(18.)).flex_none().flex().justify_center().child(self.palette_glyph(cmd)))
                 .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                 .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(hint.clone()))
                 .on_click(cx.listener(move |this, _, window, cx| this.run_palette(Some(ix), window, cx)))
         });
-        let n = entries.len().min(14);
+        let n = entries.len();
         deferred(
             div()
                 .absolute()
@@ -44,12 +72,12 @@ impl BotnessApp {
                 .justify_center()
                 .items_start()
                 .pt(px(96.))
+                .bg(gpui::black().opacity(0.35))
                 .child(
                     v_flex()
                         .id("palette")
                         .occlude()
-                        .w(px(560.))
-                        .max_h(px(520.))
+                        .w(px(580.))
                         .rounded(px(16.))
                         .bg(c(pal::SIDEBAR))
                         .border_1()
@@ -58,11 +86,13 @@ impl BotnessApp {
                         .overflow_hidden()
                         .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
                             this.palette_sel = this.palette_sel.checked_sub(1).unwrap_or(n.saturating_sub(1));
+                            this.palette_scroll.scroll_to_item(this.palette_sel);
                             cx.notify();
                             cx.stop_propagation();
                         }))
                         .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
                             this.palette_sel = if this.palette_sel + 1 >= n { 0 } else { this.palette_sel + 1 };
+                            this.palette_scroll.scroll_to_item(this.palette_sel);
                             cx.notify();
                             cx.stop_propagation();
                         }))
@@ -71,8 +101,18 @@ impl BotnessApp {
                             cx.stop_propagation();
                         }))
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
-                        .child(div().px_4().py_2p5().border_b_1().border_color(c(pal::LINE)).child(Input::new(&self.palette_input).appearance(false)))
-                        .child(v_flex().p_1p5().children(rows)),
+                        .child(
+                            h_flex()
+                                .px_4()
+                                .py_2p5()
+                                .gap_2p5()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(c(pal::LINE))
+                                .child(Icon::new(IconName::Search).size_4().text_color(c(pal::FAINT)))
+                                .child(div().flex_1().child(Input::new(&self.palette_input).appearance(false))),
+                        )
+                        .child(v_flex().id("palette-list").max_h(px(408.)).p_1p5().overflow_y_scroll().track_scroll(&self.palette_scroll).children(rows)),
                 ),
         )
         .with_priority(3)
@@ -138,35 +178,41 @@ impl BotnessApp {
             let on = i == self.slash_sel;
             h_flex()
                 .id(("slash-cmd", i))
+                .flex_none()
+                .h(px(30.))
                 .px_3()
-                .py_1p5()
                 .gap_3()
                 .items_center()
                 .rounded(px(6.))
                 .cursor_pointer()
                 .when(on, |d| d.bg(c(pal::SURFACE)))
                 .when(!on, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .child(div().w(px(140.)).flex_none().font_family(mono.clone()).text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(cmd.usage))
+                .child(div().w(px(176.)).flex_none().whitespace_nowrap().font_family(mono.clone()).text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(cmd.usage))
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(t(cmd.desc)))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
                     this.accept_slash(Some(i), window, cx);
                     cx.stop_propagation();
                 }))
         });
+        // 全部並べると会話を覆うので、8 行ほどの高さで中を送る
         Some(
-            div()
+            v_flex()
+                .id("slash-list")
                 .occlude()
                 .absolute()
                 .bottom(px(56.))
                 .left_0()
                 .right_0()
+                .max_h(px(8. * 30. + 12.))
                 .p_1p5()
                 .rounded(px(12.))
                 .bg(c(pal::SIDEBAR))
                 .border_1()
                 .border_color(c(pal::LINE))
                 .shadow_lg()
-                .child(v_flex().gap_0p5().children(rows))
+                .overflow_y_scroll()
+                .track_scroll(&self.slash_scroll)
+                .children(rows)
                 .into_any_element(),
         )
     }

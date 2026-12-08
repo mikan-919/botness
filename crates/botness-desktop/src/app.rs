@@ -291,6 +291,9 @@ pub struct BotnessApp {
     palette_open: bool,
     palette_input: Entity<InputState>,
     palette_sel: usize,
+    /// パレットとスラッシュ候補の一覧のスクロール（選んだ行が見えるように送る）
+    palette_scroll: ScrollHandle,
+    slash_scroll: ScrollHandle,
     /// 会話の中の検索（Ctrl+F）。当たった行（list の番号）と、今見ている当たり
     find_open: bool,
     find_input: Entity<InputState>,
@@ -432,6 +435,7 @@ impl BotnessApp {
                 InputEvent::PressEnter { .. } => this.run_palette(None, window, cx),
                 InputEvent::Change => {
                     this.palette_sel = 0;
+                    this.palette_scroll.scroll_to_item(0);
                     cx.notify();
                 }
                 _ => {}
@@ -574,6 +578,8 @@ impl BotnessApp {
             palette_open: false,
             palette_input,
             palette_sel: 0,
+            palette_scroll: ScrollHandle::new(),
+            slash_scroll: ScrollHandle::new(),
             find_open: false,
             find_input,
             find_hits: vec![],
@@ -1151,6 +1157,7 @@ impl BotnessApp {
         self.slash = slash::matching(&text);
         if self.slash_sel >= self.slash.len() {
             self.slash_sel = 0;
+            self.slash_scroll.scroll_to_item(0);
         }
         let prev = self.mention.as_ref().and_then(|m| m.candidates.get(m.selected).cloned());
         let sel = self.model.selected.clone();
@@ -1237,6 +1244,7 @@ impl BotnessApp {
         if !self.slash.is_empty() {
             let n = self.slash.len() as isize;
             self.slash_sel = ((self.slash_sel as isize + delta).rem_euclid(n)) as usize;
+            self.slash_scroll.scroll_to_item(self.slash_sel);
             cx.notify();
         }
     }
@@ -1775,7 +1783,9 @@ impl BotnessApp {
         let m = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
         let mut v: Vec<(String, String, Cmd)> = vec![];
         for b in &self.model.bots {
-            v.push((format!("{}  @{}", b.name, b.bot_id), status_word(b.status).to_string(), Cmd::Bot(b.bot_id.clone())));
+            // 名前が id と同じなら @id は重ねて出さない（id でも絞れるよう、違うときだけ添える）
+            let label = if b.name == b.bot_id { b.name.clone() } else { format!("{}  @{}", b.name, b.bot_id) };
+            v.push((label, status_word(b.status).to_string(), Cmd::Bot(b.bot_id.clone())));
         }
         v.push((t("Events").into(), format!("{m}+Shift+E"), Cmd::Events));
         v.push((t("Waiting on you").into(), format!("{m}+Shift+I"), Cmd::Inbox));

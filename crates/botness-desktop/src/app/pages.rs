@@ -393,9 +393,9 @@ impl BotnessApp {
     /// 押すとその Bot を開く。開いた時点より新しいものに印を付ける
     pub(super) fn render_activity_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let running: Vec<&botness_protocol::BotSummary> = self.model.bots.iter().filter(|b| b.status == BotStatus::Running).collect();
-        let row = |key: String, bot: &str, icon: Icon, label: String, text: String, at: Option<i64>, unread: bool| {
+        // 1 行: 未読の印、時刻、Bot、何が起きたか（幅をそろえる）、本文の書き出し
+        let row = |key: String, bot: &str, icon: AnyElement, label: String, text: String, at: Option<i64>, unread: bool| {
             let id = bot.to_string();
-            let b = self.model.bots.iter().find(|b| b.bot_id == bot);
             h_flex()
                 .id(SharedString::from(key))
                 .mx_3()
@@ -408,11 +408,19 @@ impl BotnessApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(c(pal::HOVER)))
                 .child(div().w(px(6.)).flex_none().when(unread, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::AMBER)))))
-                .child(div().w(px(44.)).flex_none().text_xs().text_color(c(pal::FAINT)).child(at.map(clock_hm).unwrap_or_default()))
-                .child(avatar(bot_color(bot, b.and_then(|b| b.color.as_deref())), b.and_then(|b| b.icon.as_deref()), &self.model.name_of(bot), 18.))
-                .child(div().w(px(120.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(self.model.name_of(bot)))
-                .child(icon.size_4().text_color(c(pal::MUTED)))
-                .child(div().flex_none().text_color(c(pal::MUTED)).child(label))
+                .child(div().w(px(40.)).flex_none().text_xs().text_color(c(pal::FAINT)).child(at.map(clock_hm).unwrap_or_default()))
+                .child(self.bot_avatar(bot, 18.))
+                .child(div().w(px(116.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(self.model.name_of(bot)))
+                .child(
+                    h_flex()
+                        .w(px(132.))
+                        .flex_none()
+                        .gap_1p5()
+                        .items_center()
+                        .text_color(c(pal::MUTED))
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
+                        .child(div().min_w_0().truncate().child(label)),
+                )
                 .child(div().flex_1().min_w_0().truncate().text_color(c(pal::TEXT).opacity(0.8)).child(text))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
                 .into_any_element()
@@ -420,10 +428,13 @@ impl BotnessApp {
         let mut body = v_flex().px_5().pb_8().gap_0p5();
         if !running.is_empty() {
             body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Working now")));
-            for b in &running {
-                let last_line = |m: &HashMap<String, String>| m.get(&b.bot_id).and_then(|s| s.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);
-                let what = last_line(&self.model.live).or_else(|| last_line(&self.model.live_output)).or_else(|| last_line(&self.model.live_thinking)).unwrap_or_default();
-                body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, Icon::new(IconName::LoaderCircle), t("Working").into(), what, None, false));
+            for (ix, b) in running.iter().enumerate() {
+                let spin = Icon::new(IconName::LoaderCircle)
+                    .size_4()
+                    .text_color(c(pal::AMBER))
+                    .with_animation(("act-spin", ix), Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))))
+                    .into_any_element();
+                body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, spin, t("Working").into(), self.activity_text(&b.bot_id), None, false));
             }
         }
         body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Recent")));
@@ -435,8 +446,15 @@ impl BotnessApp {
                 k if k.starts_with("resolved:") => (Icon::new(IconName::Check), tf("Closed ({status})", &[("status", &status_word_item(&k[9..]))])),
                 k => (Icon::new(IconName::Info), k.to_string()),
             };
-            let text = if e.title.is_empty() { e.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string() } else { e.title.clone() };
-            body = body.child(row(format!("act-{ix}"), &e.bot_id, icon, label, text, Some(e.at), e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"))));
+            // 依頼の本文には botness が前に付けた共有コンテキストの更新や [shared_task …] の行があるので、それを飛ばした最初の行
+            let text = if e.title.is_empty() {
+                let (_, body) = split_context(&e.text, None);
+                body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('[')).unwrap_or("").to_string()
+            } else {
+                e.title.clone()
+            };
+            let unread = e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"));
+            body = body.child(row(format!("act-{ix}"), &e.bot_id, icon.size_4().into_any_element(), label, text, Some(e.at), unread));
         }
         if self.activity.is_empty() {
             body = body.child(div().mx_3().px(px(10.)).pt_2().text_sm().text_color(c(pal::MUTED)).child(t("Nothing has happened yet.")));
@@ -1068,10 +1086,9 @@ impl BotnessApp {
 
     /// 処理中の表示。入力欄の上に、回るアイコン・今していること・経過時間を出す。
     /// しばらく何も届いていなければ、それも出す（送信の順番待ちや再試行で止まって見えるとき）
-    pub(super) fn render_activity(&self) -> Option<AnyElement> {
-        let b = self.model.selected_bot().filter(|b| b.status == BotStatus::Running)?;
-        let id = b.bot_id.as_str();
-        let what = match self.model.activity(id) {
+    /// 作業中の Bot が今していること（「npm test を実行中」「考えています」など）
+    pub(super) fn activity_text(&self, id: &str) -> String {
+        match self.model.activity(id) {
             crate::model::Activity::Tool(call) => {
                 let name = call["name"].as_str().unwrap_or("").to_string();
                 let args = match &call["arguments"] {
@@ -1089,9 +1106,15 @@ impl BotnessApp {
                 Some(s) => s,
                 None => t("Waiting for the model").to_string(),
             },
-        };
+        }
+    }
+
+    pub(super) fn render_activity(&self) -> Option<AnyElement> {
+        let b = self.model.selected_bot().filter(|b| b.status == BotStatus::Running)?;
+        let id = b.bot_id.as_str();
+        let what = self.activity_text(id);
         let since = |m: &HashMap<String, std::time::Instant>| m.get(id).map(|t| t.elapsed().as_secs()).unwrap_or(0);
-        let fmt = |s: u64| if s < 60 { format!("{s}s") } else { format!("{}m {:02}s", s / 60, s % 60) };
+        let fmt = fmt_secs;
         let total = since(&self.model.running_since);
         let quiet = since(&self.model.last_output);
         let spinner = Icon::new(IconName::LoaderCircle).size_4().text_color(c(pal::AMBER)).with_animation(
