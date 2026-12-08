@@ -97,6 +97,11 @@ impl BotnessApp {
         )
     }
 
+    /// 共有タスクの担当の名前。人の承認を待つタスク（human:…）は「あなた」
+    pub(super) fn task_owner(&self, target: &str) -> String {
+        if target.starts_with("human:") { t("You").to_string() } else { self.model.name_of(target) }
+    }
+
     /// bot_id の Bot のアバター（一覧に無ければ bot_id から色と頭文字を決める）
     pub(super) fn bot_avatar(&self, id: &str, size: f32) -> Div {
         let b = self.model.bots.iter().find(|b| b.bot_id == id);
@@ -262,7 +267,8 @@ impl BotnessApp {
                         .child(Self::section(t("Bots")))
                         // 選んだ行の背景は 1 枚だけ置き、選び直したら前の行から滑らせる
                         .child(div().relative().children(self.sel_highlight()).children(bots))
-                        .child(if self.adding_bot {
+                        // つながっていない間は作れないので出さない
+                        .when(self.model.conn == Conn::Connected, |d| d.child(if self.adding_bot {
                             h_flex()
                                 .mx_2()
                                 .px_2()
@@ -294,7 +300,7 @@ impl BotnessApp {
                                     cx.notify();
                                 }))
                                 .into_any_element()
-                        }),
+                        })),
                 )
                 .overflow_y_scrollbar(),
             )

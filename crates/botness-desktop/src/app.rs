@@ -1533,7 +1533,11 @@ impl BotnessApp {
                 let status = self.model.bots.iter().find(|b| b.bot_id == cand.text).map(|b| b.status).unwrap_or(BotStatus::Stopped);
                 row.child(self.bot_avatar(&cand.text, 18.)).child(status_dot(("mention-dot", i), status))
                     .child(div().text_sm().child(self.model.name_of(&cand.text)))
-                    .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{} · {}", cand.text, status_word(status))))
+                    // 名前が id と同じなら @id は重ねない
+                    .child(div().text_xs().text_color(c(pal::FAINT)).child(match self.model.name_of(&cand.text) == cand.text {
+                        true => status_word(status).to_string(),
+                        false => format!("@{} · {}", cand.text, status_word(status)),
+                    }))
             };
             row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.accept_mention(Some(i), window, cx)))
         });
@@ -2086,7 +2090,8 @@ impl Render for BotnessApp {
                     .into_any_element()
             }
             None => {
-                let sel = self.model.selected.clone();
+                // 前に選んでいた Bot でも、つながっていない間（一覧が空）は入力欄やワークスペース欄を出さない
+                let sel = self.model.selected_bot().map(|b| b.bot_id.clone());
                 // 判断待ち（質問・承認など）は入力欄の中、入力の上に出す。2 件目からは数だけ出して判断待ちのページへ
                 let pending: Vec<(usize, &BotItemSummary)> = self.model.items.iter().enumerate().filter(|(_, i)| Some(&i.bot_id) == sel.as_ref()).collect();
                 let decision = pending.first().map(|(ix, i)| self.render_decision(*ix, i, false, cx));

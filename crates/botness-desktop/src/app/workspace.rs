@@ -760,8 +760,9 @@ impl BotnessApp {
                     .text_xs()
                     .child(div().text_color(color).child(word))
                     .child(div().text_color(c(pal::FAINT)).child("·"))
-                    .child(self.bot_avatar(&t.target_bot, 14.))
-                    .child(div().text_color(c(pal::MUTED)).child(self.model.name_of(&t.target_bot)))
+                    // 人の承認を待つタスク（human:…）は人の印と「あなた」
+                    .child(if t.target_bot.starts_with("human:") { ico(IconName::User, c(pal::FAINT)).into_any_element() } else { self.bot_avatar(&t.target_bot, 14.).into_any_element() })
+                    .child(div().text_color(c(pal::MUTED)).child(self.task_owner(&t.target_bot)))
                     .child(div().text_color(c(pal::FAINT)).child("·"))
                     .child(div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::FAINT)).child(t.task_id.clone())),
             )
@@ -788,7 +789,7 @@ impl BotnessApp {
                         .text_sm()
                         .child(div().size(px(7.)).flex_none().rounded_full().bg(col))
                         .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(d.scope.clone()))
-                        .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("{} · {w}", self.model.name_of(&d.target_bot))))
+                        .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("{} · {w}", self.task_owner(&d.target_bot))))
                         .into_any_element()
                 })
                 .collect()
