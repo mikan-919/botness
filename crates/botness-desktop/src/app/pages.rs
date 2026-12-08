@@ -839,15 +839,17 @@ impl BotnessApp {
         let row = |label: &'static str, control: AnyElement| {
             h_flex().gap_6().items_center().child(div().w(px(140.)).flex_none().text_sm().child(label)).child(div().flex_1().min_w_0().child(control))
         };
-        let providers = h_flex().gap_1().flex_wrap().children(SETUP_PROVIDERS.iter().map(|&(id, label, model)| {
-            button(SharedString::from(format!("setup-{id}")), t(label), Kind::Quiet).when(s.provider == id, |b| b.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))).on_click(cx.listener(
-                move |this, _, window, cx| {
+        // ほかの設定と同じ、枠に入れた選択肢
+        let providers = h_flex().child(segmented(SETUP_PROVIDERS.iter().map(|&(id, label, model)| {
+            segment(SharedString::from(format!("setup-{id}")), s.provider == id)
+                .child(t(label))
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.setup.provider = id;
                     this.setup.model.update(cx, |m, cx| m.set_value(model, window, cx));
                     this.fetch_models(window, cx);
-                },
-            ))
-        }));
+                }))
+                .into_any_element()
+        })));
         let submit = button("setup-submit", if s.busy { t("Setting up…") } else { t("Create bot") }, Kind::Primary).on_click(cx.listener(|this, _, _, cx| {
             if this.setup.busy {
                 return;
@@ -871,7 +873,7 @@ impl BotnessApp {
                 .pl(px(32. + GUTTER))
                 .gap_4()
                 .max_w(px(640. + 32. + GUTTER))
-                .child(div().text_color(c(pal::TEXT)).child(t("Set up your first bot")))
+                .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Set up your first bot")))
                 .child(div().text_sm().text_color(c(pal::MUTED)).child(t(
                     "Pick the model provider and paste its API key. The key is saved to ~/.botness/.env on the machine running botnessd, and the provider becomes the default for every bot in config.toml.",
                 )))
