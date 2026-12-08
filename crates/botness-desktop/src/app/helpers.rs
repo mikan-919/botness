@@ -85,7 +85,7 @@ pub(super) fn segment(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
 }
 
-/// 入力欄の右に置くアイコンだけのボタン（30px 角）。送信は琥珀で塗る。何のボタンかはツールチップで出す
+/// 入力欄の右に置くアイコンだけのボタン（30px 角）。送信は明るい色で塗る（琥珀は判断待ちだけに使う）。何のボタンかはツールチップで出す
 pub(super) fn composer_button(id: &'static str, icon: impl Into<Icon>, tip: &'static str, primary: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -96,17 +96,17 @@ pub(super) fn composer_button(id: &'static str, icon: impl Into<Icon>, tip: &'st
         .justify_center()
         .rounded(px(8.))
         .cursor_pointer()
-        .when(primary, |d| d.bg(c(pal::AMBER)).text_color(c(pal::BG)).hover(|s| s.opacity(0.88)))
+        .when(primary, |d| d.bg(c(pal::TEXT)).text_color(c(pal::BG)).hover(|s| s.bg(c(pal::MUTED))))
         .when(!primary, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
         .child(Icon::new(icon).size_4())
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
 }
 
-/// 文字だけの控えめなボタン。主操作だけ琥珀で塗る
+/// 文字だけの控えめなボタン。主操作だけ明るい色で塗る
 pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
     let base = div().id(id).px_3().py_1().rounded(px(6.)).text_sm().cursor_pointer().whitespace_nowrap();
     match kind {
-        Kind::Primary => base.bg(c(pal::AMBER)).text_color(c(pal::BG)).font_weight(FontWeight::MEDIUM).hover(|s| s.opacity(0.88)),
+        Kind::Primary => base.bg(c(pal::TEXT)).text_color(c(pal::BG)).font_weight(FontWeight::MEDIUM).hover(|s| s.bg(c(pal::MUTED))),
         Kind::Quiet => base.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))),
         Kind::Danger => base.text_color(c(pal::ROSE)).hover(|s| s.bg(c(pal::DEL_BG))),
     }
@@ -205,7 +205,8 @@ pub(super) fn initials(name: &str) -> String {
     s.to_uppercase()
 }
 
-/// Bot のアバター。その Bot の色で塗った角の丸い四角に、アイコン（絵文字など）か名前の 2 文字を置く
+/// Bot のアバター。その Bot の色を薄く敷いた角の丸い四角に、アイコン（絵文字など）か名前の 2 文字をその色で置く。
+/// 濃く塗ると、Bot が並ぶ場所が色とりどりの四角で埋まってうるさい
 pub(super) fn avatar(color: Hsla, icon: Option<&str>, name: &str, size: f32) -> Div {
     let mark = match icon.map(str::trim).filter(|s| !s.is_empty()) {
         Some(i) => i.to_string(),
@@ -220,10 +221,10 @@ pub(super) fn avatar(color: Hsla, icon: Option<&str>, name: &str, size: f32) -> 
         .items_center()
         .justify_center()
         .rounded(px(size * 0.24))
-        .bg(color)
-        .text_color(c(pal::BG))
+        .bg(color.opacity(0.16))
+        .text_color(color)
         .text_size(px(size * scale))
-        .font_weight(FontWeight::BOLD)
+        .font_weight(FontWeight::SEMIBOLD)
         .child(mark)
 }
 
@@ -301,7 +302,7 @@ pub(super) fn task_status(s: &str) -> (&'static str, Hsla) {
     match s {
         "done" => (t("done"), c(pal::GREEN)),
         "failed" => (t("failed"), c(pal::ROSE)),
-        "claimed" => (t("in progress"), c(pal::AMBER)),
+        "claimed" => (t("in progress"), c(pal::MUTED)),
         _ => (t("queued"), c(pal::FAINT)),
     }
 }

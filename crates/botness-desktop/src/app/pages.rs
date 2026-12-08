@@ -66,7 +66,7 @@ impl BotnessApp {
                 let mark = match task.status.as_str() {
                     "claimed" => Icon::new(IconName::LoaderCircle)
                         .size_3p5()
-                        .text_color(c(pal::AMBER))
+                        .text_color(c(pal::MUTED))
                         .with_animation(SharedString::from(format!("dock-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
                             i.transform(Transformation::rotate(percentage(t)))
                         })
@@ -211,7 +211,7 @@ impl BotnessApp {
                             .id(("bot-split", ix))
                             .p_1()
                             .rounded(px(4.))
-                            .text_color(if is_split { c(pal::AMBER) } else { c(pal::FAINT) })
+                            .text_color(if is_split { c(pal::TEXT) } else { c(pal::FAINT) })
                             .when(!is_split, |d| d.opacity(0.).group_hover("bot-row", |s| s.opacity(1.)))
                             .hover(|s| s.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
                             .child(Icon::new(IconName::PanelRight).size_3())
@@ -413,7 +413,7 @@ impl BotnessApp {
                 .text_size(px(13.))
                 .cursor_pointer()
                 .hover(|s| s.bg(c(pal::HOVER)))
-                .child(div().w(px(6.)).flex_none().when(unread, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::AMBER)))))
+                .child(div().w(px(6.)).flex_none().when(unread, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::TEXT)))))
                 .child(div().w(px(40.)).flex_none().text_xs().text_color(c(pal::FAINT)).child(at.map(clock_hm).unwrap_or_default()))
                 .child(self.bot_avatar(bot, 18.))
                 .child(div().w(px(116.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(self.model.name_of(bot)))
@@ -437,7 +437,7 @@ impl BotnessApp {
             for (ix, b) in running.iter().enumerate() {
                 let spin = Icon::new(IconName::LoaderCircle)
                     .size_4()
-                    .text_color(c(pal::AMBER))
+                    .text_color(c(pal::MUTED))
                     .with_animation(("act-spin", ix), Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))))
                     .into_any_element();
                 body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, spin, t("Working").into(), self.activity_text(&b.bot_id), None, false));
@@ -957,16 +957,16 @@ impl BotnessApp {
             .cursor_pointer()
             .when(self.model_picker_open, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
             .when(!self.model_picker_open, |d| d.hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-            .child(Icon::new(Ico::Brain).size_3p5().text_color(if self.model_picker_open { c(pal::AMBER) } else { c(pal::FAINT) }))
+            .child(Icon::new(Ico::Brain).size_3p5().text_color(if self.model_picker_open { c(pal::TEXT) } else { c(pal::FAINT) }))
             // ACP の Bot はエージェントがモデルを選ぶので、モデル名の代わりに harness を出し、ピッカーは開かない
             .child(div().truncate().child(if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_id.clone() }))
             .when(!b.harness.starts_with("acp:"), |d| d.child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT))))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)));
-        let perm = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
-        let (perm_label, perm_color) = match perm {
-            "plan" => ("Plan", c(pal::GREEN)),
-            "auto" => ("Auto", c(pal::AMBER)),
-            _ => ("Ask", c(pal::MUTED)),
+        // 権限モードはモデル名と同じ薄い字（色や背景で目立たせない）
+        let perm_label = match b.permission_mode.as_str() {
+            "plan" => "Plan",
+            "auto" => "Auto",
+            _ => "Ask",
         };
         let mode_btn = h_flex()
             .id("inline-mode-btn")
@@ -976,8 +976,6 @@ impl BotnessApp {
             .rounded(px(5.))
             .items_center()
             .cursor_pointer()
-            .text_color(perm_color)
-            .when(perm != "ask", |d| d.bg(c(pal::SURFACE)))
             .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
             .child(perm_label)
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Permission mode")).build(window, cx))
@@ -1189,7 +1187,7 @@ impl BotnessApp {
         let fmt = fmt_secs;
         let total = since(&self.model.running_since);
         let quiet = since(&self.model.last_output);
-        let spinner = Icon::new(IconName::LoaderCircle).size_4().text_color(c(pal::AMBER)).with_animation(
+        let spinner = Icon::new(IconName::LoaderCircle).size_4().text_color(c(pal::MUTED)).with_animation(
             "activity-spin",
             Animation::new(Duration::from_millis(900)).repeat(),
             |icon, t| icon.transform(Transformation::rotate(percentage(t))),

@@ -250,7 +250,7 @@ impl BotnessApp {
                 .cursor_pointer()
                 .when(active, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
                 .when(!active, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                .child(Icon::new(Ico::Brain).size_3p5().text_color(if active { c(pal::AMBER) } else { c(pal::FAINT) }))
+                .child(Icon::new(Ico::Brain).size_3p5().text_color(if active { c(pal::TEXT) } else { c(pal::FAINT) }))
                 .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_xs().child(m))
                 .when(active, |d| d.child(Icon::new(IconName::Check).size_3p5().text_color(c(pal::GREEN))))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
@@ -441,9 +441,11 @@ impl BotnessApp {
                     cx.notify();
                 })))
             })
-            .child(composer_button("split-send", IconName::ArrowUp, t("Send"), true).on_click(cx.listener(|this, _, window, cx| {
-                this.send_split_prompt(false, window, cx);
-            })));
+            .child(composer_button("split-send", IconName::ArrowUp, t("Send"), true).when(self.split_prompt.read(cx).value().trim().is_empty(), |d| d.opacity(0.35)).on_click(
+                cx.listener(|this, _, window, cx| {
+                    this.send_split_prompt(false, window, cx);
+                }),
+            ));
 
         let composer = v_flex()
             .rounded(px(14.))

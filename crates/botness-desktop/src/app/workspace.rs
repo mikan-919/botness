@@ -189,7 +189,7 @@ impl BotnessApp {
             let icon: AnyElement = match s.status.as_str() {
                 "running" if live => Icon::new(IconName::LoaderCircle)
                     .size_4()
-                    .text_color(c(pal::AMBER))
+                    .text_color(c(pal::MUTED))
                     .with_animation(SharedString::from(format!("sub-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
                         i.transform(Transformation::rotate(percentage(t)))
                     })
@@ -350,7 +350,7 @@ impl BotnessApp {
                 cx.notify();
             }));
         cps = cps.child(row("ws-cp-head".into(), ico(IconName::Undo2, c(pal::FAINT)), muted(t("Checkpoints").into()), Some(save_btn.into_any_element())));
-        // 巻き戻しのボタン。ファイルも戻すほうは琥珀（作業の中身を書き換える）
+        // 巻き戻しのボタン。ファイルも戻すほうは赤（作業の中身を書き換える）
         let rewind_btn = |id: (&'static str, usize), label: &'static str, color: Hsla| {
             div().id(id).px_1p5().py_0p5().rounded(px(4.)).cursor_pointer().text_color(color).hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT))).child(label)
         };
@@ -373,7 +373,7 @@ impl BotnessApp {
                     .child(div().flex_none().text_color(c(pal::FAINT)).child(ago(cp.created_at)))
                     .child(rewind_btn(("ws-cp-tl", ix), t("Rewind"), c(pal::MUTED)).on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_tl.clone(), false, cx))))
                     .when(has_repos, |d| {
-                        d.child(rewind_btn(("ws-cp-fs", ix), t("With files"), c(pal::AMBER)).on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_fs.clone(), true, cx))))
+                        d.child(rewind_btn(("ws-cp-fs", ix), t("With files"), c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_fs.clone(), true, cx))))
                     }),
             );
         }

@@ -399,10 +399,11 @@ impl BotnessApp {
         let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Model id (Enter to switch)")));
         let split_prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder(t("Message a bot")));
         let subs = vec![
-            cx.subscribe_in(&split_prompt, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary } = ev {
-                    this.send_split_prompt(*secondary, window, cx);
-                }
+            cx.subscribe_in(&split_prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { secondary } => this.send_split_prompt(*secondary, window, cx),
+                // 送信のボタンの濃さを、書いたかどうかに合わせる
+                InputEvent::Change => cx.notify(),
+                _ => {}
             }),
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -2164,7 +2165,12 @@ impl Render for BotnessApp {
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
                     // 添付と送信はアイコンだけのボタン（何のボタンかはツールチップで出す）
                     .child(composer_button("attach", Ico::Paperclip, t("Attach"), false).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
-                    .child(composer_button("send", IconName::ArrowUp, t("Send"), true).on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))));
+                    // 送るものが無い間は、送信のボタンを薄くしておく
+                    .child(
+                        composer_button("send", IconName::ArrowUp, t("Send"), true)
+                            .when(self.prompt.read(cx).value().trim().is_empty(), |d| d.opacity(0.35))
+                            .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))),
+                    );
                 let composer = v_flex()
                     .rounded(px(14.))
                     .bg(c(pal::SIDEBAR))
@@ -2307,7 +2313,7 @@ impl Render for BotnessApp {
                         .justify_center()
                         .cursor_col_resize()
                         .child(div().w(px(1.)).h_full().bg(c(pal::LINE)))
-                        .hover(|s| s.bg(c(pal::AMBER).opacity(0.18)))
+                        .hover(|s| s.bg(c(pal::TEXT).opacity(0.08)))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                             this.drag = Some(Drag::Split);
                             cx.stop_propagation();
