@@ -3,6 +3,7 @@
 //! エージェントは `botness-runner exec-as-bot` 経由で起動するので、bash と同じ UID・読取専用の制限が効く。
 
 use anyhow::{anyhow, bail, Context, Result};
+use botness_protocol::DaemonToTui;
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,8 @@ pub struct Conn {
     pub primed: bool,
     /// botness の協調ツール（MCP ブリッジ）を渡せたか
     pub has_tools: bool,
+    /// 起動時に渡した秘密（環境変数）。増えたり変わったりしたら起動し直す
+    pub env: Vec<(String, String)>,
 }
 
 impl Conn {
@@ -70,7 +73,7 @@ impl Conn {
                 }
             }
         });
-        let mut conn = Conn { child, stdin, out, stderr, next_id: 0, session: String::new(), read_only, primed: false, has_tools: false };
+        let mut conn = Conn { child, stdin, out, stderr, next_id: 0, session: String::new(), read_only, primed: false, has_tools: false, env: env.to_vec() };
         let init = conn.call(
             "initialize",
             json!({
@@ -216,8 +219,76 @@ pub fn tool_output(u: &Value) -> String {
     }
 }
 
-/// MCP ブリッジで ACP エージェントに見せる botness のツール（Bot 間の協調と記憶）
-pub const BRIDGED_TOOLS: [&str; 8] = ["create_shared_task", "mention", "finish_task", "publish_fact", "publish_correction", "expand", "read_memory", "update_memory"];
+/// MCP ブリッジで ACP エージェントに見せる botness のツール（Bot 間の協調と記憶、秘密の受け取り）
+pub const BRIDGED_TOOLS: [&str; 9] =
+    ["create_shared_task", "mention", "finish_task", "publish_fact", "publish_correction", "expand", "read_memory", "update_memory", "request_secret"];
+
+/// ブリッジで渡した秘密を置くコンテナ内の場所（tmpfs。ホストのディスクには残らない）
+pub const SECRET_DIR: &str = "/dev/shm/botness-secrets";
+
+/// ブリッジの request_secret: 判断待ちの項目を作り、人が渡すか断るまで待つ。
+/// エージェントは起動時の環境変数しか持たないので、渡された値は SECRET_DIR/<NAME> にも置く（次のセッションからは環境変数にもなる）
+async fn bridge_secret(
+    home: &crate::config::Home,
+    store: &crate::store::Store,
+    host: &std::sync::Arc<dyn crate::channel::Host>,
+    bot: &crate::engine::BotRt,
+    args: &Value,
+) -> crate::tools::ToolOutput {
+    use crate::tools::ToolOutput;
+    let id = bot.cfg.bot_id.as_str();
+    if bot.cfg.unattended {
+        return ToolOutput::error("no human is attending this bot");
+    }
+    let (title, payload) = match crate::tools::secret_item(args) {
+        Ok(x) => x,
+        Err(e) => return ToolOutput::error(e),
+    };
+    let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
+    let item = match store.with(|db| db.create_item(id, "secret", true, &title, &payload, None, None, task.as_deref())) {
+        Ok(i) => i,
+        Err(e) => return ToolOutput::error(format!("{e:#}")),
+    };
+    host.event(DaemonToTui::ItemCreated { item: item.summary() });
+    // ponytail: 1 秒ごとに DB を見る。待ちが多くなったら resolve_item から知らせる形にする
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+    let status = loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        match store.with(|db| db.item(&item.item_id)) {
+            Ok(Some(i)) if i.status != "open" => break i.status,
+            Ok(Some(_)) if std::time::Instant::now() < deadline => {}
+            _ => {
+                let _ = store.with(|db| db.resolve_item(&item.item_id, "dismissed", None));
+                host.event(DaemonToTui::ItemResolved { item_id: item.item_id.clone(), status: "dismissed".into() });
+                return ToolOutput::error("the human did not answer within an hour");
+            }
+        }
+    };
+    if status != "commented" {
+        return ToolOutput::error("the human did not provide the secret");
+    }
+    let names: Vec<String> = payload["fields"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect();
+    let env: Vec<(String, String)> = home.secrets(id).into_iter().filter(|(k, _)| names.contains(k)).collect();
+    // 名前は A-Z 0-9 _ だけなのでコマンドにそのまま書ける。値は環境変数で渡し、コマンドには出さない
+    let cmd = format!(
+        "umask 077 && mkdir -p {SECRET_DIR} && for n in {}; do printenv \"$n\" | tr -d '\\n' > {SECRET_DIR}/\"$n\"; done",
+        names.join(" ")
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let placed = bot.runner.exec(crate::runner::next_id(), &cmd, None, 30_000, false, env, |_, _| {}, &cancel).await;
+    let paths: Vec<String> = names.iter().map(|n| format!("\"$(cat {SECRET_DIR}/{n})\"")).collect();
+    match placed {
+        Ok(r) if r.exit_code == Some(0) => ToolOutput::text(format!(
+            "Stored. In shell commands read the values as {} (never print or echo them). From your next session they are also the environment variables {}.",
+            paths.join(", "),
+            names.iter().map(|n| format!("${n}")).collect::<Vec<_>>().join(", ")
+        )),
+        _ => ToolOutput::text(format!(
+            "Stored, but they could not be placed in this container now. From your next session they are the environment variables {}.",
+            names.iter().map(|n| format!("${n}")).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
 
 /// MCP ブリッジの URL に入れる Bot ごとのトークン（daemon の秘密と bot_id から作る。別の Bot の URL は作れない）
 pub fn bridge_token(secret: &str, bot_id: &str) -> String {
@@ -259,6 +330,8 @@ pub async fn bridge_rpc(
             let visible = tools::defs(mode, bot).iter().any(|d| d.name == name) && BRIDGED_TOOLS.contains(&name);
             let out = if !visible {
                 tools::ToolOutput::error(format!("unknown tool `{name}`"))
+            } else if name == "request_secret" {
+                bridge_secret(home, store, host, bot, &args).await
             } else if tools::policy(&bot.cfg, name, &args) != Policy::Allow {
                 tools::ToolOutput::error(format!("`{name}` needs the human's approval, which is not available through this bridge"))
             } else {

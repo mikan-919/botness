@@ -592,7 +592,8 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 - 新しいセッションの最初の指示に、`AGENTS.md`・`SOUL.md`・`MEMORY.md` を前置きします。
 - エージェントの認証はコンテナ内で行います。Bot の秘密（`request_secret` や `secrets.env`）は環境変数としてエージェントに渡るので、`ANTHROPIC_API_KEY` などを置くか、端末から `claude` などでログインします。この場合、キーはコンテナ内のプロセスから読めます。
 - ワーカーグループのメンバーには、`groups/<名前>/auth/` の `.claude`・`.codex`・`.config/gh` を、HOME の同じ場所に自動でマウントします。1 台でログインすれば、ほかのメンバーや自動で増えたメンバーも同じ認証で動きます。既存のメンバーには、コンテナを作り直すと効きます。
-- エージェントは `finish_task` や `mention` などの botness のツールを持ちません。shared task は、返答で終わると done（`BLOCKED:` で始まれば failed）になります。
+- エージェントには、daemon の MCP ブリッジ（MCP サーバー `botness`）から `create_shared_task`・`mention`・`finish_task`・`publish_fact`・`publish_correction`・`expand`・`read_memory`・`update_memory`・`request_secret` を渡します。shared task は、`finish_task` を呼ばずに返答で終わっても done（`BLOCKED:` で始まれば failed）になります。
+- `request_secret` は、人が受信箱のカードで値を渡すか断るまで呼び出しを返しません（1 時間で打ち切り）。渡された値は `secrets.env` に入り、同じセッションの中ではコンテナ内の `/dev/shm/botness-secrets/<名前>`（tmpfs で、ホストのディスクには残らない。Bot の UID で 0600）から読みます。秘密が増えると次の wake でエージェントを起動し直し、環境変数としても渡します。
 - エージェントのツール呼び出しは、流れる出力にだけ出し、タイムラインには最後の返答だけを残します。`botnessd` を再起動したり設定を読み直したりすると、エージェントとの会話は新しいセッションからになります。
 
 ## Bot 間の協調

@@ -1295,6 +1295,14 @@ pub fn secret_fields(args: &Value) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
+/// request_secret の判断待ちの項目の題と payload
+pub fn secret_item(args: &Value) -> Result<(String, Value), String> {
+    let fields = secret_fields(args)?;
+    let names = fields.iter().filter_map(|f| f["name"].as_str()).collect::<Vec<_>>().join(", ");
+    let title = args["label"].as_str().filter(|s| !s.trim().is_empty()).map_or_else(|| format!("Secret: {names}"), String::from);
+    Ok((title, json!({"tool_name": "request_secret", "name": names, "reason": args["reason"], "url": args["url"], "fields": fields})))
+}
+
 /// 人の返事を欄ごとの値にする。1 欄なら返事がそのまま値、2 欄以上なら {"NAME": "値"} の JSON。どれかが空なら受け取らない
 pub fn secret_values(fields: &[Value], message: &str) -> Result<Vec<(String, String)>, String> {
     let names: Vec<&str> = fields.iter().filter_map(|f| f["name"].as_str()).collect();

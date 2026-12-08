@@ -272,7 +272,8 @@ impl Engine {
         let secrets = self.home.secrets(id);
         let mut guard = bot.acp.lock().await;
         // 読取専用かどうかが変わったとき（plan モードの切り替え）や、エージェントが終わっていたときは起動し直す
-        if guard.as_mut().is_some_and(|c| c.read_only != read_only || !c.alive()) {
+        // request_secret で秘密が増えたときも、環境変数に入れるため起動し直す
+        if guard.as_mut().is_some_and(|c| c.read_only != read_only || !c.alive() || c.env != secrets) {
             *guard = None;
         }
         if guard.is_none() {
@@ -286,7 +287,7 @@ impl Engine {
             let dir = self.home.bot_dir(id);
             let mut pre = format!("[botness] You are the bot `{id}` ({}), running in a container. Your files are under /workspace.", bot.cfg.name);
             if conn.has_tools {
-                pre.push_str(" The MCP server `botness` gives you the tools for working with the other bots: create_shared_task (queue work for a bot or a worker group), mention, publish_fact, expand (read hand-off files in /artifacts), read_memory / update_memory, and finish_task (call it when a shared task you were given is done).");
+                pre.push_str(" The MCP server `botness` gives you the tools for working with the other bots: create_shared_task (queue work for a bot or a worker group), mention, publish_fact, expand (read hand-off files in /artifacts), read_memory / update_memory, finish_task (call it when a shared task you were given is done), and request_secret (ask the human for an API key, token or password you do not have; never ask for it in chat).");
             }
             for (title, file) in [("AGENTS.md (rules from the human)", "AGENTS.md"), ("SOUL.md (your role)", "SOUL.md"), ("MEMORY.md (your notes)", "MEMORY.md")] {
                 let body = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
@@ -360,7 +361,7 @@ impl Engine {
                             }
                             if matches!(open_calls[pos].1["status"].as_str(), Some("completed" | "failed")) {
                                 let (_, merged) = open_calls.remove(pos);
-                                self.acp_record(bot, turn, &std::mem::take(&mut since), &merged, &secrets)?;
+                                self.acp_record(bot, turn, &std::mem::take(&mut since), &merged, &self.home.secrets(id))?;
                             }
                         }
                         _ => {}
@@ -385,6 +386,8 @@ impl Engine {
             }
         };
         drop(guard);
+        // 途中で request_secret が渡した秘密も伏せる
+        let secrets = self.home.secrets(id);
         // 終わりを知らせてこなかった呼び出しも、答えの無いまま残さない（最後の返答は前置きにしない）
         for (_, mut merged) in open_calls {
             merged["rawOutput"] = json!("(the agent did not report a result)");
@@ -778,11 +781,8 @@ impl Engine {
         let (kind, title, payload) = if call.name == "ask_user" {
             ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name, "options": call.arguments["options"], "multiple": call.arguments["multiple"]}))
         } else if call.name == "request_secret" {
-            let a = &call.arguments;
-            let fields = tools::secret_fields(a).unwrap_or_default();
-            let names = fields.iter().filter_map(|f| f["name"].as_str()).collect::<Vec<_>>().join(", ");
-            let title = a["label"].as_str().filter(|s| !s.trim().is_empty()).map_or_else(|| format!("Secret: {names}"), String::from);
-            ("secret", title, json!({"tool_name": call.name, "name": names, "reason": a["reason"], "url": a["url"], "fields": fields}))
+            let (title, payload) = tools::secret_item(&call.arguments).map_err(anyhow::Error::msg)?;
+            ("secret", title, payload)
         } else if call.name == "propose_soul_edit" {
             ("approval", "SOUL.md edit".to_string(), json!({"tool_name": call.name, "args": call.arguments}))
         } else {
@@ -1415,6 +1415,31 @@ mod tests {
         assert_eq!(engine.home.secrets("alice"), vec![("EMAIL".into(), "a@b.c".into()), ("PASSWORD".into(), "pw1234".into())]);
         let end2 = engine.wake(&rt, Mode::Normal, OnWait::AutoApprove, &CancellationToken::new()).await.unwrap();
         assert_eq!(end2, WakeEnd::Done("logged in".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ACP の Bot も MCP ブリッジで秘密を求められる。人が渡すまで呼び出しが待ち、値の置き場所を返す
+    #[tokio::test]
+    async fn bridged_request_secret_waits_for_the_human() {
+        let (dir, engine, rt, _) = make_fixture(vec![], None).await;
+        let engine = Arc::new(engine);
+        let rt = Arc::new(rt);
+        let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "request_secret", "arguments": {"name": "API_TOKEN", "reason": "deploy"}}});
+        let (e, r) = (engine.clone(), rt.clone());
+        let call = tokio::spawn(async move { crate::acp::bridge_rpc(&e.home, &e.store, &e.host, &r, &msg).await });
+        let item = loop {
+            if let Some(i) = engine.store.with(|db| db.open_items(Some("alice"))).unwrap().pop() {
+                break i;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(item.kind, "secret");
+        engine.resolve_item(&item.item_id, ItemDecision::Reply { message: "tok-1234".into() }).unwrap();
+        let out = call.await.unwrap().unwrap();
+        let text = out["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("/dev/shm/botness-secrets/API_TOKEN"), "{text}");
+        assert_eq!(out["result"]["isError"], false);
+        assert_eq!(engine.home.secrets("alice"), vec![("API_TOKEN".into(), "tok-1234".into())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
