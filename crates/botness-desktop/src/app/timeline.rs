@@ -251,12 +251,24 @@ impl BotnessApp {
             .filter(|e| !live && e.role == "assistant" && e.payload["tool_calls"].as_array().is_none_or(|a| a.is_empty()))
             .map(|e| e.payload["text"].as_str().unwrap_or("").trim().to_string())
             .filter(|t| !t.is_empty());
+        // 作業の途中に botness が入れた注記（プロバイダに切られた、など）は同じものが何度も入って作業の行を埋めるので、
+        // 同じ注記は最後の 1 つだけを出して回数を添える
+        let mut notes: HashMap<String, (usize, u64)> = HashMap::new();
+        for e in entries.iter().filter(|e| e.role == "user") {
+            let n = notes.entry(note_summary(e.payload["text"].as_str().unwrap_or("")).to_string()).or_default();
+            *n = (n.0 + 1, e.seq);
+        }
         let mut segs: Vec<Seg> = vec![];
         for (i, e) in entries.iter().enumerate() {
             if e.role == "user" {
-                // 作業の途中に botness が入れた注記
                 let text = e.payload["text"].as_str().unwrap_or("");
-                segs.push(Seg::Other(self.system_row(format!("sys-{}", e.seq), "botness", note_summary(text), text, cx)));
+                let summary = note_summary(text);
+                let (times, last) = notes.get(summary).copied().unwrap_or((1, e.seq));
+                if last != e.seq {
+                    continue;
+                }
+                let preview = if times > 1 { tf("{note} ({n} times)", &[("note", &summary), ("n", &times)]) } else { summary.to_string() };
+                segs.push(Seg::Other(self.system_row(format!("sys-{}", e.seq), "botness", &preview, text, cx)));
                 continue;
             }
             let thinking = e.payload["thinking"].as_str().unwrap_or("").trim();

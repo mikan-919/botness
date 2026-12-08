@@ -248,6 +248,7 @@ const JA: &[(&str, &str)] = &[
     ("Work log", "作業の記録"),
     ("Work log ({n} tool calls)", "作業の記録（ツール {n} 回）"),
     ("{n} earlier steps", "それより前の作業（{n} 件）"),
+    ("{note} ({n} times)", "{note}（{n} 回）"),
     ("Mention", "メンション"),
     ("Scheduled", "定期実行"),
     ("Shared task", "共有タスク"),
