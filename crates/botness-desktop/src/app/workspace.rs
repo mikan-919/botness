@@ -701,138 +701,78 @@ impl BotnessApp {
             .into_any_element()
     }
 
-    /// サイドバーで押した共有タスクを、サイドバーの右に重ねたカードで見せる。外を押すか × で閉じる
-    pub(super) fn render_task_preview(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.task_preview.clone()?;
-        let height = f32::from(window.viewport_size().height) - 2. * WS_MARGIN;
-        let heading = |s: &'static str| div().px_5().pt_3().pb_1().text_xs().text_color(c(pal::FAINT)).child(s);
-        let section = || v_flex().pb_3().border_t_1().border_color(c(pal::LINE));
-        let mut card = v_flex()
-            .id("task-preview")
-            // 重なっている下の要素（タイムラインなど）にホイールやクリックを渡さない
-            .occlude()
-            .w(px(460.))
-            .max_h(px(height))
-            .bg(c(pal::SURFACE))
-            .border_1()
-            .border_color(c(pal::LINE))
-            .rounded(px(14.))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if let Some(id) = this.task_preview.take() {
-                    this.task_closed = Some((id, std::time::Instant::now()));
-                }
-                cx.notify();
-            }));
-        let Some(t) = self.task_detail.as_ref().filter(|t| t.task_id == id) else {
-            card = card.child(div().px_5().py_4().text_sm().text_color(c(pal::MUTED)).child(t("Loading…")));
-            return Some(deferred(anchored().position(point(px(240.), px(WS_MARGIN))).child(card)).with_priority(2).into_any_element());
+    /// 共有タスクの一覧で開いた行の中身。行の題の下に、左に細い線を引いて並べる
+    /// （task_id とやり直し、待っている・待たれているタスク、依頼、SUMMARY.md、成果物、記録）
+    pub(super) fn render_task_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let id = self.task_preview.clone().unwrap_or_default();
+        let wrap = |d: Div| div().ml(px(48.)).mr_3().mt_1().mb_3().pl_4().border_l_1().border_color(c(pal::LINE)).child(d);
+        let Some(task) = self.task_detail.as_ref().filter(|t| t.task_id == id) else {
+            return wrap(div().py_1().text_sm().text_color(c(pal::MUTED)).child(t("Loading…"))).into_any_element();
         };
-        let (word, color) = task_status(&t.status);
-        let head = v_flex()
-            .px_5()
-            .pt_4()
-            .pb_3()
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(div().flex_1().min_w_0().text_base().font_weight(FontWeight::SEMIBOLD).child(t.scope.clone()))
-                    .child(
-                        div()
-                            .id("task-preview-close")
-                            .p_1()
-                            .rounded(px(6.))
-                            .cursor_pointer()
-                            .text_color(c(pal::MUTED))
-                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                            .child(Icon::new(IconName::Close).size_4())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.task_preview = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .child(div().text_color(color).child(word))
-                    .child(div().text_color(c(pal::FAINT)).child("·"))
-                    // 人の承認を待つタスク（human:…）は人の印と「あなた」
-                    .child(if t.target_bot.starts_with("human:") { ico(IconName::User, c(pal::FAINT)).into_any_element() } else { self.bot_avatar(&t.target_bot, 14.).into_any_element() })
-                    .child(div().text_color(c(pal::MUTED)).child(self.task_owner(&t.target_bot)))
-                    .child(div().text_color(c(pal::FAINT)).child("·"))
-                    .child(div().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::FAINT)).child(t.task_id.clone())),
-            )
-            // 失敗したタスク（や、完了したがやり直したいタスク）は未着手に戻して、空いた Bot に最初からやり直させる
-            .when(matches!(t.status.as_str(), "failed" | "done"), |d| {
-                let task_id = t.task_id.clone();
-                let kind = if t.status == "failed" { Kind::Primary } else { Kind::Quiet };
-                d.child(h_flex().pt_1().child(button("task-retry", crate::i18n::t("Retry"), kind).on_click(cx.listener(move |this, _, _, cx| {
-                    this.send(TuiToDaemon::RetrySharedTask { task_id: task_id.clone() });
-                    this.send(TuiToDaemon::GetSharedTask { task_id: task_id.clone() });
-                    cx.notify();
-                }))))
-            });
-        // 待っているタスク・待たれているタスク
+        let mono = cx.theme().mono_font_family.clone();
+        let heading = |s: &'static str| div().text_xs().text_color(c(pal::FAINT)).child(s);
+        // 待っているタスク・待たれているタスク。印と語は一覧の行と同じ
         let link_rows = |list: &[botness_protocol::SharedTaskSummary]| -> Vec<AnyElement> {
             list.iter()
                 .map(|d| {
-                    let (w, col) = task_status(&d.status);
+                    let (mark, w, wc) = Self::task_mark(d, SharedString::from(format!("dep-spin-{}", d.task_id)));
                     h_flex()
-                        .h(px(28.))
-                        .px_5()
+                        .h(px(26.))
                         .gap_3()
                         .items_center()
                         .text_sm()
-                        .child(div().size(px(7.)).flex_none().rounded_full().bg(col))
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(mark))
                         .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(d.scope.clone()))
-                        .child(div().text_xs().text_color(c(pal::FAINT)).child(format!("{} · {w}", self.task_owner(&d.target_bot))))
+                        .child(div().text_xs().text_color(c(pal::FAINT)).child(self.task_owner(&d.target_bot)))
+                        .child(div().w(px(64.)).flex_none().text_xs().text_color(wc).child(w))
                         .into_any_element()
                 })
                 .collect()
         };
-        let mut body = v_flex();
-        if !t.depends_on.is_empty() {
-            body = body.child(section().child(heading(crate::i18n::t("Waits for"))).children(link_rows(&t.depends_on)));
+        let mut body = v_flex().gap_4().py_1();
+        // 失敗したタスク（や、完了したがやり直したいタスク）は未着手に戻して、空いた Bot に最初からやり直させる
+        body = body.child(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(task.task_id.clone()))
+                .when(matches!(task.status.as_str(), "failed" | "done"), |d| {
+                    let task_id = task.task_id.clone();
+                    let kind = if task.status == "failed" { Kind::Primary } else { Kind::Quiet };
+                    d.child(button("task-retry", t("Retry"), kind).on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(TuiToDaemon::RetrySharedTask { task_id: task_id.clone() });
+                        this.send(TuiToDaemon::GetSharedTask { task_id: task_id.clone() });
+                        cx.notify();
+                    })))
+                }),
+        );
+        if !task.depends_on.is_empty() {
+            body = body.child(v_flex().gap_1().child(heading(t("Waits for"))).children(link_rows(&task.depends_on)));
         }
-        if !t.dependents.is_empty() {
-            body = body.child(section().child(heading(crate::i18n::t("Unblocks"))).children(link_rows(&t.dependents)));
+        if !task.dependents.is_empty() {
+            body = body.child(v_flex().gap_1().child(heading(t("Unblocks"))).children(link_rows(&task.dependents)));
         }
         body = body.child(
-            section()
-                .child(heading(crate::i18n::t("Request")))
-                .child(div().px_5().text_sm().text_color(c(pal::MUTED)).child(md(format!("task-prompt-{}", t.task_id), &t.prompt, window, cx))),
+            v_flex().gap_1().child(heading(t("Request"))).child(div().text_sm().text_color(c(pal::MUTED)).child(md(format!("task-prompt-{}", task.task_id), &task.prompt, window, cx))),
         );
-        if let Some(s) = &t.summary {
-            body = body.child(section().child(heading("SUMMARY.md")).child(div().px_5().text_sm().child(md(format!("task-summary-{}", t.task_id), s, window, cx))));
+        if let Some(s) = &task.summary {
+            body = body.child(v_flex().gap_1().child(heading("SUMMARY.md")).child(div().text_sm().child(md(format!("task-summary-{}", task.task_id), s, window, cx))));
         }
-        if !t.artifacts.is_empty() {
-            let files = t.artifacts.iter().map(|f| {
-                div().px_2().py_0p5().rounded(px(5.)).bg(c(pal::HOVER)).text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(c(pal::MUTED)).child(f.clone())
-            });
-            body = body.child(
-                section()
-                    .child(heading(crate::i18n::t("Artifacts")))
-                    .child(h_flex().px_5().gap_1p5().flex_wrap().child(ico(Ico::Package, c(pal::FAINT))).children(files)),
-            );
+        if !task.artifacts.is_empty() {
+            let files = task.artifacts.iter().map(|f| div().px_2().py_0p5().rounded(px(5.)).bg(c(pal::SURFACE)).text_xs().font_family(mono.clone()).text_color(c(pal::MUTED)).child(f.clone()));
+            body = body.child(v_flex().gap_1().child(heading(t("Artifacts"))).child(h_flex().gap_1p5().flex_wrap().children(files)));
         }
-        if !t.events.is_empty() {
-            let rows = t.events.iter().rev().take(10).map(|e| {
+        if !task.events.is_empty() {
+            let rows = task.events.iter().rev().take(10).map(|e| {
                 let first: String = e.content.lines().take(3).collect::<Vec<_>>().join("\n");
                 v_flex()
-                    .px_5()
-                    .py_1()
                     .gap_0p5()
                     .child(h_flex().gap_2().text_xs().child(div().text_color(c(pal::TEXT)).child(format!("@{}", e.author_bot))).child(div().text_color(c(pal::FAINT)).child(e.kind.clone())))
                     .child(div().text_xs().text_color(c(pal::MUTED)).line_height(relative(1.5)).child(first))
             });
-            body = body.child(section().child(heading(crate::i18n::t("Activity"))).children(rows));
+            body = body.child(v_flex().gap_2().child(heading(t("Activity"))).children(rows));
         }
-        card = card.child(head).child(div().flex_1().min_h_0().child(body.overflow_y_scrollbar()));
-        Some(deferred(anchored().position(point(px(240.), px(WS_MARGIN))).child(card)).with_priority(2).into_any_element())
+        wrap(body).into_any_element()
     }
 
     /// 発言者名と本文を、左の通し番号の溝とそろえて並べる

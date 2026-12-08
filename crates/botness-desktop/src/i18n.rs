@@ -252,6 +252,7 @@ const JA: &[(&str, &str)] = &[
     ("Mention", "メンション"),
     ("Scheduled", "定期実行"),
     ("Shared task", "共有タスク"),
+    ("Shared tasks", "共有タスク"),
     ("Changes requested", "修正の依頼"),
     ("Shared context", "共有コンテキスト"),
     ("{n} update(s) from other bots", "ほかの Bot からの更新 {n} 件"),

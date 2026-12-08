@@ -1,100 +1,95 @@
 use super::*;
 
 impl BotnessApp {
-    /// サイドバーの下に張り付ける共有タスク。終わっていないものは「進行中」に 1 行ずつ並べ、
-    /// 終わったものは「完了」の行に畳んでおく。高さは max_h まで（超えた分は中でスクロール）
-    pub(super) fn render_task_dock(&self, max_h: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.model.tasks.is_empty() {
-            return None;
-        }
+    /// 共有タスクの一覧のページ。終わっていないものを上に、終わったものを下に並べる。行を押すと中身をその下に開く
+    pub(super) fn render_tasks_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (done, active): (Vec<_>, Vec<_>) = self.model.tasks.iter().rev().partition(|t| t.status == "done");
-        let active_closed = self.expanded.contains("dock-active-closed");
-        let done_open = self.expanded.contains("dock-done-open");
-        // 見出しは Bot の一覧の見出しと同じ小さい字。押すと畳む・開く
-        let header = |id: &'static str, label: &'static str, count: usize, open: bool, key: &'static str| {
-            h_flex()
-                .id(id)
-                .h(px(28.))
-                .mx_2()
-                .px_2()
-                .gap_1p5()
-                .items_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(c(pal::FAINT))
-                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                .child(label)
-                .child(div().flex_1().child(count.to_string()))
-                .child(self.chevron(key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.to_string(), cx)))
-        };
-        // 1 行: 状態の印、題、担当（人の承認待ちのタスクは人の印）
-        let row = |eid: (&'static str, usize), task: &botness_protocol::SharedTaskSummary, mark: AnyElement, strong: bool| {
-            let picked = self.task_preview.as_ref() == Some(&task.task_id);
-            let id = task.task_id.clone();
-            let owner: AnyElement = if task.target_bot.starts_with("human:") {
-                div().size(px(16.)).flex_none().flex().items_center().justify_center().child(ico(IconName::User, c(pal::FAINT))).into_any_element()
-            } else {
-                self.bot_avatar(&task.target_bot, 16.).into_any_element()
-            };
-            h_flex()
-                .id(eid)
-                .h(px(28.))
-                .mx_2()
-                .px_2()
-                .gap_2()
-                .items_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_sm()
-                .when(picked, |d| d.bg(c(pal::SURFACE)))
-                .when(!picked, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .child(div().w(px(16.)).flex_none().flex().justify_center().child(mark))
-                .child(div().flex_1().min_w_0().truncate().text_color(if strong || picked { c(pal::TEXT) } else { c(pal::MUTED) }).child(task.scope.clone()))
-                .child(owner)
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_task(id.clone(), cx)))
-                .into_any_element()
-        };
-        let mut list = v_flex().py_1p5();
+        let heading = |s: &'static str| div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(s);
+        let mut body = v_flex().px_5().pb_8().gap_0p5();
         if !active.is_empty() {
-            list = list.child(header("dock-active", t("In progress"), active.len(), !active_closed, "dock-active-closed"));
-        }
-        if !active_closed {
+            body = body.child(heading(t("In progress")));
             for (ix, task) in active.iter().enumerate() {
-                // 進行中は回る印、失敗は ×、まだ誰も取っていないものは中の空いた丸
-                let mark = match task.status.as_str() {
-                    "claimed" => Icon::new(IconName::LoaderCircle)
-                        .size_3p5()
-                        .text_color(c(pal::MUTED))
-                        .with_animation(SharedString::from(format!("dock-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
-                            i.transform(Transformation::rotate(percentage(t)))
-                        })
-                        .into_any_element(),
-                    "failed" => ico(IconName::CircleX, c(pal::ROSE)).into_any_element(),
-                    _ => div().size(px(11.)).rounded_full().border_1().border_color(c(pal::FAINT)).into_any_element(),
-                };
-                list = list.child(row(("dock-task", ix), task, mark, true));
+                body = body.child(self.task_row(ix, task, window, cx));
             }
         }
         if !done.is_empty() {
-            list = list.child(header("dock-done", t("Done"), done.len(), done_open, "dock-done-open"));
-            if done_open {
-                for (ix, task) in done.iter().enumerate() {
-                    list = list.child(row(("dock-done-task", ix), task, ico(IconName::Check, c(pal::FAINT)).into_any_element(), false));
-                }
+            body = body.child(heading(t("Done")));
+            for (ix, task) in done.iter().enumerate() {
+                body = body.child(self.task_row(active.len() + ix, task, window, cx));
             }
         }
-        Some(
-            div()
-                .flex_none()
-                .max_h(px(max_h))
-                .border_t_1()
-                .border_color(c(pal::LINE))
-                // overflow_y_scrollbar は付けた要素の並べ方を外の枠に移すので、一覧は内側に入れる
-                .child(div().child(list).overflow_y_scrollbar())
-                .into_any_element(),
-        )
+        if self.model.tasks.is_empty() {
+            body = body.child(div().mx_3().px(px(10.)).pt_4().text_sm().text_color(c(pal::MUTED)).child(t("No shared tasks yet")));
+        }
+        v_flex()
+            .size_full()
+            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Shared tasks")))
+            .child(div().id("tasks-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
+            .into_any_element()
+    }
+
+    /// 共有タスクの状態の印と語。進行中は回る印、あなたの承認を待つ段は挙手（琥珀）、失敗は ×、終わったものはチェック、
+    /// まだ誰も取っていないものは中の空いた丸。語に色を付けるのは判断待ちと失敗だけ（ほかは印で分かる）
+    pub(super) fn task_mark(task: &botness_protocol::SharedTaskSummary, id: impl Into<ElementId>) -> (AnyElement, &'static str, Hsla) {
+        match task.status.as_str() {
+            "claimed" if task.target_bot.starts_with("human:") => (ico(Ico::Hand, c(pal::AMBER)).into_any_element(), t("Waiting on you"), c(pal::AMBER)),
+            "claimed" => (
+                Icon::new(IconName::LoaderCircle)
+                    .size_3p5()
+                    .text_color(c(pal::MUTED))
+                    .with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))))
+                    .into_any_element(),
+                t("in progress"),
+                c(pal::FAINT),
+            ),
+            "failed" => (ico(IconName::CircleX, c(pal::ROSE)).into_any_element(), t("failed"), c(pal::ROSE)),
+            "done" => (ico(IconName::Check, c(pal::FAINT)).into_any_element(), t("done"), c(pal::FAINT)),
+            _ => (div().size(px(11.)).rounded_full().border_1().border_color(c(pal::FAINT)).into_any_element(), t("queued"), c(pal::FAINT)),
+        }
+    }
+
+    /// 共有タスクの 1 行: 状態の印、題、担当、状態の語
+    fn task_row(&self, ix: usize, task: &botness_protocol::SharedTaskSummary, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let picked = self.task_preview.as_ref() == Some(&task.task_id);
+        let done = task.status == "done";
+        let (mark, word, word_color) = Self::task_mark(task, ("task-spin", ix));
+        // 人の承認を待つタスク（human:…）は人の印と「あなた」
+        let owner: AnyElement = if task.target_bot.starts_with("human:") {
+            div().size(px(16.)).flex_none().flex().items_center().justify_center().child(ico(IconName::User, c(pal::FAINT))).into_any_element()
+        } else {
+            self.bot_avatar(&task.target_bot, 16.).into_any_element()
+        };
+        let id = task.task_id.clone();
+        v_flex()
+            .child(
+                h_flex()
+                    .id(("task", ix))
+                    .mx_3()
+                    .px(px(10.))
+                    .h(px(36.))
+                    .gap(px(10.))
+                    .rounded(px(8.))
+                    .items_center()
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .when(picked, |d| d.bg(c(pal::SURFACE)))
+                    .when(!picked, |d| d.hover(|s| s.bg(c(pal::HOVER))))
+                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(mark))
+                    .child(div().flex_1().min_w_0().truncate().text_color(c(if done { pal::MUTED } else { pal::TEXT })).child(task.scope.clone()))
+                    .child(
+                        h_flex()
+                            .w(px(150.))
+                            .flex_none()
+                            .gap_1p5()
+                            .items_center()
+                            .child(owner)
+                            .child(div().min_w_0().truncate().text_color(c(pal::MUTED)).child(self.task_owner(&task.target_bot))),
+                    )
+                    .child(div().w(px(64.)).flex_none().text_xs().text_color(word_color).child(word))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_task(id.clone(), cx))),
+            )
+            .when(picked, |d| d.child(self.render_task_detail(window, cx)))
+            .into_any_element()
     }
 
     /// 共有タスクの担当の名前。人の承認を待つタスク（human:…）は「あなた」
@@ -108,24 +103,18 @@ impl BotnessApp {
         avatar(bot_color(id, b.and_then(|b| b.color.as_deref())), b.and_then(|b| b.icon.as_deref()), &self.model.name_of(id), size)
     }
 
-    /// タイムラインの発言者: 小さいアバターと名前（名前もその Bot の色）
+    /// ページの中の小さい見出し
     pub(super) fn section(title: &'static str) -> Div {
-
-
         div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
     }
 
-    /// ワーカーグループの見出しの行。押すとメンバーを畳む・開く。作業中の台数と全体の台数、判断待ちの数を出す
+    /// ワーカーグループの見出しの行。左の矢印で開閉し、右にいちばん目を引く状態と判断待ちの数を出す
     fn group_row(&self, rix: usize, name: String, members: &[usize], cx: &mut Context<Self>) -> AnyElement {
         let open = !self.collapsed_groups.contains(&name);
         let bots: Vec<&botness_protocol::BotSummary> = members.iter().filter_map(|i| self.model.bots.get(*i)).collect();
-        let running = bots.iter().filter(|b| b.status == BotStatus::Running).count();
         let blocking: usize = bots.iter().map(|b| b.open_blocking_items).sum();
-        // 見出しの状態は、いちばん目を引くもの（エラー > 判断待ち > 作業中 > 休止・待機）
-        let status = [BotStatus::Error, BotStatus::WaitingItem, BotStatus::Running]
-            .into_iter()
-            .find(|s| bots.iter().any(|b| b.status == *s))
-            .unwrap_or(if bots.iter().all(|b| b.status == BotStatus::Sleeping) { BotStatus::Sleeping } else { BotStatus::Idle });
+        // 見出しの状態は、いちばん目を引くもの（エラー > 判断待ち > 作業中）。休んでいるだけなら何も出さない
+        let status = [BotStatus::Error, BotStatus::WaitingItem, BotStatus::Running].into_iter().find(|s| bots.iter().any(|b| b.status == *s)).unwrap_or(BotStatus::Idle);
         let key = format!("group-{name}");
         let toggle = name.clone();
         h_flex()
@@ -137,18 +126,10 @@ impl BotnessApp {
             .rounded(px(6.))
             .cursor_pointer()
             .hover(|s| s.bg(c(pal::HOVER)))
-            .child(div().w(px(20.)).flex_none().flex().justify_center().child(ico(Ico::Users, c(pal::FAINT))))
+            .child(div().w(px(20.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
             .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::MUTED)).child(name))
-            .child(
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(if running > 0 { c(pal::AMBER) } else { c(pal::FAINT) })
-                    .child(format!("{running}/{}", bots.len())),
-            )
-            .when(blocking > 0, |d| d.child(div().text_xs().text_color(c(pal::AMBER)).child(blocking.to_string())))
+            .when(blocking > 0, |d| d.child(badge(blocking, true)))
             .child(status_dot(("group-dot", rix), status))
-            .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed_groups.remove(&toggle) {
                     this.collapsed_groups.insert(toggle.clone());
@@ -158,9 +139,7 @@ impl BotnessApp {
             .into_any_element()
     }
 
-    pub(super) fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // 共有タスクの欄は窓の高さの 3 分の 1 ほどまで。Bot の一覧（行き来の入口）を押しつぶさない
-        let dock = self.render_task_dock((f32::from(window.viewport_size().height) * 0.32).clamp(120., DOCK_MAX_HEIGHT), cx);
+    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selected = self.model.selected.clone();
         // ページへの入口の行。選んでいるページは背景を上げる。数は右に丸い札で
         let nav = |id: &'static str, icon: Icon, label: &'static str, on: bool, count: usize, amber: bool| {
@@ -186,25 +165,33 @@ impl BotnessApp {
             let split_id = id.clone();
             let is_sel = selected.as_deref() == Some(id.as_str());
             let is_split = self.split_bot.as_deref() == Some(id.as_str());
-            // グループのメンバーは見出しの下に字下げし、名前の共通部分（arcade-）を省いて番号だけにする
+            // グループのメンバーは見出しの下に字下げし、名前の共通部分（arcade-）を省いて番号だけにする。アバターは付けない
             let label = match b.bot_id.strip_prefix(&format!("{}-", b.group)).filter(|_| nested) {
                 Some(n) => format!("#{n}"),
                 None => b.name.clone(),
+            };
+            // コンテナを止めた Bot は名前を薄くする
+            let name_color = if is_sel {
+                c(pal::TEXT)
+            } else if b.status == BotStatus::Stopped {
+                c(pal::FAINT)
+            } else {
+                c(pal::MUTED)
             };
             h_flex()
                 .id(("bot", ix))
                 // 横に並べて開くボタンは、行に乗せたときと開いているときだけ出す
                 .group("bot-row")
                 .mx_2()
-                .pl(px(if nested { 24. } else { 8. }))
+                .pl(px(if nested { 48. } else { 8. }))
                 .pr_2()
                 .h(px(BOT_ROW))
                 .gap_2()
                 .rounded(px(6.))
                 .cursor_pointer()
                 .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, if nested { 16. } else { 20. }))
-                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(if is_sel { c(pal::TEXT) } else { c(pal::MUTED) }).child(label))
+                .when(!nested, |d| d.child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 20.)))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(name_color).child(label))
                 .when(!is_sel, |d| {
                     d.child(
                         div()
@@ -223,7 +210,8 @@ impl BotnessApp {
                     )
                 })
                 .when(b.open_blocking_items > 0, |d| d.child(badge(b.open_blocking_items, true)))
-                .child(status_dot(("dot", ix), b.status))
+                // 休んでいる・待機中は印を出さない（作業中・判断待ち・エラーだけが目に入るように）
+                .child(status_dot(("dot", ix), if b.status == BotStatus::Sleeping { BotStatus::Idle } else { b.status }))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
                 .into_any_element()
         };
@@ -234,11 +222,49 @@ impl BotnessApp {
                 crate::model::SideRow::Group { name, members } => self.group_row(rix, name, &members, cx),
             });
         }
+        let connected = self.model.conn == Conn::Connected;
         let conn = match &self.model.conn {
             Conn::Connected => None,
             Conn::Connecting => Some(t("Connecting to botnessd…").to_string()),
             Conn::Disconnected(_) => Some(t("Can't reach botnessd. Retrying every 2 seconds.").to_string()),
         };
+        // 見出し「Bot」の右の + で新しい Bot を作る（つながっていない間は作れないので出さない）
+        let new_bot = div()
+            .id("new-bot")
+            .p_1()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_color(c(pal::FAINT))
+            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+            .child(Icon::new(IconName::Plus).size_3p5())
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("New bot")).build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.adding_bot = true;
+                window.focus(&this.new_bot_input.focus_handle(cx));
+                cx.notify();
+            }));
+        let bots_heading = h_flex()
+            .pl_4()
+            .pr_3()
+            .pt_5()
+            .pb_1()
+            .items_center()
+            .child(div().flex_1().text_xs().text_color(c(pal::FAINT)).child(t("Bots")))
+            .when(connected && !self.adding_bot, |d| d.child(new_bot));
+        let adding = (connected && self.adding_bot).then(|| {
+            h_flex()
+                .mx_2()
+                .px_2()
+                .pb_1()
+                .gap_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.new_bot_input)))
+                .child(button("new-bot-cancel", t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
+                    this.adding_bot = false;
+                    this.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
+                    cx.notify();
+                })))
+        });
+        let open_tasks = self.model.tasks.iter().filter(|t| t.status != "done").count();
         v_flex()
             .w(px(232.))
             .h_full()
@@ -246,66 +272,41 @@ impl BotnessApp {
             .bg(c(pal::SIDEBAR))
             .border_r_1()
             .border_color(c(pal::LINE))
-            .child(div().px_4().pt_5().pb_1().text_lg().font_weight(FontWeight::SEMIBOLD).child("botness"))
-            .when_some(self.model.daemon_host.clone().filter(|_| matches!(self.model.conn, Conn::Connected)), |d, host| {
-                d.child(div().px_4().pb_1().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("{host} · {}", self.model.route)))
-            })
+            // 名前と、つないでいる botnessd の場所（同じ行の右に薄く）
+            .child(
+                h_flex()
+                    .px_4()
+                    .pt_5()
+                    .pb_1()
+                    .gap_2()
+                    .items_center()
+                    .child(div().flex_none().text_lg().font_weight(FontWeight::SEMIBOLD).child("botness"))
+                    .when_some(self.model.daemon_host.clone().filter(|_| connected), |d, host| {
+                        d.child(div().flex_1().min_w_0().pt(px(3.)).text_right().truncate().text_xs().text_color(c(pal::FAINT)).child(host))
+                    }),
+            )
             .when_some(conn, |d, msg| d.child(div().px_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
-            // 全 Bot の出来事（未読の数）と、判断待ちの一覧（待っている数）のページ。判断待ちの中身は一覧のページで見る
+            // 全 Bot にまたがるページ: 出来事（未読の数）、判断待ち（待っている数）、共有タスク（終わっていない数）
             .child(
                 v_flex()
                     .pt_3()
                     .gap_0p5()
                     .child(nav("activity", Icon::new(IconName::Bell), t("Events"), self.activity_page, self.activity_unread(), false).on_click(cx.listener(|this, _, _, cx| this.open_activity(cx))))
-                    .child(nav("inbox", Icon::new(IconName::Inbox), t("Waiting on you"), self.inbox, self.model.items.len(), true).on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx)))),
+                    .child(nav("inbox", Icon::new(IconName::Inbox), t("Waiting on you"), self.inbox, self.model.items.len(), true).on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))))
+                    .child(nav("tasks", Icon::from(Ico::Package), t("Shared tasks"), self.tasks_page, open_tasks, false).on_click(cx.listener(|this, _, _, cx| this.open_tasks(cx)))),
             )
+            .child(bots_heading)
+            .children(adding)
             .child(
-                // Bot やグループが増えると下の「進行中」に押されて収まらなくなるので、ここをスクロールさせる
-                div().id("side-list").flex_1().min_h_0().child(
-                    v_flex()
-                        .pb_4()
-                        .child(Self::section(t("Bots")))
-                        // 選んだ行の背景は 1 枚だけ置き、選び直したら前の行から滑らせる
-                        .child(div().relative().children(self.sel_highlight()).children(bots))
-                        // つながっていない間は作れないので出さない
-                        .when(self.model.conn == Conn::Connected, |d| d.child(if self.adding_bot {
-                            h_flex()
-                                .mx_2()
-                                .px_2()
-                                .py_1()
-                                .gap_1()
-                                .child(div().flex_1().min_w_0().child(Input::new(&self.new_bot_input)))
-                                .child(button("new-bot-cancel", t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
-                                    this.adding_bot = false;
-                                    this.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                    cx.notify();
-                                })))
-                                .into_any_element()
-                        } else {
-                            h_flex()
-                                .id("new-bot")
-                                .items_center()
-                                .mx_2()
-                                .px_2()
-                                .py_1p5()
-                                .rounded(px(6.))
-                                .text_sm()
-                                .text_color(c(pal::FAINT))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                .gap_2().child(ico(IconName::Plus, c(pal::FAINT))).child(t("New bot"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.adding_bot = true;
-                                    window.focus(&this.new_bot_input.focus_handle(cx));
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        })),
-                )
-                .overflow_y_scrollbar(),
+                // Bot やグループが増えたら、ここだけをスクロールさせる
+                div()
+                    .id("side-list")
+                    .flex_1()
+                    .min_h_0()
+                    // 選んだ行の背景は 1 枚だけ置き、選び直したら前の行から滑らせる
+                    .child(div().relative().pb_4().children(self.sel_highlight()).children(bots))
+                    .overflow_y_scrollbar(),
             )
-            // 共有タスクはサイドバーの下に張り付ける
-            .children(dock)
             // 今日の使用量（押すと使用量のページ）と全体の設定
             .child(
                 v_flex()

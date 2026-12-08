@@ -87,8 +87,6 @@ const OUTPUT_LINES: usize = 400;
 const DIFF_WIDTH: f32 = 560.;
 /// 差分の欄で 1 ファイルに出す最大の行数
 const DIFF_FILE_LINES: usize = 400;
-/// サイドバーの下の共有タスクの欄の最大の高さ（超えた分は中でスクロール）
-const DOCK_MAX_HEIGHT: f32 = 420.;
 /// 処理中の表示で「何も届いていない」と出すまでの秒数
 const QUIET_SECS: u64 = 20;
 /// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
@@ -263,11 +261,9 @@ pub struct BotnessApp {
     /// `/` スラッシュコマンド補完候補と選択位置
     slash: Vec<slash::SlashCmd>,
     slash_sel: usize,
-    /// サイドバーで開いた共有タスクのプレビュー（task_id と、受け取った中身）
+    /// 共有タスクの一覧で開いている行（task_id と、受け取った中身）
     task_preview: Option<String>,
     task_detail: Option<botness_protocol::SharedTaskDetail>,
-    /// 外を押してプレビューを閉じた時刻と項目。同じ項目の行を押して閉じたときに、続く click で開き直さないため
-    task_closed: Option<(String, std::time::Instant)>,
     /// TOML をそのまま編集しているか（false ならフォーム）
     settings_raw: bool,
     /// 最後に読んだ bot.toml。フォームの値はこれに重ねて保存する
@@ -283,6 +279,8 @@ pub struct BotnessApp {
     inbox: bool,
     /// 使用量のページを出しているか
     usage_page: bool,
+    /// 共有タスクの一覧のページを出しているか
+    tasks_page: bool,
     /// 全 Bot の出来事のページを出しているか。activity は最後に受け取った出来事、activity_seen はページを最後に見た時点（これより新しいものが未読）
     activity_page: bool,
     activity: Vec<botness_protocol::ActivityEvent>,
@@ -567,7 +565,6 @@ impl BotnessApp {
             slash_sel: 0,
             task_preview: None,
             task_detail: None,
-            task_closed: None,
             settings_raw: false,
             settings_src: String::new(),
             form_inputs,
@@ -576,6 +573,7 @@ impl BotnessApp {
             app_settings: false,
             inbox: false,
             usage_page: false,
+            tasks_page: false,
             activity_page: false,
             activity: vec![],
             activity_seen: botness_client::setting("activity_seen").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
@@ -840,6 +838,7 @@ impl BotnessApp {
         self.inbox = false;
         self.usage_page = false;
         self.activity_page = false;
+        self.tasks_page = false;
         self.ws = None;
         self.diff_pane = None;
         self.stash_open = false;
@@ -898,6 +897,7 @@ impl BotnessApp {
                 "events" => self.open_activity(cx),
                 "inbox" => self.open_inbox(cx),
                 "usage" => self.open_usage(cx),
+                "tasks" => self.open_tasks(cx),
                 "settings" => self.open_app_settings(arg.parse().ok(), cx),
                 "botsettings" => {
                     if let Some(b) = self.model.selected.clone() {
@@ -914,7 +914,9 @@ impl BotnessApp {
                 "split" => self.toggle_split_bot(arg.to_string(), cx),
                 "task" => {
                     if let Some(t) = self.model.tasks.iter().rev().nth(arg.parse().unwrap_or(0)) {
-                        self.pick_task(t.task_id.clone(), cx);
+                        let id = t.task_id.clone();
+                        self.open_tasks(cx);
+                        self.pick_task(id, cx);
                     }
                 }
                 "sample" => {
@@ -962,6 +964,7 @@ impl BotnessApp {
         self.inbox = false;
         self.usage_page = false;
         self.activity_page = false;
+        self.tasks_page = false;
         self.confirm_delete = None;
         self.review = None;
         self.settings = None;
@@ -1767,6 +1770,7 @@ impl BotnessApp {
         self.inbox = true;
         self.usage_page = false;
         self.activity_page = false;
+        self.tasks_page = false;
         self.app_settings = false;
         self.review = None;
         self.settings = None;
@@ -1799,6 +1803,7 @@ impl BotnessApp {
         }
         v.push((t("Events").into(), format!("{m}+Shift+E"), Cmd::Events));
         v.push((t("Waiting on you").into(), format!("{m}+Shift+I"), Cmd::Inbox));
+        v.push((t("Shared tasks").into(), String::new(), Cmd::Tasks));
         v.push((t("Usage").into(), String::new(), Cmd::Usage));
         v.push((t("Settings").into(), String::new(), Cmd::Settings));
         v.push((t("Diagnostics").into(), "/health".into(), Cmd::Diagnostics));
@@ -1852,6 +1857,7 @@ impl BotnessApp {
             Cmd::Events => self.open_activity(cx),
             Cmd::Inbox => self.open_inbox(cx),
             Cmd::Usage => self.open_usage(cx),
+            Cmd::Tasks => self.open_tasks(cx),
             Cmd::Settings => self.open_app_settings(None, cx),
             Cmd::ToggleWorkspace => self.toggle_ws(cx),
             Cmd::ToggleTerminal => self.toggle_term(window, cx),
@@ -1928,6 +1934,7 @@ impl BotnessApp {
         self.activity_page = true;
         self.inbox = false;
         self.usage_page = false;
+        self.tasks_page = false;
         self.app_settings = false;
         self.review = None;
         self.settings = None;
@@ -1955,11 +1962,25 @@ impl BotnessApp {
         self.usage_page = true;
         self.inbox = false;
         self.activity_page = false;
+        self.tasks_page = false;
         self.app_settings = false;
         self.review = None;
         self.settings = None;
         self.action = None;
         self.send(crate::model::usage_request());
+        cx.notify();
+    }
+
+    /// 共有タスクの一覧のページを開く
+    fn open_tasks(&mut self, cx: &mut Context<Self>) {
+        self.tasks_page = true;
+        self.usage_page = false;
+        self.inbox = false;
+        self.activity_page = false;
+        self.app_settings = false;
+        self.review = None;
+        self.settings = None;
+        self.action = None;
         cx.notify();
     }
 
@@ -2022,12 +2043,9 @@ impl BotnessApp {
     // サイドバー
     // ------------------------------------------------------------------
 
-    /// サイドバーの共有タスクを押したとき。同じ項目をもう一度押したら閉じる
-    /// （押した瞬間に外の押下でプレビューが閉じていれば、開き直さない）
+    /// 共有タスクの一覧で行を押したとき。中身を取りに行って行の下に開く。同じ行をもう一度押したら閉じる
     fn pick_task(&mut self, id: String, cx: &mut Context<Self>) {
-        let just_closed = self.task_closed.take().is_some_and(|(c, at)| c == id && at.elapsed() < std::time::Duration::from_millis(500));
-        if just_closed {
-        } else if self.task_preview.as_ref() == Some(&id) {
+        if self.task_preview.as_ref() == Some(&id) {
             self.task_preview = None;
         } else {
             self.task_preview = Some(id.clone());
@@ -2081,6 +2099,11 @@ impl Render for BotnessApp {
                 .size_full()
                 .justify_center()
                 .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_usage()))
+                .into_any_element(),
+            _ if self.tasks_page => h_flex()
+                .size_full()
+                .justify_center()
+                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_tasks_page(window, cx)))
                 .into_any_element(),
             None if self.settings.is_some() => {
                 let bot = self.settings.clone().unwrap_or_default();
@@ -2343,6 +2366,8 @@ impl Render for BotnessApp {
             "inbox".into()
         } else if self.usage_page {
             "usage".into()
+        } else if self.tasks_page {
+            "tasks".into()
         } else {
             format!("bot-{}-{}", self.model.selected.clone().unwrap_or_default(), self.settings.is_some())
         };
@@ -2361,14 +2386,13 @@ impl Render for BotnessApp {
             self.sel_from = Some((self.sel_ix, std::time::Instant::now()));
             self.sel_ix = sel_ix;
         }
-        let preview = self.render_task_preview(window, cx);
         // 右上の操作ボタン（全体の設定画面では出さない）
-        let toolbar = if self.app_settings || self.inbox || self.usage_page || self.activity_page { None } else { self.render_toolbar(cx) };
+        let toolbar = if self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page { None } else { self.render_toolbar(cx) };
         h_flex()
             .size_full()
             .bg(c(pal::BG))
             .text_color(c(pal::TEXT))
-            .child(self.render_sidebar(window, cx))
+            .child(self.render_sidebar(cx))
             .child(div().flex_1().h_full().min_w_0().child(column))
             .relative()
             .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(side_w + WS_MARGIN)).child(t)))
@@ -2400,7 +2424,6 @@ impl Render for BotnessApp {
                     let _ = botness_client::save_setting("term_height", &this.term_height.to_string());
                 }
             }))
-            .children(preview)
             .children(self.palette_open.then(|| self.render_palette(cx)))
             // キーボードの操作（割り当ては keys.rs）
             .key_context("BotnessApp")

@@ -34,7 +34,6 @@ own_icons! {
     FileText = "file-text.svg",
     Wrench = "wrench.svg",
     AtSign = "at-sign.svg",
-    Users = "users.svg",
     Paperclip = "paperclip.svg",
 }
 
