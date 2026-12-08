@@ -118,6 +118,8 @@ const OUTPUT_LINE_CHOICES: [usize; 4] = [1, 3, 10, 30];
 const MORPH: Duration = Duration::from_millis(220);
 /// サイドバーの Bot の行の高さ（選んだ行の背景を行の番号から置くので揃える）
 const BOT_ROW: f32 = 32.;
+/// 返答で終わっていない作業のまとまりで、畳まずに出す最近の手順の数
+const RECENT_STEPS: usize = 10;
 /// 伸ばしながら出す中身の高さが分からないときの仮の値
 const GROW_GUESS: f32 = 240.;
 /// 端末の文字の大きさ・行の高さ・枠の高さ・内側の余白・遡れる行数

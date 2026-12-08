@@ -848,17 +848,27 @@ impl BotnessApp {
                     .min_w_0()
                     .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 22.))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(b.name.clone()))
-                    .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("@{}", b.bot_id)))
-                    // 状態が変わったら新しい語を浮かび上がらせる
-                    .child(div().text_xs().text_color(status_color).child(status_word(b.status)).with_animation(
-                        SharedString::from(format!("status-{}-{:?}", b.bot_id, b.status)),
-                        Animation::new(MORPH).with_easing(ease_out_quint()),
-                        |d, t| d.opacity(t).relative().top(px(4. * (1. - t))),
-                    )),
+                    // 名前が id と同じなら @id は重ねない
+                    .when(b.name != b.bot_id, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(format!("@{}", b.bot_id))))
+                    // 状態はサイドバーと同じ印と語。変わったら新しい語を浮かび上がらせる
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .text_xs()
+                            .text_color(status_color)
+                            .when(!matches!(b.status, BotStatus::Idle | BotStatus::Stopped), |d| d.child(status_dot("header-dot", b.status)))
+                            .child(status_word(b.status))
+                            .with_animation(
+                                SharedString::from(format!("status-{}-{:?}", b.bot_id, b.status)),
+                                Animation::new(MORPH).with_easing(ease_out_quint()),
+                                |d, t| d.opacity(t).relative().top(px(4. * (1. - t))),
+                            ),
+                    ),
             )
     }
 
-    /// 入力欄の下の細い行。モデル（クリックでインライン切替）、権限モード（Ask/Plan/Auto）、作業場所、git ブランチ、Stash、テーマ切替
+    /// 入力欄の下の細い行。モデル（クリックでインライン切替）、権限モード（Ask/Plan/Auto）、作業場所、git ブランチ、退避
     pub(super) fn render_info_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let b = self.model.selected_bot()?;
         let ws = self.ws.as_ref().filter(|w| w.bot_id == b.bot_id);
@@ -880,7 +890,7 @@ impl BotnessApp {
             .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)));
         let perm = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
         let (perm_label, perm_color) = match perm {
-            "plan" => ("Plan (RO)", c(pal::GREEN)),
+            "plan" => ("Plan", c(pal::GREEN)),
             "auto" => ("Auto", c(pal::AMBER)),
             _ => ("Ask", c(pal::MUTED)),
         };
@@ -917,20 +927,8 @@ impl BotnessApp {
             .when(!self.stash_open, |d| d.hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
             .child(stash_label)
             .on_click(cx.listener(|this, _, window, cx| this.stash_current(window, cx)));
-        row = row.child(div().flex_1()).child(stash_btn).child(
-            div()
-                .id("inline-theme-btn")
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                .child(theme::current().label)
-                .on_click(cx.listener(|_this, _, _, cx| {
-                    theme::cycle();
-                    cx.notify();
-                })),
-        );
+        // テーマは設定のページと /theme で変える（入力欄の下には毎日使うものだけを置く）
+        row = row.child(div().flex_1()).child(stash_btn);
         Some(row.into_any_element())
     }
 
@@ -1188,6 +1186,8 @@ impl BotnessApp {
                     d.child(tool("tb-stop", Icon::new(Ico::Power), t("Stop container"), false).on_click(send(|b| TuiToDaemon::StopBot { bot_id: b })))
                 })
                 .child(tool("tb-reload", Icon::new(Ico::Refresh), t("Reload settings"), false).on_click(send(|b| TuiToDaemon::ReloadBot { bot_id: b })))
+                // Bot を動かす・止めるボタンと、画面の欄を開け閉めするボタンの間に細い線
+                .child(div().w(px(1.)).h(px(16.)).mx_1().bg(c(pal::LINE)))
                 .child(term)
                 .child(settings)
                 .child(ws)

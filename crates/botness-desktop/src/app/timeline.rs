@@ -277,14 +277,26 @@ impl BotnessApp {
             }
         }
         let n_calls: usize = segs.iter().map(|s| if let Seg::Calls(v) = s { v.len() } else { 0 }).sum();
-        let mut items: Vec<AnyElement> = segs
-            .into_iter()
-            .map(|s| match s {
-                Seg::Calls(v) if v.len() == 1 => self.render_call(&v[0], cx),
-                Seg::Calls(v) => self.calls_row(&v, cx),
-                Seg::Other(el) => el,
-            })
-            .collect();
+        let key = seqs.first().copied().unwrap_or(u64::MAX);
+        let render_seg = |s: Seg, cx: &mut Context<Self>| match s {
+            Seg::Calls(v) if v.len() == 1 => self.render_call(&v[0], cx),
+            Seg::Calls(v) => self.calls_row(&v, cx),
+            Seg::Other(el) => el,
+        };
+        // 返答で終わっていない長い作業は、最近の手順だけを出し、それより前は 1 行に畳む（開くとその行の下に出る）
+        let cut = if answer.is_none() && segs.len() > RECENT_STEPS + 3 { segs.len() - RECENT_STEPS } else { 0 };
+        let mut items: Vec<AnyElement> = vec![];
+        if cut > 0 {
+            let recent = segs.split_off(cut);
+            let earlier_key = format!("earlier-{key}");
+            let hidden: usize = segs.iter().map(|s| if let Seg::Calls(v) = s { v.len() } else { 1 }).sum();
+            let body = self.expanded.contains(&earlier_key).then(|| v_flex().gap_1().children(segs.into_iter().map(|s| render_seg(s, cx))).into_any_element());
+            let parts = vec![div().min_w_0().truncate().child(tf("{n} earlier steps", &[("n", &hidden)])).into_any_element()];
+            items.push(self.fold_row(earlier_key, ico(IconName::Menu, c(pal::FAINT)).into_any_element(), parts, c(pal::FAINT), false, body, cx));
+            items.extend(recent.into_iter().map(|s| render_seg(s, cx)));
+        } else {
+            items.extend(segs.into_iter().map(|s| render_seg(s, cx)));
+        }
         // 流れている思考は、最新の 1 行だけを幅で切って出す（記録された思考と同じく、全文は確定後に開いて読む）
         let thought = live.then(|| self.model.live_thinking.get(&bot)).flatten().and_then(|t| t.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);
         if let Some(line) = thought {
@@ -312,7 +324,6 @@ impl BotnessApp {
                 h_flex().items_end().gap_1().child(div().min_w_0().text_sm().text_color(c(pal::MUTED)).child(tail.join("\n"))).child(caret).into_any_element(),
             );
         }
-        let key = seqs.first().copied().unwrap_or(u64::MAX);
         let work = (!items.is_empty()).then(|| v_flex().gap_1().children(items).into_any_element());
         let body = match answer {
             Some(a) => {
@@ -380,6 +391,10 @@ impl BotnessApp {
             _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
         };
         let detail: Option<String> = match i.kind.as_str() {
+            // bash はコマンドをそのまま見せる。ほかのツールは引数の JSON
+            "approval" if tool.as_deref() == Some("bash") && p["args"]["cmd"].is_string() => {
+                Some(format!("$ {}", p["args"]["cmd"].as_str().unwrap_or("").lines().take(12).collect::<Vec<_>>().join("\n")))
+            }
             "approval" => p.get("args").filter(|a| a.as_object().is_some_and(|o| !o.is_empty())).map(|a| {
                 let s = serde_json::to_string_pretty(a).unwrap_or_default();
                 s.lines().take(8).collect::<Vec<_>>().join("\n")
@@ -521,7 +536,13 @@ impl BotnessApp {
             .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
             .when_some(detail, |d, text| {
                 let is_code = i.kind == "approval";
-                d.child(div().when(is_code, |d| d.font_family(mono.clone()).text_xs()).when(!is_code, |d| d.text_sm()).text_color(c(pal::MUTED)).child(text))
+                // 承認を求められたコマンドや引数は、枠に入れて本文と分ける
+                d.child(
+                    div()
+                        .when(is_code, |d| d.font_family(mono.clone()).text_xs().line_height(relative(1.6)).px_3().py_2().rounded(px(8.)).bg(c(pal::BG)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)))
+                        .when(!is_code, |d| d.text_sm().text_color(c(pal::MUTED)))
+                        .child(text),
+                )
             })
             .when(!options.is_empty(), |d| d.child(v_flex().gap_0p5().children(options)))
             // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
