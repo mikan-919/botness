@@ -164,7 +164,8 @@ impl BotnessApp {
                 }
                 // Bot への依頼や botness の注記は、畳んだ 1 行にする（開くと全文）。依頼の前に付いた更新は件数だけ添える
                 let note = source == "system";
-                let preview = if note { note_summary(&body) } else { first_line(&body) };
+                // 人の判断を伝えた文も botness の注記と同じく、人の言葉に言い直す
+                let preview = if note || source == "item_decision" { note_summary(&body) } else { first_line(&body) };
                 let main = self.system_row(format!("sys-{}", e.seq), source_label(source), &preview, &body, !note, ctx, cx);
                 Self::compact(Some(e.created_at), main).into_any_element()
             }

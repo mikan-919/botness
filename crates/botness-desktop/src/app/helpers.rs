@@ -262,6 +262,18 @@ pub(super) fn note_summary(text: &str) -> String {
     if let Some(pct) = text.strip_prefix("[context] ").and_then(|r| r.split_once("tokens (")).and_then(|(_, r)| r.split_once("%)")).map(|(p, _)| p) {
         return tf("Context is {pct}% full; asked to condense old turns", &[("pct", &pct)]);
     }
+    // 人の判断を Bot に伝えた文: `The human approved the approval step "ship" (t-…) in your workflow.` など
+    for (prefix, key) in [
+        ("The human approved the approval step \"", "You approved the step \"{title}\""),
+        ("The human stopped the approval step \"", "You stopped the step \"{title}\""),
+        ("The human approved your deliverable \"", "You approved the deliverable \"{title}\""),
+        ("The human accepted your suggestion \"", "You accepted the suggestion \"{title}\""),
+        ("The human requested changes on your deliverable \"", "You requested changes on \"{title}\""),
+    ] {
+        if let Some((title, _)) = text.strip_prefix(prefix).and_then(|r| r.split_once('"')) {
+            return tf(key, &[("title", &title)]);
+        }
+    }
     if text.contains("not called `finish_task`") || text.contains("You replied without calling a tool") {
         t("Stopped without a tool call; asked to continue or call finish_task")
     } else if text.contains("cut off by the output token limit") {

@@ -2455,6 +2455,7 @@ mod tests {
         // botness の注記は、要約した範囲やコンテキストの使用率を人の言葉にする
         assert_eq!(note_summary("[condensed turns 1..56 (seq 1..117); originals via read_history(seq)]\nsum"), "Condensed turns 1–56 into a summary");
         assert_eq!(note_summary("[context] Your context is about 51k of 200k tokens (25%). Condense now."), "Context is 25% full; asked to condense old turns");
+        assert_eq!(note_summary("The human approved the approval step \"ship arcade\" (t-1) in your workflow."), "You approved the step \"ship arcade\"");
     }
 
     #[test]

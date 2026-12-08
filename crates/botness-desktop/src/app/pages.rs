@@ -400,8 +400,8 @@ impl BotnessApp {
     /// 押すとその Bot を開く。開いた時点より新しいものに印を付ける
     pub(super) fn render_activity_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let running: Vec<&botness_protocol::BotSummary> = self.model.bots.iter().filter(|b| b.status == BotStatus::Running).collect();
-        // 1 行: 未読の印、時刻、Bot、何が起きたか（幅をそろえる）、本文の書き出し
-        let row = |key: String, bot: &str, icon: AnyElement, label: String, text: String, at: Option<i64>, unread: bool| {
+        // 1 行: 未読の印、時刻（動いている Bot は回る印）、Bot、何が起きたか（薄い字で幅をそろえる）、本文の書き出し
+        let row = |key: String, bot: &str, lead: AnyElement, label: String, text: String, unread: bool| {
             let id = bot.to_string();
             h_flex()
                 .id(SharedString::from(key))
@@ -415,19 +415,10 @@ impl BotnessApp {
                 .cursor_pointer()
                 .hover(|s| s.bg(c(pal::HOVER)))
                 .child(div().w(px(6.)).flex_none().when(unread, |d| d.child(div().size(px(6.)).rounded_full().bg(c(pal::TEXT)))))
-                .child(div().w(px(40.)).flex_none().text_xs().text_color(c(pal::FAINT)).child(at.map(clock_hm).unwrap_or_default()))
+                .child(div().w(px(40.)).flex_none().child(lead))
                 .child(self.bot_avatar(bot, 18.))
                 .child(div().w(px(116.)).flex_none().truncate().font_weight(FontWeight::MEDIUM).child(self.model.name_of(bot)))
-                .child(
-                    h_flex()
-                        .w(px(132.))
-                        .flex_none()
-                        .gap_1p5()
-                        .items_center()
-                        .text_color(c(pal::MUTED))
-                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
-                        .child(div().min_w_0().truncate().child(label)),
-                )
+                .child(div().w(px(110.)).flex_none().truncate().text_color(c(pal::FAINT)).child(label))
                 .child(div().flex_1().min_w_0().truncate().text_color(c(pal::TEXT).opacity(0.8)).child(text))
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
                 .into_any_element()
@@ -437,26 +428,27 @@ impl BotnessApp {
             body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Working now")));
             for (ix, b) in running.iter().enumerate() {
                 let spin = Icon::new(IconName::LoaderCircle)
-                    .size_4()
+                    .size_3p5()
                     .text_color(c(pal::MUTED))
                     .with_animation(("act-spin", ix), Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))))
                     .into_any_element();
-                body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, spin, t("Working").into(), self.activity_text(&b.bot_id), None, false));
+                body = body.child(row(format!("act-run-{}", b.bot_id), &b.bot_id, spin, t("Working").into(), self.activity_text(&b.bot_id), false));
             }
         }
         body = body.child(div().mx_3().px(px(10.)).pt_4().pb_1().text_xs().text_color(c(pal::FAINT)).child(t("Recent")));
         for (ix, e) in self.activity.iter().enumerate() {
-            let (icon, label): (Icon, String) = match e.kind.as_str() {
-                "replied" => (Icon::new(IconName::Bot), t("Replied").into()),
-                k if k.starts_with("woke:") => (Icon::new(IconName::Bell), source_label(&k[5..]).to_string()),
-                k if k.starts_with("item:") => (Icon::new(IconName::Inbox), item_label(&k[5..]).to_string()),
-                k if k.starts_with("resolved:") => (Icon::new(IconName::Check), tf("Closed ({status})", &[("status", &status_word_item(&k[9..]))])),
-                k => (Icon::new(IconName::Info), k.to_string()),
+            let label: String = match e.kind.as_str() {
+                "replied" => t("Replied").into(),
+                k if k.starts_with("woke:") => source_label(&k[5..]).into(),
+                k if k.starts_with("item:") => item_label(&k[5..]).into(),
+                k if k.starts_with("resolved:") => tf("Closed ({status})", &[("status", &status_word_item(&k[9..]))]),
+                k => k.to_string(),
             };
             // 依頼の本文には botness が前に付けた共有コンテキストの更新や [shared_task …] の行があるので、それを飛ばした最初の行
             let text = if e.title.is_empty() { first_line(&split_context(&e.text, None).1) } else { e.title.clone() };
             let unread = e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"));
-            body = body.child(row(format!("act-{ix}"), &e.bot_id, icon.size_4().into_any_element(), label, text, Some(e.at), unread));
+            let at = div().text_xs().text_color(c(pal::FAINT)).child(clock_hm(e.at)).into_any_element();
+            body = body.child(row(format!("act-{ix}"), &e.bot_id, at, label, text, unread));
         }
         if self.activity.is_empty() {
             body = body.child(div().mx_3().px(px(10.)).pt_2().text_sm().text_color(c(pal::MUTED)).child(t("Nothing has happened yet.")));
@@ -1000,8 +992,10 @@ impl BotnessApp {
             .when(!self.stash_open, |d| d.hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
             .child(stash_label)
             .on_click(cx.listener(|this, _, window, cx| this.stash_current(window, cx)));
+        // 退避のボタンは、退避できる下書きを書いているときと、退避した下書きがあるときだけ出す（/stash とパレットからも使える）。
         // テーマは設定のページと /theme で変える（入力欄の下には毎日使うものだけを置く）
-        row = row.child(div().flex_1()).child(stash_btn);
+        let stash_useful = self.stash_open || !self.prompt_stash.is_empty() || !self.prompt.read(cx).value().trim().is_empty();
+        row = row.child(div().flex_1()).when(stash_useful, |d| d.child(stash_btn));
         Some(row.into_any_element())
     }
 
@@ -1248,19 +1242,20 @@ impl BotnessApp {
                     this.open_settings(id.clone(), window, cx)
                 }
             }));
+        // Bot を動かす・止めるボタンは今の状態で押せるものだけ（作業中なら中断、止まっていれば起動）。
+        // コンテナを止める・設定を読み直すはめったに使わないので、コマンドパレットから
+        let run: Option<AnyElement> = match b.status {
+            BotStatus::Running => Some(tool("tb-interrupt", Icon::new(Ico::Stop), t("Interrupt"), false).on_click(send(|b| TuiToDaemon::CancelBot { bot_id: b })).into_any_element()),
+            BotStatus::Stopped | BotStatus::Sleeping | BotStatus::Error => {
+                Some(tool("tb-start", Icon::new(Ico::Play), t("Start"), false).on_click(send(|b| TuiToDaemon::StartBot { bot_id: b })).into_any_element())
+            }
+            _ => None,
+        };
         Some(
             h_flex()
                 .gap_1()
-                .when(b.status == BotStatus::Running, |d| d.child(tool("tb-interrupt", Icon::new(Ico::Stop), t("Interrupt"), false).on_click(send(|b| TuiToDaemon::CancelBot { bot_id: b }))))
-                .when(matches!(b.status, BotStatus::Stopped | BotStatus::Sleeping | BotStatus::Error), |d| {
-                    d.child(tool("tb-start", Icon::new(Ico::Play), t("Start"), false).on_click(send(|b| TuiToDaemon::StartBot { bot_id: b })))
-                })
-                .when(!matches!(b.status, BotStatus::Stopped | BotStatus::Sleeping), |d| {
-                    d.child(tool("tb-stop", Icon::new(Ico::Power), t("Stop container"), false).on_click(send(|b| TuiToDaemon::StopBot { bot_id: b })))
-                })
-                .child(tool("tb-reload", Icon::new(Ico::Refresh), t("Reload settings"), false).on_click(send(|b| TuiToDaemon::ReloadBot { bot_id: b })))
-                // Bot を動かす・止めるボタンと、画面の欄を開け閉めするボタンの間に細い線
-                .child(div().w(px(1.)).h(px(16.)).mx_1().bg(c(pal::LINE)))
+                // 画面の欄を開け閉めするボタンとの間に細い線
+                .when_some(run, |d, run| d.child(run).child(div().w(px(1.)).h(px(16.)).mx_1().bg(c(pal::LINE))))
                 .child(term)
                 .child(settings)
                 .child(ws)
