@@ -190,7 +190,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "browse" => def(
             "browse",
-            "Open a web page in a headless Chromium inside your container and report what a person would see: the title, errors (uncaught exceptions, console errors, files that failed to load), the visible text, and what changed after each key you press. Use it to check that a page or game you built really loads and responds, not only that its code parses. url: a file path (/shared/arcade/snake/index.html) or an http(s) URL (a server in your container is http://localhost:PORT). keys: keys to press in order, each held 150 ms (ArrowLeft, Space, Enter, KeyR, or one character such as r). wait_ms: how long the page gets to react after each key (default 300). The last screen is saved as a PNG that view_image can show you. The first call in a container installs the browser (about a minute).",
+            "Open a web page in a headless Chromium inside your container and report what a person would see: the title, errors (uncaught exceptions, console errors, files that failed to load), the visible text, and what changed after each key you press. Use it to check that a page or game you built really loads and responds, not only that its code parses. url: a file path (/shared/arcade/snake/index.html) or an http(s) URL (a server in your container is http://localhost:PORT). keys: keys to press in order, each held 150 ms (ArrowLeft, Space, Enter, KeyR, or one character such as r). wait_ms: how long the page gets to react after each key (default 300). The last screen is saved as a PNG that view_image can show you; while you work on a shared task it is also kept as /artifacts/<task_id>/screen.png, which the human sees when approving. The first call in a container installs the browser (about a minute).",
             obj(json!({"url": s, "keys": {"type": "array", "items": {"type": "string"}}, "wait_ms": i}), &["url"]),
         ),
         "code_agent" => def(
@@ -210,7 +210,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "finish_task" => def(
             "finish_task",
-            "Mark your current shared task done. Call it only when the work is really finished (code pushed, outputs in /artifacts/<task_id>/). If you cannot finish, call it with a summary starting with `BLOCKED:` and the reason; the task is then marked failed. The summary is posted to the shared context for the bots that depend on this task.",
+            "Mark your current shared task done. Call it only when the work is really finished (code pushed, outputs in /artifacts/<task_id>/). If you cannot finish, call it with a summary starting with `BLOCKED:` and the reason; the task is then marked failed. The summary is posted to the shared context for the bots that depend on this task. Images (png, jpg, gif, webp) in /artifacts/<task_id>/ are shown to the human on the approval steps that come after this task.",
             obj(json!({"summary": s}), &["summary"]),
         ),
         "publish_fact" => def("publish_fact", "Post a verified fact to the shared context board that every bot sees.", obj(json!({"content": s, "task_id": s, "artifact_path": s}), &["content"])),
@@ -888,8 +888,12 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             anyhow::ensure!(keys.len() <= 40, "press at most 40 keys per call");
             let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
             let args = json!({"url": url, "keys": keys, "wait_ms": a["wait_ms"].as_u64().unwrap_or(300).min(10_000), "shot": format!("/workspace/.browse/{millis}.png")});
-            let env: Vec<(String, String)> =
+            let mut env: Vec<(String, String)> =
                 [("BOTNESS_BROWSE_DIR", BROWSE_DIR.to_string()), ("BOTNESS_BROWSE_ARGS", args.to_string()), ("BOTNESS_BROWSE_JS", BROWSE_JS.to_string())].map(|(k, v)| (k.to_string(), v)).into();
+            // shared task の作業中は、最後の画面を受け渡し場所にも置き、後の人の承認の段のカードに出す
+            if let Some((task, _)) = ctx.bot.shared_task.lock().unwrap().clone() {
+                env.push(("BOTNESS_BROWSE_KEEP".into(), format!("/artifacts/{task}/screen.png")));
+            }
             let open = || ctx.bot.runner.exec(next_id(), "mkdir -p /workspace/.browse && node -e \"$BOTNESS_BROWSE_JS\"", Some(&base), DEFAULT_TIMEOUT_MS, false, env.clone(), |_, _| {}, ctx.cancel);
             // 5 はブラウザが無いか起動できない。Playwright と Chromium を Bot の利用者で入れ、まだ起動できなければ足りないライブラリを root で入れる
             let pw = "\"$BOTNESS_BROWSE_DIR/node_modules/.bin/playwright\"";
@@ -1261,19 +1265,24 @@ mod strip_tests {
 }
 
 /// view_image で渡せる画像の大きさの上限（base64 にすると Anthropic の 5 MB に収まる）
-const MAX_IMAGE_BYTES: u64 = 3_750_000;
+pub const MAX_IMAGE_BYTES: u64 = 3_750_000;
+
+/// 拡張子から画像の種類（png、jpg、gif、webp のどれでもなければ None）
+pub fn image_mime(path: &str) -> Option<&'static str> {
+    match path.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
 
 /// コンテナの中の画像を、ホストの側から読んで base64 にする。/workspace と /shared の下だけ読み、
 /// シンボリックリンクでその外を指していれば断る（ホストの別の場所を LLM に送らない）
 fn read_image(home: &Home, bot: &str, path: &str) -> Result<(String, String)> {
     use base64::Engine as _;
-    let mime = match path.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => anyhow::bail!("{path}: only png, jpg, gif and webp images can be viewed"),
-    };
+    let mime = image_mime(path).ok_or_else(|| anyhow::anyhow!("{path}: only png, jpg, gif and webp images can be viewed"))?;
     let host = home.container_to_host(bot, path).ok_or_else(|| anyhow::anyhow!("{path} is outside /workspace and /shared"))?;
     let real = host.canonicalize().map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
     let roots = [home.workspace(bot), home.shared()].map(|r| r.canonicalize().unwrap_or(r));

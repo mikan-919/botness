@@ -320,18 +320,22 @@ pub(super) fn task_status(s: &str) -> (&'static str, Hsla) {
     }
 }
 
-/// ツールの結果の画像（mime と base64）を描ける形にする。同じ画像は 1 回だけ読み解く
+/// ツールの結果の画像（{"mime", "data"}）を描ける形にする
 pub(super) fn decode_image(v: &Value) -> Option<std::sync::Arc<gpui::Image>> {
+    image_from(v["mime"].as_str()?, v["data"].as_str()?)
+}
+
+/// mime と base64 から描ける画像を作る。同じ画像は 1 回だけ読み解く
+pub(super) fn image_from(mime: &str, data: &str) -> Option<std::sync::Arc<gpui::Image>> {
     use base64::Engine as _;
     thread_local! {
         static CACHE: std::cell::RefCell<HashMap<u64, std::sync::Arc<gpui::Image>>> = Default::default();
     }
-    let data = v["data"].as_str()?;
     let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); data.len().hash(&mut h); data.get(..256).hash(&mut h); h.finish() };
     if let Some(i) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Some(i);
     }
-    let format = match v["mime"].as_str()? {
+    let format = match mime {
         "image/png" => gpui::ImageFormat::Png,
         "image/jpeg" => gpui::ImageFormat::Jpeg,
         "image/gif" => gpui::ImageFormat::Gif,

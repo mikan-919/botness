@@ -264,9 +264,94 @@ pub fn finish_task(store: &Store, host: &dyn Host, bot_id: &str, task_id: &str, 
     Ok(updated)
 }
 
+/// 判断待ちのカードに添える画像。人の承認の段は前の段（たどれるだけ上流を近い順に）、成果物はその仕事のタスクの、
+/// 受け渡し場所（/artifacts/<task_id>/）にある画像。見出しはタスクの scope（screen.png 以外はファイル名も）。
+/// 画面が重くならないよう 12 枚・合わせて 12 MB まで
+pub fn item_images(home: &crate::config::Home, tasks: &[SharedTask], item: &crate::store::Item) -> Vec<botness_protocol::ItemImage> {
+    use base64::Engine as _;
+    let Some(start) = item.shared_task_id.as_deref() else { return vec![] };
+    let deps = |id: &str| tasks.iter().find(|t| t.task_id == id).map(|t| t.depends_on.clone()).unwrap_or_default();
+    let mut order: Vec<String> = vec![];
+    match item.kind.as_str() {
+        "deliverable" => order.push(start.to_string()),
+        "gate" => {
+            let mut queue: std::collections::VecDeque<String> = deps(start).into();
+            while let Some(id) = queue.pop_front() {
+                if !order.contains(&id) {
+                    queue.extend(deps(&id));
+                    order.push(id);
+                }
+            }
+        }
+        _ => {}
+    }
+    let (mut out, mut total) = (vec![], 0usize);
+    for id in &order {
+        let scope = tasks.iter().find(|t| &t.task_id == id).map_or(id.as_str(), |t| t.scope.as_str());
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(home.artifacts().join(id)).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let Some(mime) = crate::tools::image_mime(&name) else { continue };
+            let Ok(bytes) = std::fs::read(&f) else { continue };
+            if bytes.len() as u64 > crate::tools::MAX_IMAGE_BYTES || out.len() >= 12 || total + bytes.len() > 12_000_000 {
+                continue;
+            }
+            total += bytes.len();
+            let caption = if name == "screen.png" { scope.to_string() } else { format!("{scope} · {name}") };
+            out.push(botness_protocol::ItemImage { caption, mime: mime.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 承認の段は前の段をたどれるだけ上流まで近い順に、成果物はその仕事のタスクだけ。画像でないファイルは出さない
+    #[test]
+    fn item_images_follow_the_tasks_before_the_approval() {
+        let dir = std::env::temp_dir().join(format!("bn-itemimg-{}", std::process::id()));
+        let home = crate::config::Home::new(&dir);
+        let task = |id: &str, scope: &str, deps: &[&str]| SharedTask {
+            task_id: id.into(),
+            target_bot: "w".into(),
+            claimed_by: None,
+            attempt_id: 1,
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            scope: scope.into(),
+            prompt: String::new(),
+            status: "done".into(),
+            liveness_at: None,
+        };
+        let tasks = [task("g", "ship", &["a"]), task("a", "assemble", &["w1", "w2"]), task("w1", "game: one", &[]), task("w2", "game: two", &["w1"])];
+        for (t, f) in [("w1", "screen.png"), ("w2", "screen.png"), ("w2", "chart.jpg"), ("w2", "notes.txt")] {
+            std::fs::create_dir_all(home.artifacts().join(t)).unwrap();
+            std::fs::write(home.artifacts().join(t).join(f), t).unwrap();
+        }
+        let item = |kind: &str, task: Option<&str>| crate::store::Item {
+            item_id: "i".into(),
+            bot_id: "lead".into(),
+            shared_task_id: task.map(String::from),
+            entry_seq: None,
+            tool_call_id: None,
+            blocks_bot: false,
+            kind: kind.into(),
+            title: String::new(),
+            payload: json!({}),
+            status: "open".into(),
+            response: None,
+            created_at: 0,
+        };
+        let captions = |i| item_images(&home, &tasks, &i).into_iter().map(|x| x.caption).collect::<Vec<_>>();
+        assert_eq!(captions(item("gate", Some("g"))), ["game: one", "game: two · chart.jpg", "game: two"]);
+        assert_eq!(captions(item("deliverable", Some("w2"))), ["game: two · chart.jpg", "game: two"]);
+        assert!(captions(item("ask", Some("g"))).is_empty() && captions(item("gate", None)).is_empty());
+        let one = &item_images(&home, &tasks, &item("deliverable", Some("w1")))[0];
+        assert_eq!((one.mime.as_str(), one.data.as_str()), ("image/png", "dzE="));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn mentions_skip_code_and_emails() {

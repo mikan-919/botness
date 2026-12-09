@@ -391,6 +391,16 @@ pub struct SharedTaskDetail {
     pub events: Vec<TaskEvent>,
 }
 
+/// 判断待ちのカードに添える画像
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ItemImage {
+    /// どの仕事の画像か（タスクの scope。screen.png 以外はファイル名も）
+    pub caption: String,
+    pub mime: String,
+    /// base64
+    pub data: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TaskEvent {
     pub author_bot: String,
@@ -434,6 +444,9 @@ pub enum TuiToDaemon {
     AttachFile { bot_id: String, request_id: String, name: String, data_base64: String },
     /// 共有タスク 1 つの中身を SharedTaskDetail で返す
     GetSharedTask { task_id: String },
+    /// 判断待ちの項目に添える画像を ItemImages で返す。人の承認の段は前の段（たどれるだけ上流）の、
+    /// 成果物はその仕事のタスクの、受け渡し場所（/artifacts/<task_id>/）にある画像
+    GetItemImages { item_id: String },
     /// 失敗した shared task を未着手に戻し、最初からやり直させる（失敗の知らせが開いていれば、それも閉じる）
     RetrySharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
@@ -559,6 +572,8 @@ pub enum DaemonToTui {
     },
     RepoDiff { bot_id: String, repo: String, diff: String },
     SharedTaskDetail { detail: SharedTaskDetail },
+    /// GetItemImages の結果
+    ItemImages { item_id: String, images: Vec<ItemImage> },
     /// Subscribe への応答で Snapshot の後に送る。daemon の動いているマシンの名前とバージョン
     DaemonInfo {
         host_name: String,

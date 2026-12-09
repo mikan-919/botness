@@ -88,7 +88,13 @@ const short = (s, n) => (s.length > n ? `${s.slice(0, n)}…` : s);
     lines.push(`  ${key}: ${what}`);
   }
   await page.screenshot({ path: shot });
-  lines.push(`screenshot: ${shot}`);
+  // shared task の作業中は、最後の画面を受け渡し場所にも置く（人が承認のカードで見る）
+  const keep = process.env.BOTNESS_BROWSE_KEEP;
+  if (keep) {
+    require("fs").mkdirSync(require("path").dirname(keep), { recursive: true });
+    require("fs").copyFileSync(shot, keep);
+  }
+  lines.push(`screenshot: ${shot}${keep ? ` (also kept as ${keep}, which the human sees on the approval card)` : ""}`);
   await browser.close();
   console.log(lines.join("\n"));
 })().catch((e) => {

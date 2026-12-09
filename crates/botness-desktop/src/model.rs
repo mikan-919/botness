@@ -61,6 +61,8 @@ pub struct Model {
     pub last_output: HashMap<String, std::time::Instant>,
     /// 直近 USAGE_DAYS 日の LLM の使用量（日 × Bot × モデル）
     pub usage: Vec<botness_protocol::UsageRow>,
+    /// 承認の段と成果物のカードに添える画像（item_id ごと。頼んで返事を待つ間は空）
+    pub item_images: HashMap<String, Vec<botness_protocol::ItemImage>>,
 }
 
 pub const USAGE_DAYS: u32 = 30;
@@ -204,7 +206,19 @@ impl Model {
             live_kind: HashMap::new(),
             last_output: HashMap::new(),
             usage: vec![],
+            item_images: HashMap::new(),
         }
+    }
+
+    /// 承認の段と成果物の項目のうち、まだ画像を頼んでいないものの分だけ頼む
+    fn ask_item_images(&mut self) -> Vec<TuiToDaemon> {
+        let new: Vec<String> = self.items.iter().filter(|i| matches!(i.kind.as_str(), "gate" | "deliverable") && !self.item_images.contains_key(&i.item_id)).map(|i| i.item_id.clone()).collect();
+        new.into_iter()
+            .map(|item_id| {
+                self.item_images.insert(item_id.clone(), vec![]);
+                TuiToDaemon::GetItemImages { item_id }
+            })
+            .collect()
     }
 
     /// 画面に出す Bot の名前（bot.toml の name、無ければ bot_id）
@@ -298,6 +312,7 @@ impl Model {
                 self.items = open_items;
                 self.tasks = shared_tasks;
                 out.push(usage_request());
+                out.extend(self.ask_item_images());
                 let keep = self.selected.as_ref().is_some_and(|s| self.bots.iter().any(|b| &b.bot_id == s));
                 if !keep {
                     self.selected = None;
@@ -390,6 +405,10 @@ impl Model {
                 if !self.items.iter().any(|i| i.item_id == item.item_id) {
                     self.items.push(item);
                 }
+                out.extend(self.ask_item_images());
+            }
+            DaemonToTui::ItemImages { item_id, images } => {
+                self.item_images.insert(item_id, images);
             }
             DaemonToTui::ItemResolved { item_id, status } => {
                 let title = self.items.iter().find(|i| i.item_id == item_id).map(|i| i.title.clone()).unwrap_or_default();
@@ -408,6 +427,7 @@ impl Model {
                     }
                 }
                 self.items.retain(|i| i.item_id != item_id);
+                self.item_images.remove(&item_id);
             }
             DaemonToTui::ContextSuperseded { bot_id, .. } => {
                 self.dirty.insert(bot_id);
@@ -706,6 +726,39 @@ mod tests {
         let note = json!({"text": "[botness] note", "source": "system"});
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(1, "user", json!({"text": "do"})), entry(2, "assistant", json!({"text": "I will"})), entry(3, "user", note.clone()), entry(4, "assistant", json!({"text": "done"}))] });
         assert_eq!(m.rows(), vec![Row::Entry(1), Row::Group { seqs: vec![2, 3, 4], live: false }]);
+    }
+
+    /// 承認の段と成果物のカードの画像は、項目ごとに 1 回だけ頼み、閉じたら捨てる
+    #[test]
+    fn approval_cards_ask_for_their_images_once() {
+        let mut m = Model::new();
+        let item = |id: &str, kind: &str| BotItemSummary {
+            item_id: id.into(),
+            bot_id: "a".into(),
+            kind: kind.into(),
+            blocks_bot: false,
+            title: "t".into(),
+            payload_json: json!({}),
+            status: "open".into(),
+            created_at: 0,
+        };
+        let asks = |out: Vec<TuiToDaemon>| {
+            out.into_iter()
+                .filter_map(|m| match m {
+                    TuiToDaemon::GetItemImages { item_id } => Some(item_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let snap = |items| DaemonToTui::Snapshot { bots: vec![bot("a")], open_items: items, shared_tasks: vec![] };
+        assert_eq!(asks(m.apply(snap(vec![item("g1", "gate"), item("q1", "ask")]))), ["g1"]);
+        assert_eq!(asks(m.apply(DaemonToTui::ItemCreated { item: item("d1", "deliverable") })), ["d1"]);
+        assert!(asks(m.apply(snap(vec![item("g1", "gate"), item("d1", "deliverable")]))).is_empty());
+        let image = botness_protocol::ItemImage { caption: "game".into(), mime: "image/png".into(), data: "AA==".into() };
+        m.apply(DaemonToTui::ItemImages { item_id: "g1".into(), images: vec![image] });
+        assert_eq!(m.item_images["g1"].len(), 1);
+        m.apply(DaemonToTui::ItemResolved { item_id: "g1".into(), status: "approved".into() });
+        assert!(!m.item_images.contains_key("g1"));
     }
 
     #[test]

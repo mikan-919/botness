@@ -603,6 +603,25 @@ impl BotnessApp {
         }
         actions = actions.child(button(k("dismiss"), t("Dismiss"), Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
 
+        // 承認の段と成果物には、前の仕事の受け渡し場所にある画像（browse の最後の画面など）を並べる。
+        // 入力欄の上では小さく、判断待ちのページ（in_panel）では大きく出す。枠の大きさを決めておき、画像は縦横比を保って収める
+        let (tw, th) = if in_panel { (336., 224.) } else { (180., 120.) };
+        let thumbs: Vec<AnyElement> = self
+            .model
+            .item_images
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .filter_map(|im| image_from(&im.mime, &im.data).map(|image| (image, im.caption.clone())))
+            .map(|(image, caption)| {
+                v_flex()
+                    .gap_1()
+                    .w(px(tw))
+                    .child(img(image).w(px(tw)).h(px(th)).rounded(px(6.)).border_1().border_color(c(pal::LINE)))
+                    .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(caption))
+                    .into_any_element()
+            })
+            .collect();
         let card = v_flex()
             // 入力欄の中では、入力の上の区切られた段として出す
             .when(in_panel, |d| d.mx_3().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
@@ -625,6 +644,7 @@ impl BotnessApp {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle(key.clone(), cx))),
                 )
             })
+            .when(!thumbs.is_empty(), |d| d.child(h_flex().flex_wrap().items_start().gap_3().py_1().children(thumbs)))
             .when(!options.is_empty(), |d| d.child(v_flex().gap_0p5().children(options)))
             // 入力欄は 1 つを使い回すので、書いていない質問には同じ見た目の欄を置き、押すと本物に替える
             .when((i.kind == "ask" && !failed && !is_fuse || i.kind == "secret") && !editing, |d| {

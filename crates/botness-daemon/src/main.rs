@@ -1443,6 +1443,12 @@ impl Daemon {
                 };
                 let _ = tx.send(DaemonToTui::SharedTaskDetail { detail });
             }
+            TuiToDaemon::GetItemImages { item_id } => {
+                let item = self.store.with(|db| db.item(&item_id))?.ok_or_else(|| anyhow::anyhow!("unknown item `{item_id}`"))?;
+                let tasks = self.store.with(|db| db.shared_tasks(None))?;
+                let images = botness_core::delm::item_images(&self.home, &tasks, &item);
+                let _ = tx.send(DaemonToTui::ItemImages { item_id, images });
+            }
             TuiToDaemon::GetQueue { bot_id } => {
                 known(&bot_id)?;
                 let _ = tx.send(self.queue(&bot_id)?);

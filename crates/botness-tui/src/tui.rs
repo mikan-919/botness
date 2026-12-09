@@ -162,6 +162,7 @@ impl App {
             | DaemonToTui::Workspace { .. }
             | DaemonToTui::RepoDiff { .. }
             | DaemonToTui::SharedTaskDetail { .. }
+            | DaemonToTui::ItemImages { .. }
             | DaemonToTui::Attached { .. } => {}
             DaemonToTui::Usage { .. } => {}
         }
