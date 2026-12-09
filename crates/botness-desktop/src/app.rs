@@ -106,6 +106,11 @@ const DETAILS_CLEARANCE: f32 = 32.;
 /// Workspace 欄の行の高さ（T3 Code の h-8）
 const WS_ROW: f32 = 32.;
 const SIDE_TOP: f32 = 52.;
+/// Windows では OS のタイトルバーを出さず、上端の SIDE_TOP の帯をつかんでウィンドウを動かし、右上に最小化・最大化・閉じるを描く。
+/// CAPTION_W はそのボタン 1 つの幅（Windows 11 と同じ）、RESIZE_EDGE は上端で大きさを変えるために空けておく高さ
+const OWN_TITLEBAR: bool = cfg!(windows);
+const CAPTION_W: f32 = 46.;
+const RESIZE_EDGE: f32 = 4.;
 /// ワークスペース欄のカードの周りの余白
 const WS_MARGIN: f32 = 16.;
 const WS_REFRESH_SECS: u64 = 8;
@@ -2351,8 +2356,10 @@ impl Render for BotnessApp {
                     )
                     .children(term)
                     .children(card);
+                // 境目は上端の帯の中でもつかむ場所にしない（occlude）
                 let handle = div()
                     .id("panel-resize")
+                    .occlude()
                     .absolute()
                     .left(px(-3.))
                     .top_0()
@@ -2393,7 +2400,8 @@ impl Render for BotnessApp {
                         .into_any_element()
                 });
                 side_w = if side.is_some() { panel_w } else { 0. };
-                let split_pane = self.render_split_pane(window, cx);
+                // 右の欄が無ければ、右ペインはウィンドウの右端まで来るので、見出しのボタンをウィンドウのボタンの左に寄せる
+                let split_pane = self.render_split_pane(OWN_TITLEBAR && side.is_none(), window, cx);
                 let main_area = if let Some(sp) = split_pane {
                     let avail = (f32::from(view.width) - SIDEBAR_W - side_w).max(400.);
                     let left_w = (avail * self.split_ratio).clamp(260., (avail - 260.).max(260.));
@@ -2401,6 +2409,7 @@ impl Render for BotnessApp {
                     side_w += (avail - left_w).max(0.);
                     let split_handle = h_flex()
                         .id("split-resize")
+                        .occlude()
                         .w(px(7.))
                         .h_full()
                         .flex_none()
@@ -2459,14 +2468,19 @@ impl Render for BotnessApp {
         }
         // 右上の操作ボタン（全体の設定画面では出さない）
         let toolbar = if self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page { None } else { self.render_toolbar(cx) };
+        // 右の欄が無ければ、操作ボタンはウィンドウのボタンの左に置く
+        let caption_room = if OWN_TITLEBAR && side_w == 0. { 3. * CAPTION_W } else { 0. };
         h_flex()
             .size_full()
             .bg(c(pal::BG))
             .text_color(c(pal::TEXT))
+            // つかむ場所は一番奥に置き、帯の中の押せる要素は occlude で手前に重ねる
+            .when(OWN_TITLEBAR, |d| d.child(titlebar_drag(window)))
             .child(self.render_sidebar(cx))
             .child(div().flex_1().h_full().min_w_0().child(column))
             .relative()
-            .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(side_w + WS_MARGIN)).child(t)))
+            .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(side_w + WS_MARGIN + caption_room)).child(t)))
+            .when(OWN_TITLEBAR, |d| d.child(caption_buttons(window)))
             .children(self.render_toast(cx))
             // 右の欄の幅と端末の高さを、境目のドラッグに合わせて変える
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {

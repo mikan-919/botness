@@ -402,8 +402,9 @@ impl BotnessApp {
         centered(row).into_any_element()
     }
 
-    /// Orca 式の 2 Bot 同時操作スプリットペイン（左と同じタイムライン＋判断待ち＋専用入力欄）
-    pub(super) fn render_split_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Orca 式の 2 Bot 同時操作スプリットペイン（左と同じタイムライン＋判断待ち＋専用入力欄）。
+    /// caption_room なら、見出しの右端をウィンドウのボタン（OWN_TITLEBAR）の分だけ空ける
+    pub(super) fn render_split_pane(&mut self, caption_room: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let bot_id = self.split_bot.clone()?;
         if self.model.selected.as_deref() == Some(bot_id.as_str()) {
             return None;
@@ -492,6 +493,7 @@ impl BotnessApp {
                         .h(px(SIDE_TOP))
                         .flex_none()
                         .px_5()
+                        .when(caption_room, |d| d.pr(px(20. + 3. * CAPTION_W)))
                         .gap_2p5()
                         .items_center()
                         .border_b_1()
@@ -509,7 +511,8 @@ impl BotnessApp {
                                 .when(!matches!(b.status, BotStatus::Idle | BotStatus::Stopped), |d| d.child(status_dot("split-dot", b.status)))
                                 .child(status_word(b.status)),
                         )
-                        .child(button("split-focus", t("Swap"), Kind::Quiet).on_click(cx.listener(move |this, _, window, cx| {
+                        // 見出しはウィンドウをつかむ場所の上にあるので、ボタンは occlude で押せるようにする
+                        .child(button("split-focus", t("Swap"), Kind::Quiet).occlude().on_click(cx.listener(move |this, _, window, cx| {
                             let prev = this.model.selected.clone();
                             this.select_bot(focus_id.clone(), window, cx);
                             this.split_bot = prev;
@@ -519,6 +522,7 @@ impl BotnessApp {
                         .child(
                             div()
                                 .id("split-close")
+                                .occlude()
                                 .p_1()
                                 .rounded(px(6.))
                                 .cursor_pointer()

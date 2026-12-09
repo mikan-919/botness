@@ -108,7 +108,8 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1240.), px(820.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("botness".into()), ..Default::default() }),
+            // Windows では OS のタイトルバーを隠し、アプリの上端の行をタイトルバーにする（app.rs の OWN_TITLEBAR）。題はタスクバーに出る
+            titlebar: Some(TitlebarOptions { title: Some("botness".into()), appears_transparent: cfg!(windows), ..Default::default() }),
             app_id: Some("botness-desktop".into()),
             window_min_size: Some(size(px(760.), px(480.))),
             ..Default::default()

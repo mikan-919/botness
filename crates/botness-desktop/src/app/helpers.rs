@@ -113,6 +113,45 @@ pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, k
     .child(label.into())
 }
 
+/// OS のタイトルバーの代わりに、上端の帯をつかむ場所にする（動かす、ダブルクリックで最大化、右クリックでウィンドウのメニュー）。
+/// gpui は、この場所が指の下にあれば上に重なった要素より先にこちらを選ぶので、帯の中の押せる要素は occlude にして手前に重ねる。
+/// 上端の RESIZE_EDGE は大きさを変える場所に残す（最大化中は縁が無いので残さない）
+pub(super) fn titlebar_drag(window: &Window) -> Div {
+    let top = if window.is_maximized() { 0. } else { RESIZE_EDGE };
+    div().absolute().top(px(top)).left_0().right_0().h(px(SIDE_TOP - top)).window_control_area(WindowControlArea::Drag)
+}
+
+/// 右上の最小化・最大化（最大化中は元に戻す）・閉じるのボタン。押したときの動きは gpui が Windows に任せるので、
+/// 最大化のボタンに乗せると Snap Layouts も出る。高さは見出しの下線を隠さないように帯より 1px 低くする
+pub(super) fn caption_buttons(window: &Window) -> Div {
+    let button = |id: &'static str, icon: IconName, area: WindowControlArea| {
+        let close = area == WindowControlArea::Close;
+        div()
+            .id(id)
+            .occlude()
+            .window_control_area(area)
+            .w(px(CAPTION_W))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(c(pal::TEXT))
+            // 色は Windows 11 のタイトルバーのボタンと同じ（閉じるは赤）
+            .when(close, |d| d.hover(|s| s.bg(c(0xC42B1C)).text_color(gpui::white())).active(|s| s.bg(c(0xC42B1C).opacity(0.9))))
+            .when(!close, |d| d.hover(|s| s.bg(gpui::white().opacity(0.06))).active(|s| s.bg(gpui::white().opacity(0.04))))
+            .child(Icon::new(icon).size_3p5())
+    };
+    let max = if window.is_maximized() { IconName::WindowRestore } else { IconName::WindowMaximize };
+    h_flex()
+        .absolute()
+        .top_0()
+        .right_0()
+        .h(px(SIDE_TOP - 1.))
+        .child(button("caption-min", IconName::WindowMinimize, WindowControlArea::Min))
+        .child(button("caption-max", max, WindowControlArea::Max))
+        .child(button("caption-close", IconName::WindowClose, WindowControlArea::Close))
+}
+
 /// 状態の印。処理中は回るアイコン、判断待ちは挙手、エラーは警告。待機中と停止中は何も出さない（幅だけ取る）
 pub(super) fn status_dot(id: impl Into<ElementId>, s: BotStatus) -> AnyElement {
     let slot = div().w(px(16.)).flex_none().flex().justify_center();
