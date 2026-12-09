@@ -115,10 +115,12 @@ pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, k
 
 /// OS のタイトルバーの代わりに、上端の帯をつかむ場所にする（動かす、ダブルクリックで最大化、右クリックでウィンドウのメニュー）。
 /// gpui は、この場所が指の下にあれば上に重なった要素より先にこちらを選ぶので、帯の中の押せる要素は occlude にして手前に重ねる。
+/// この場所自身も occlude にして、後ろの一番外の要素に押したことを渡さない。一番外の要素は track_focus で押されると
+/// prevent_default するので、渡すと gpui が処理済みとみなし、Windows に移動を任せない。
 /// 上端の RESIZE_EDGE は大きさを変える場所に残す（最大化中は縁が無いので残さない）
 pub(super) fn titlebar_drag(window: &Window) -> Div {
     let top = if window.is_maximized() { 0. } else { RESIZE_EDGE };
-    div().absolute().top(px(top)).left_0().right_0().h(px(SIDE_TOP - top)).window_control_area(WindowControlArea::Drag)
+    div().occlude().absolute().top(px(top)).left_0().right_0().h(px(SIDE_TOP - top)).window_control_area(WindowControlArea::Drag)
 }
 
 /// 右上の最小化・最大化（最大化中は元に戻す）・閉じるのボタン。押したときの動きは gpui が Windows に任せるので、
