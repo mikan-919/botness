@@ -119,7 +119,8 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             c.send(&TuiToDaemon::Subscribe { bot_id: None }).await?;
             c.recv().await?;
             c.send(&TuiToDaemon::ResolveItem { item_id: item.to_string(), decision }).await?;
-            wait_ack(&mut c, Duration::from_secs(5)).await
+            // 秘密への返事は、daemon が [secret_checks] の確かめ（120 秒まで）を終えてから答える
+            wait_ack(&mut c, Duration::from_secs(130)).await
         }
         [cmd @ ("start" | "stop" | "cancel" | "reload" | "delete"), bot] => {
             let bot_id = bot.to_string();
