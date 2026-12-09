@@ -1,0 +1,4 @@
+name = "editor"
+# 全員 builtin で、モデルは config.toml の [defaults]（crowllm）を使う
+permission_mode = "auto"
+max_steps_per_wake = 80

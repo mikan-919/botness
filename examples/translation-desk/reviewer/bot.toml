@@ -1,0 +1,3 @@
+name = "reviewer"
+permission_mode = "auto"
+max_steps_per_wake = 120
