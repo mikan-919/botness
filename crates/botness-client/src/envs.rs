@@ -3,7 +3,7 @@
 //! 選んでいる環境の id は、画面の設定の environment に覚える
 
 use crate::pairing::{self, Pairing};
-use crate::{botness_home, resolve_token, Endpoint, DEFAULT_TCP};
+use crate::{botness_home, resolve_token, wsl_token, Endpoint, DEFAULT_TCP};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -27,6 +27,9 @@ pub enum At {
     /// この PC の daemon（Windows は WSL の 127.0.0.1:7878、ほかは BOTNESS_HOME/daemon.sock）
     Local,
     Tcp { addr: String, token: String },
+    /// Windows から、WSL のディストリビューションの中の daemon に 127.0.0.1:port でつなぐ。トークンはつなぐたびに中から読む。
+    /// WSL2 のディストリビューションは同じネットワークを使うので、daemon ごとにポートを分ける
+    Wsl { distro: String, port: u16 },
     /// リレー経由の E2EE（ペアリングのリンクで作る）
     Relay(Pairing),
 }
@@ -42,6 +45,7 @@ impl Env {
             At::Local if cfg!(windows) => Endpoint::Tcp { addr: DEFAULT_TCP.into(), token: resolve_token()? },
             At::Local => Endpoint::Unix(botness_home().join("daemon.sock")),
             At::Tcp { addr, token } => Endpoint::Tcp { addr: addr.clone(), token: token.clone() },
+            At::Wsl { distro, port } => Endpoint::Tcp { addr: format!("127.0.0.1:{port}"), token: wsl_token(Some(distro))? },
             At::Relay(p) => Endpoint::Relay(p.clone()),
         })
     }
@@ -52,6 +56,7 @@ impl Env {
             At::Local if cfg!(windows) => format!("WSL tcp://{DEFAULT_TCP}"),
             At::Local => botness_home().join("daemon.sock").display().to_string(),
             At::Tcp { addr, .. } => format!("tcp://{addr}"),
+            At::Wsl { distro, port } => format!("WSL {distro} tcp://127.0.0.1:{port}"),
             At::Relay(p) => format!("relay {}", p.relay),
         }
     }
@@ -89,6 +94,7 @@ fn to_json(e: &Env) -> Value {
     let mut v = match &e.at {
         At::Local => json!({}),
         At::Tcp { addr, token } => json!({ "kind": "tcp", "addr": addr, "token": token }),
+        At::Wsl { distro, port } => json!({ "kind": "wsl", "distro": distro, "port": port }),
         At::Relay(p) => {
             let mut v = pairing::to_json(p);
             v["kind"] = "relay".into();
@@ -104,6 +110,7 @@ fn from_json(v: &Value) -> Result<Env> {
     let get = |k: &str| v[k].as_str().map(String::from).with_context(|| format!("missing {k}"));
     let at = match v["kind"].as_str() {
         Some("tcp") => At::Tcp { addr: get("addr")?, token: get("token")? },
+        Some("wsl") => At::Wsl { distro: get("distro")?, port: v["port"].as_u64().and_then(|p| u16::try_from(p).ok()).context("missing port")? },
         Some("relay") => At::Relay(pairing::from_json(v)?),
         k => bail!("unknown kind {k:?}"),
     };
@@ -134,6 +141,7 @@ mod tests {
         let envs = vec![
             Env::local(),
             Env { id: "vps".into(), name: "vps".into(), at: At::Tcp { addr: "100.64.0.2:7878".into(), token: "t".into() } },
+            Env { id: "ubuntu".into(), name: "Ubuntu".into(), at: At::Wsl { distro: "Ubuntu".into(), port: 7879 } },
             Env { id: PAIRED.into(), name: String::new(), at: At::Relay(relay) },
         ];
         for e in &envs[1..] {

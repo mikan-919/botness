@@ -229,6 +229,9 @@ pub struct BotnessApp {
     env_token_input: Entity<InputState>,
     env_pairing: Option<String>,
     confirm_env_remove: Option<String>,
+    /// 環境のタブに並べる WSL のディストリビューション（Windows だけ）と、押して環境を足している途中のもの
+    wsl_distros: Vec<crate::local::Distro>,
+    wsl_adding: Option<String>,
     /// 初回の設定で選んだ WSL のディストリビューションを bridge に返す
     distro_tx: std::sync::mpsc::Sender<String>,
     list: ListState,
@@ -598,6 +601,8 @@ impl BotnessApp {
             env_token_input,
             env_pairing: None,
             confirm_env_remove: None,
+            wsl_distros: vec![],
+            wsl_adding: None,
             distro_tx,
             list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
             rows: vec![],
@@ -980,7 +985,7 @@ impl BotnessApp {
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
-    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / envadd:<host:port>|<トークン> / env:<環境の id> /
+    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
     /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
     /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1067,6 +1072,8 @@ impl BotnessApp {
                 }
                 // 環境の一覧の行を押す（env:<id>。この PC は local）
                 "env" => self.switch_env(arg.to_string(), cx),
+                // 環境のタブで WSL のディストリビューションを押す（wsl:<名前>）
+                "wsl" => self.add_wsl(crate::local::Distro { name: arg.to_string(), default: false }, cx),
                 // 会話を遡る目印の n 番目（上から 0, 1, …）に乗せて押す
                 "mark" => {
                     let n = arg.parse().unwrap_or(0);
@@ -1100,6 +1107,9 @@ impl BotnessApp {
         self.send(TuiToDaemon::GetGlobalConfig);
         if self.app_tab == 2 {
             self.send(TuiToDaemon::GetHealth);
+        }
+        if self.app_tab == 3 {
+            self.load_wsl_distros(cx);
         }
         cx.notify();
     }

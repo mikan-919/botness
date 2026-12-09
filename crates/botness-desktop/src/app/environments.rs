@@ -99,6 +99,65 @@ impl BotnessApp {
         }
     }
 
+    /// 環境のタブを開いたときに、WSL のディストリビューションの一覧を取り直す（wsl.exe を待つので裏で）
+    pub(super) fn load_wsl_distros(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(windows) {
+            return;
+        }
+        let task = cx.background_executor().spawn(async { crate::local::distros().unwrap_or_default() });
+        cx.spawn(async move |this, cx| {
+            let list = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.wsl_distros = list;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// その環境が WSL のディストリビューション d の daemon か。この PC は、覚えたディストリビューション（無ければ WSL の既定）
+    fn covers(e: &Env, d: &crate::local::Distro) -> bool {
+        match &e.at {
+            At::Local => botness_client::wsl_distro().map_or(d.default, |n| n == d.name),
+            At::Wsl { distro, .. } => *distro == d.name,
+            _ => false,
+        }
+    }
+
+    /// WSL のディストリビューションを押したとき。その daemon の環境がもうあればつなぎ替え、無ければ足してつなぎ替える。
+    /// ポートはディストリビューションの config.toml を読んで決めるので、裏で待つ
+    pub(super) fn add_wsl(&mut self, d: crate::local::Distro, cx: &mut Context<Self>) {
+        if let Some(id) = self.envs.iter().find(|e| Self::covers(e, &d)).map(|e| e.id.clone()) {
+            self.switch_env(id, cx);
+            return;
+        }
+        if self.wsl_adding.is_some() {
+            return;
+        }
+        self.wsl_adding = Some(d.name.clone());
+        // この PC は 7878（DEFAULT_TCP）
+        let used: Vec<u16> = self
+            .envs
+            .iter()
+            .filter_map(|e| match &e.at {
+                At::Local => Some(7878),
+                At::Wsl { port, .. } => Some(*port),
+                _ => None,
+            })
+            .collect();
+        let distro = d.name.clone();
+        let task = cx.background_executor().spawn(async move { crate::local::wsl_port(&distro, &used) });
+        cx.spawn(async move |this, cx| {
+            let port = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.wsl_adding = None;
+                this.push_env(Env { id: envs::new_id(), name: d.name.clone(), at: At::Wsl { distro: d.name, port } }, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn save_envs(&mut self) {
         if let Err(e) = envs::save(&self.envs) {
             self.model.set_status(tf("Could not save the environments: {error}", &[("error", &format!("{e:#}"))]));
@@ -165,6 +224,16 @@ impl BotnessApp {
         };
         let add = button("env-add", if self.env_pairing.is_some() { t("Pairing…") } else { t("Add and connect") }, Kind::Primary)
             .on_click(cx.listener(|this, _, window, cx| this.add_env(window, cx)));
+        // WSL のディストリビューションは押すだけで足す（つないでいる環境のものは選んだ見た目にする）
+        let active = self.env_active.as_ref().and_then(|id| self.envs.iter().find(|e| &e.id == id));
+        let wsl = (!self.wsl_distros.is_empty()).then(|| {
+            h_flex().gap_6().items_center().child(div().w(px(140.)).flex_none().text_sm().child("WSL")).child(segmented(self.wsl_distros.iter().enumerate().map(|(ix, d)| {
+                let on = active.is_some_and(|e| Self::covers(e, d));
+                let label = if self.wsl_adding.as_deref() == Some(d.name.as_str()) { format!("{}…", d.name) } else { d.name.clone() };
+                let d = d.clone();
+                segment(("wsl", ix), on).child(label).on_click(cx.listener(move |this, _, _, cx| this.add_wsl(d.clone(), cx))).into_any_element()
+            })))
+        });
         v_flex()
             .px_8()
             .pb_8()
@@ -174,6 +243,7 @@ impl BotnessApp {
                 v_flex()
                     .gap_3()
                     .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Add an environment")))
+                    .children(wsl)
                     .child(field(t("Name"), &self.env_name_input))
                     .child(field(t("Address"), &self.env_addr_input))
                     .child(field(t("Token"), &self.env_token_input))

@@ -66,26 +66,30 @@ pub fn resolve_token() -> Result<String> {
         return Ok(std::fs::read_to_string(&f).with_context(|| format!("read {}", PathBuf::from(&f).display()))?.trim().to_string());
     }
     if cfg!(windows) {
-        // WSL 内で動く botnessd のトークンを wsl.exe 経由で読む
-        let mut c = std::process::Command::new("wsl.exe");
-        if let Some(d) = wsl_distro() {
-            c.args(["-d", &d]);
-        }
-        c.args(["-e", "sh", "-c", "cat \"${BOTNESS_HOME:-$HOME/.botness}/daemon.token\""]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let out = c.output().context("run wsl.exe to read daemon.token (or set BOTNESS_TOKEN)")?;
-        let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !out.status.success() || t.is_empty() {
-            bail!("could not read daemon.token through wsl.exe; is botnessd running with daemon_tcp? ({})", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        return Ok(t);
+        return wsl_token(wsl_distro().as_deref());
     }
     let p = botness_home().join("daemon.token");
     Ok(std::fs::read_to_string(&p).with_context(|| format!("read {}", p.display()))?.trim().to_string())
+}
+
+/// WSL の中で動く botnessd のトークンを wsl.exe で読む。distro が None なら WSL の既定のディストリビューション
+pub fn wsl_token(distro: Option<&str>) -> Result<String> {
+    let mut c = std::process::Command::new("wsl.exe");
+    if let Some(d) = distro {
+        c.args(["-d", d]);
+    }
+    c.args(["-e", "sh", "-c", "cat \"${BOTNESS_HOME:-$HOME/.botness}/daemon.token\""]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = c.output().context("run wsl.exe to read daemon.token (or set BOTNESS_TOKEN)")?;
+    let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || t.is_empty() {
+        bail!("could not read daemon.token through wsl.exe; is botnessd running with daemon_tcp? ({})", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(t)
 }
 
 impl Endpoint {

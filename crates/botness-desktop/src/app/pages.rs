@@ -618,6 +618,9 @@ impl BotnessApp {
                     if idx == 2 {
                         this.send(TuiToDaemon::GetHealth);
                     }
+                    if idx == 3 {
+                        this.load_wsl_distros(cx);
+                    }
                     cx.notify();
                 }))
         };

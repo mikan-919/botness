@@ -222,7 +222,7 @@ const JA: &[(&str, &str)] = &[
     ("Installing botnessd into WSL…", "WSL に botnessd を入れています…"),
     ("could not install {name} into WSL: {e}", "WSL に {name} を入れられませんでした: {e}"),
     ("botnessd is not in ~/.botness/bin inside WSL, and this build of botness does not bundle it.", "WSL の ~/.botness/bin に botnessd が無く、この botness にも同梱されていません。"),
-    ("botnessd is already running in WSL but not listening on TCP. Add daemon_tcp = \"127.0.0.1:7878\" to ~/.botness/config.toml and restart it.", "WSL で botnessd が動いていますが、TCP で待ち受けていません。~/.botness/config.toml に daemon_tcp = \"127.0.0.1:7878\" を足して起動し直してください。"),
+    ("botnessd is already running in WSL but not listening on {addr}. Add daemon_tcp = \"{addr}\" to ~/.botness/config.toml and restart it.", "WSL で botnessd が動いていますが、{addr} で待ち受けていません。~/.botness/config.toml に daemon_tcp = \"{addr}\" を足して起動し直してください。"),
     ("Starting botnessd in WSL…", "WSL で botnessd を起動しています…"),
     ("botnessd did not start. See ~/.botness/botnessd.log inside WSL.", "botnessd が起動しませんでした。WSL の ~/.botness/botnessd.log を見てください。"),
     // サイドバー

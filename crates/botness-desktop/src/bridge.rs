@@ -67,9 +67,17 @@ pub fn start(
                 let Some(mut current) = next_switch(&mut ctl_rx, &pair).await else { return };
                 let mut fresh = true;
                 loop {
-                    // Windows でこの PC を選んだら、WSL に botnessd を置いて起動する（時間がかかるので画面の下に進み具合を出す）
-                    if std::mem::take(&mut fresh) && current.as_ref().is_some_and(|e| e.at == At::Local) {
+                    // Windows でこの PC か WSL のディストリビューションを選んだら、そこに botnessd を置いて起動する
+                    // （時間がかかるので画面の下に進み具合を出す）
+                    let wsl = match current.as_ref().map(|e| &e.at) {
+                        Some(At::Local) => Some((None, botness_client::DEFAULT_TCP.to_string())),
+                        Some(At::Wsl { distro, port }) => Some((Some(distro.clone()), format!("127.0.0.1:{port}"))),
+                        _ => None,
+                    };
+                    if let Some((distro, addr)) = wsl.filter(|_| fresh) {
                         crate::local::ensure(
+                            distro.as_deref(),
+                            &addr,
                             &|m| {
                                 let _ = ev_tx.unbounded_send(Incoming::Notice(m));
                             },
@@ -79,6 +87,7 @@ pub fn start(
                             },
                         );
                     }
+                    fresh = false;
                     // トークンは daemon の起動後に作られるので、接続のたびに解決し直す
                     let ep = match &current {
                         Some(e) => e.endpoint(),

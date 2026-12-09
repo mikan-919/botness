@@ -1,8 +1,9 @@
 //! Windows で、同じ PC の WSL に botnessd を置いて起動する。
 //!
-//! つなぐ先（環境）にこの PC を選んだのに 127.0.0.1:7878 で daemon が待ち受けていなければ、次の順に進める。
+//! つなぐ先（環境）にこの PC か WSL のディストリビューションを選んだのに、その daemon のアドレス（この PC は 127.0.0.1:7878）で
+//! 待ち受けていなければ、次の順に進める。
 //!
-//! 1. botnessd を置く WSL 2 のディストリビューションを決める。1 つならそれを使い、複数あれば画面で選んでもらう。
+//! 1. この PC なら、botnessd を置く WSL 2 のディストリビューションを決める。1 つならそれを使い、複数あれば画面で選んでもらう。
 //!    選んだものは %APPDATA%\botness\wsl_distro に覚える（botness_client::wsl_distro）
 //! 2. WSL と、WSL の中の Docker があるかを確かめる
 //! 3. 実行ファイルに埋め込んだ botnessd と botness-runner（build.rs の BOTNESS_EMBED_DIR）を
@@ -51,33 +52,72 @@ fn parse_wsl_list(raw: &[u8]) -> Vec<Distro> {
         .collect()
 }
 
-/// つなぐ先にこの PC を選んだときに呼ぶ。進み具合とエラーを画面の下の行に出す。choose は複数のディストリビューションから
-/// 1 つを選んでもらう（選ばなければ None）
+/// `daemon_tcp = "127.0.0.1:7879"` の行のポート
+#[cfg_attr(not(windows), allow(dead_code))]
+fn port_of_line(line: &str) -> Option<u16> {
+    line.split('"').nth(1)?.rsplit(':').next()?.parse().ok()
+}
+
+/// 7878 から順に、ほかの環境が使っておらず（used）、ほかのものも待ち受けていない（busy）ポート
+#[cfg_attr(not(windows), allow(dead_code))]
+fn first_free(used: &[u16], busy: impl Fn(u16) -> bool) -> u16 {
+    (7878..u16::MAX).find(|p| !used.contains(p) && !busy(*p)).unwrap_or(u16::MAX)
+}
+
+/// つなぐ先にこの PC（distro は None）か WSL のディストリビューションを選んだときに呼ぶ。addr はその daemon が待ち受けるアドレス。
+/// 進み具合とエラーを画面の下の行に出す。choose は複数のディストリビューションから 1 つを選んでもらう（選ばなければ None）
 #[cfg(windows)]
-pub fn ensure(notice: &dyn Fn(String), choose: &dyn Fn(Vec<Distro>) -> Option<String>) {
-    if tcp_up() {
+pub fn ensure(distro: Option<&str>, addr: &str, notice: &dyn Fn(String), choose: &dyn Fn(Vec<Distro>) -> Option<String>) {
+    if tcp_up(addr) {
         return;
     }
-    if let Err(e) = pick_distro(choose).and_then(|()| start(notice)) {
+    let r = match distro {
+        Some(_) => start(distro, addr, notice),
+        None => pick_distro(choose).and_then(|()| start(None, addr, notice)),
+    };
+    if let Err(e) = r {
         notice(e);
     }
 }
 
 #[cfg(not(windows))]
-pub fn ensure(_notice: &dyn Fn(String), _choose: &dyn Fn(Vec<Distro>) -> Option<String>) {}
+pub fn ensure(_distro: Option<&str>, _addr: &str, _notice: &dyn Fn(String), _choose: &dyn Fn(Vec<Distro>) -> Option<String>) {}
 
-/// まだ決めていなければ、botnessd を置くディストリビューションを決めて覚える
+/// botnessd を置ける WSL 2 のディストリビューションの一覧
+#[cfg(windows)]
+pub fn distros() -> Result<Vec<Distro>, String> {
+    use std::os::windows::process::CommandExt;
+    match std::process::Command::new("wsl.exe").args(["-l", "-v"]).creation_flags(NO_WINDOW).output() {
+        Ok(o) if o.status.success() => Ok(parse_wsl_list(&o.stdout)),
+        _ => Err(crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").into()),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn distros() -> Result<Vec<Distro>, String> {
+    Ok(vec![])
+}
+
+/// WSL のディストリビューションの daemon のポート。config.toml に daemon_tcp があればそのポート、無ければ 7878 から順に、
+/// ほかの環境が使っていない（used）空いたポート。WSL2 のディストリビューションは同じネットワークを使うので、daemon ごとに分ける
+#[cfg(windows)]
+pub fn wsl_port(distro: &str, used: &[u16]) -> u16 {
+    let line = wsl(Some(distro), r#"grep -m1 '^daemon_tcp' "${BOTNESS_HOME:-$HOME/.botness}/config.toml" 2>/dev/null || true"#, None).unwrap_or_default();
+    port_of_line(&line).unwrap_or_else(|| first_free(used, |p| tcp_up(&format!("127.0.0.1:{p}"))))
+}
+
+#[cfg(not(windows))]
+pub fn wsl_port(_distro: &str, used: &[u16]) -> u16 {
+    first_free(used, |_| false)
+}
+
+/// まだ決めていなければ、この PC の botnessd を置くディストリビューションを決めて覚える
 #[cfg(windows)]
 fn pick_distro(choose: &dyn Fn(Vec<Distro>) -> Option<String>) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     if botness_client::wsl_distro().is_some() {
         return Ok(());
     }
-    let out = std::process::Command::new("wsl.exe").args(["-l", "-v"]).creation_flags(NO_WINDOW).output();
-    let list = match out {
-        Ok(o) if o.status.success() => parse_wsl_list(&o.stdout),
-        _ => return Err(crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").into()),
-    };
+    let list = distros()?;
     let name = match list.len() {
         0 => return Err(crate::i18n::t("No WSL 2 distribution found. Run `wsl --install -d Ubuntu` in PowerShell and open botness again.").into()),
         1 => list[0].name.clone(),
@@ -90,15 +130,16 @@ fn pick_distro(choose: &dyn Fn(Vec<Distro>) -> Option<String>) -> Result<(), Str
 const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 
 #[cfg(windows)]
-fn tcp_up() -> bool {
-    std::net::TcpStream::connect_timeout(&botness_client::DEFAULT_TCP.parse().unwrap(), std::time::Duration::from_millis(500)).is_ok()
+fn tcp_up(addr: &str) -> bool {
+    addr.parse().is_ok_and(|a| std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(500)).is_ok())
 }
 
+/// distro が None なら、この PC のディストリビューション（覚えたもの、無ければ WSL の既定）
 #[cfg(windows)]
-fn wsl_cmd(script: &str) -> std::process::Command {
+fn wsl_cmd(distro: Option<&str>, script: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut c = std::process::Command::new("wsl.exe");
-    if let Some(d) = botness_client::wsl_distro() {
+    if let Some(d) = distro.map(String::from).or_else(botness_client::wsl_distro) {
         c.args(["-d", &d]);
     }
     c.args(["-e", "sh", "-c", script]).creation_flags(NO_WINDOW);
@@ -107,10 +148,10 @@ fn wsl_cmd(script: &str) -> std::process::Command {
 
 /// WSL の中で sh のスクリプトを動かし、標準出力を返す。stdin を渡すと標準入力に流す
 #[cfg(windows)]
-fn wsl(script: &str, stdin: Option<&[u8]>) -> Result<String, String> {
+fn wsl(distro: Option<&str>, script: &str, stdin: Option<&[u8]>) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut c = wsl_cmd(script);
+    let mut c = wsl_cmd(distro, script);
     c.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("run wsl.exe: {e}"))?;
     if let Some(b) = stdin {
@@ -123,6 +164,7 @@ fn wsl(script: &str, stdin: Option<&[u8]>) -> Result<String, String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
+
 
 /// 埋め込んだ中身の目印（FNV-1a）
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -137,38 +179,39 @@ fn fingerprint(parts: &[&[u8]]) -> String {
 }
 
 #[cfg(windows)]
-fn start(notice: &dyn Fn(String)) -> Result<(), String> {
+fn start(distro: Option<&str>, addr: &str, notice: &dyn Fn(String)) -> Result<(), String> {
     const BIN: &str = "$HOME/.botness/bin";
-    wsl("true", None).map_err(|_| crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").to_string())?;
-    wsl("docker info > /dev/null 2>&1", None)
+    wsl(distro, "true", None).map_err(|_| crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").to_string())?;
+    wsl(distro, "docker info > /dev/null 2>&1", None)
         .map_err(|_| crate::i18n::t("Docker is not available inside WSL. Install Docker in your WSL distribution (or turn on WSL integration in Docker Desktop), then reopen botness.").to_string())?;
     match BUNDLE {
         Some((daemon, runner)) => {
             let fp = fingerprint(&[daemon, runner]);
-            if wsl(&format!("cat {BIN}/.bundle 2>/dev/null || true"), None)?.trim() != fp {
+            if wsl(distro, &format!("cat {BIN}/.bundle 2>/dev/null || true"), None)?.trim() != fp {
                 notice(crate::i18n::t("Installing botnessd into WSL…").into());
                 for (name, bytes) in [("botnessd", daemon), ("botness-runner", runner)] {
-                    wsl(&format!("mkdir -p {BIN} && cat > {BIN}/{name}.tmp && chmod 755 {BIN}/{name}.tmp && mv {BIN}/{name}.tmp {BIN}/{name}"), Some(bytes))
+                    wsl(distro, &format!("mkdir -p {BIN} && cat > {BIN}/{name}.tmp && chmod 755 {BIN}/{name}.tmp && mv {BIN}/{name}.tmp {BIN}/{name}"), Some(bytes))
                         .map_err(|e| crate::i18n::tf("could not install {name} into WSL: {e}", &[("name", &name), ("e", &e)]))?;
                 }
-                wsl(&format!("echo {fp} > {BIN}/.bundle"), None)?;
+                wsl(distro, &format!("echo {fp} > {BIN}/.bundle"), None)?;
             }
         }
         None => {
-            wsl(&format!("test -x {BIN}/botnessd"), None)
+            wsl(distro, &format!("test -x {BIN}/botnessd"), None)
                 .map_err(|_| crate::i18n::t("botnessd is not in ~/.botness/bin inside WSL, and this build of botness does not bundle it.").to_string())?;
         }
     }
-    if wsl("pgrep -x botnessd > /dev/null", None).is_ok() {
-        return Err(crate::i18n::t("botnessd is already running in WSL but not listening on TCP. Add daemon_tcp = \"127.0.0.1:7878\" to ~/.botness/config.toml and restart it.").into());
+    if wsl(distro, "pgrep -x botnessd > /dev/null", None).is_ok() {
+        return Err(crate::i18n::tf("botnessd is already running in WSL but not listening on {addr}. Add daemon_tcp = \"{addr}\" to ~/.botness/config.toml and restart it.", &[("addr", &addr)]));
     }
     // daemon_tcp はトップレベルの項目なので、ファイルの先頭に足す
     wsl(
-        r#"c="$HOME/.botness/config.toml"; mkdir -p "$HOME/.botness" && touch "$c" && { grep -q '^daemon_tcp' "$c" || { printf 'daemon_tcp = "127.0.0.1:7878"\n' | cat - "$c" > "$c.tmp" && mv "$c.tmp" "$c"; }; }"#,
+        distro,
+        &format!(r#"c="$HOME/.botness/config.toml"; mkdir -p "$HOME/.botness" && touch "$c" && {{ grep -q '^daemon_tcp' "$c" || {{ printf 'daemon_tcp = "{addr}"\n' | cat - "$c" > "$c.tmp" && mv "$c.tmp" "$c"; }}; }}"#),
         None,
     )?;
     notice(crate::i18n::t("Starting botnessd in WSL…").into());
-    let child = wsl_cmd(&format!("exec {BIN}/botnessd >> \"$HOME/.botness/botnessd.log\" 2>&1"))
+    let child = wsl_cmd(distro, &format!("exec {BIN}/botnessd >> \"$HOME/.botness/botnessd.log\" 2>&1"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -176,7 +219,7 @@ fn start(notice: &dyn Fn(String)) -> Result<(), String> {
         .map_err(|e| format!("run wsl.exe: {e}"))?;
     kill_with_app(&child);
     for _ in 0..60 {
-        if tcp_up() {
+        if tcp_up(addr) {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -219,6 +262,14 @@ mod tests {
         let want = vec![super::Distro { name: "Ubuntu".into(), default: true }, super::Distro { name: "nix_0".into(), default: false }];
         assert_eq!(super::parse_wsl_list(&utf16), want);
         assert_eq!(super::parse_wsl_list(text.as_bytes()), want);
+    }
+
+    #[test]
+    fn uses_the_configured_port_or_the_first_free_one() {
+        assert_eq!(super::port_of_line("daemon_tcp = \"127.0.0.1:7979\"\n"), Some(7979));
+        assert_eq!(super::port_of_line(""), None);
+        // 7878・7879 はほかの環境が使い、7880 はほかのものが待ち受けている
+        assert_eq!(super::first_free(&[7878, 7879], |p| p == 7880), 7881);
     }
 
     #[test]
