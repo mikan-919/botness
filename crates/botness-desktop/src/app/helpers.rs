@@ -181,6 +181,66 @@ pub(super) fn first_line(body: &str) -> String {
     l.strip_prefix("scope: ").unwrap_or(l).to_string()
 }
 
+/// 会話を遡る目印 1 つ。row は会話の行の番号、said は人の発言、reply は Bot の返答の書き出し（まだ無ければ空）
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Mark {
+    pub row: usize,
+    pub said: String,
+    pub reply: String,
+}
+
+/// 人の発言（吹き出しで出す行）ごとの目印。tl は seq の順に並んだタイムライン。
+/// 返答は、発言の後で文のある最初の作業のまとまりの返答（ツールを呼ばずに返した最後の文）で、無ければその作業の最初の文
+pub(super) fn human_marks(rows: &[Row], tl: &[TimelineEntry]) -> Vec<Mark> {
+    let entry = |seq: u64| tl.binary_search_by_key(&seq, |e| e.seq).ok().map(|i| &tl[i]);
+    let text = |e: &TimelineEntry| e.payload["text"].as_str().unwrap_or("").trim().to_string();
+    let mut out: Vec<Mark> = vec![];
+    for (row, r) in rows.iter().enumerate() {
+        match r {
+            Row::Entry(seq) => {
+                let Some(e) = entry(*seq).filter(|e| e.role == "user" && e.payload.get("after_seq").is_none()) else { continue };
+                let body = split_context(e.payload["text"].as_str().unwrap_or(""), e.payload["context_len"].as_u64()).1;
+                // 発言はカードの 3 行、返答は 2 行ほどに切る
+                let said = match e.payload["source"].as_str().unwrap_or("user") {
+                    "user" | "deliverable_changes" => gist(&body, 105),
+                    "answer" => gist(split_answer(&body).1, 105),
+                    _ => continue,
+                };
+                if !said.is_empty() {
+                    out.push(Mark { row, said, reply: String::new() });
+                }
+            }
+            Row::Group { seqs, .. } => {
+                let Some(m) = out.last_mut().filter(|m| m.reply.is_empty()) else { continue };
+                let es: Vec<&TimelineEntry> = seqs.iter().filter_map(|s| entry(*s)).collect();
+                let answer = es.last().filter(|e| e.role == "assistant" && e.payload["tool_calls"].as_array().is_none_or(|a| a.is_empty())).map(|e| text(e));
+                let first = || es.iter().filter(|e| e.role == "assistant").map(|e| text(e)).find(|t| !t.is_empty());
+                m.reply = answer.filter(|t| !t.is_empty()).or_else(first).map(|t| gist(&t, 80)).unwrap_or_default();
+            }
+        }
+    }
+    out
+}
+
+/// 目印に出す短い文。Markdown の行頭の記号（見出し・引用・箇条書き）と強調を外して行をつなぎ、幅 cols で切る。
+/// 幅は ASCII を 1、ほかの文字を 2 と数える（gpui の行数の制限は、最後の行に残りを詰めて切るだけなので、文の側で短くする）
+pub(super) fn gist(text: &str, cols: usize) -> String {
+    let s = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['#', '>', '-', '*']).trim().replace("**", "").replace('`', ""))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut w = 0;
+    for (i, ch) in s.char_indices() {
+        w += if ch.is_ascii() { 1 } else { 2 };
+        if w > cols {
+            return format!("{}…", &s[..i]);
+        }
+    }
+    s
+}
+
 /// bot.toml に color が無い Bot の色。bot_id から決め、同じ Bot はいつも同じ色になる
 const BOT_COLORS: [u32; 8] = [0x6CA0DC, 0x8FBF8A, 0xB48EDB, 0x5FB8B0, 0xD7727C, 0xD99A62, 0xD9C26C, 0x9AA7B8];
 

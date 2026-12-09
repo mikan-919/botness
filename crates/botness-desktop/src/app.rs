@@ -128,6 +128,10 @@ const ROW_GAP: f32 = 10.;
 const ROW_ICON: f32 = 18.;
 /// 返答で終わっていない作業のまとまりで、畳まずに出す最近の手順の数
 const RECENT_STEPS: usize = 4;
+/// 会話を遡る目印の欄の幅（押せる範囲）、目印 1 つの最大の高さ（多いと縮める）、乗せたときに出すカードの幅
+const MARK_W: f32 = 28.;
+const MARK_PITCH: f32 = 12.;
+const MARK_CARD_W: f32 = 300.;
 /// 伸ばしながら出す中身の高さが分からないときの仮の値
 const GROW_GUESS: f32 = 240.;
 /// 端末の文字の大きさ・行の高さ・枠の高さ・内側の余白・遡れる行数
@@ -316,6 +320,8 @@ pub struct BotnessApp {
     find_input: Entity<InputState>,
     find_hits: Vec<usize>,
     find_cur: usize,
+    /// 会話を遡る目印のうち、乗せている目印の番号
+    mark_hover: Option<usize>,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -621,6 +627,7 @@ impl BotnessApp {
             find_input,
             find_hits: vec![],
             find_cur: 0,
+            mark_hover: None,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -906,6 +913,7 @@ impl BotnessApp {
             self.action = None;
             self.settings = None;
             self.expanded.clear();
+            self.mark_hover = None;
             self.sync_rows();
         }
         cx.notify();
@@ -924,7 +932,7 @@ impl BotnessApp {
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
-    /// status:<知らせ> / open:<畳んだ行の鍵> /
+    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> /
     /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
     /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1002,6 +1010,14 @@ impl BotnessApp {
                     self.save_secret(window, cx);
                 }
                 "status" => self.model.set_status(arg.to_string()),
+                // 会話を遡る目印の n 番目（上から 0, 1, …）に乗せて押す
+                "mark" => {
+                    let n = arg.parse().unwrap_or(0);
+                    if let Some(m) = self.marks().get(n) {
+                        self.mark_hover = Some(n);
+                        self.jump_to_mark(m.row, cx);
+                    }
+                }
                 // 畳んだ行を開く（expanded の鍵。dock-done-open など）
                 "open" => self.toggle(arg.to_string(), cx),
                 _ => {}
@@ -2326,7 +2342,7 @@ impl Render for BotnessApp {
                             .min_h_0()
                             .pr(px(avoid))
                             .children(self.render_find(cx))
-                            .child(div().flex_1().min_h_0().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()))
+                            .child(div().flex_1().min_h_0().relative().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()).children(self.render_marks(cx)))
                             .children(self.render_activity().map(centered))
                             .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
                             .when(sel.is_some(), |d| {
@@ -2511,6 +2527,47 @@ mod tests {
         assert_eq!(note_summary("[condensed turns 1..56 (seq 1..117); originals via read_history(seq)]\nsum"), "Condensed turns 1–56 into a summary");
         assert_eq!(note_summary("[context] Your context is about 51k of 200k tokens (25%). Condense now."), "Context is 25% full; asked to condense old turns");
         assert_eq!(note_summary("The human approved the approval step \"ship arcade\" (t-1) in your workflow."), "You approved the step \"ship arcade\"");
+    }
+
+    #[test]
+    fn marks_point_at_human_messages_with_the_reply_after_them() {
+        use super::{gist, human_marks, Mark};
+        use serde_json::json;
+        let e = |seq: u64, role: &str, payload: serde_json::Value| botness_protocol::TimelineEntry { seq, turn: 1, role: role.into(), payload, lifecycle: json!("Active"), created_at: 0 };
+        let call = |id: &str| json!([{"id": id, "name": "bash", "arguments": "{}"}]);
+        let tl = vec![
+            e(1, "user", json!({"source": "user", "text": "[shared_context updates]\n#1 @qa fact: x\n\n## ゲームを4本作って\n- 日本語で"})),
+            e(2, "assistant", json!({"text": "まず調べます", "tool_calls": call("c1")})),
+            e(3, "tool_result", json!({"tool_call_id": "c1", "content": "ok"})),
+            e(4, "assistant", json!({"text": "**4本**を手配しました。\n\n| a | b |"})),
+            // Bot への依頼は目印にせず、その後の作業で前の発言の返答を上書きしない
+            e(5, "user", json!({"source": "shared_task", "text": "[shared_task t-1]\nscope: build"})),
+            e(6, "assistant", json!({"text": "built"})),
+            e(7, "user", json!({"source": "answer", "text": "The human answered your question \"色\" (item-1a): 琥珀"})),
+            e(8, "assistant", json!({"text": "", "tool_calls": call("c2")})),
+            // 本文の無い発言と要約は目印にしない
+            e(9, "user", json!({"source": "user", "text": "  "})),
+            e(10, "user", json!({"source": "user", "text": "[condensed turns 1..2]\nsum", "after_seq": 3})),
+            e(11, "user", json!({"source": "user", "text": "直して"})),
+            e(12, "assistant", json!({"text": "見ます", "tool_calls": call("c3")})),
+        ];
+        let mut m = crate::model::Model::new();
+        m.timelines.insert("b".into(), tl.clone());
+        let mark = |row, said: &str, reply: &str| Mark { row, said: said.into(), reply: reply.into() };
+        assert_eq!(
+            human_marks(&m.rows_for("b"), &tl),
+            vec![
+                mark(0, "ゲームを4本作って 日本語で", "4本を手配しました。 | a | b |"),
+                // ツールの呼び出しで終わった作業に文が無ければ、返答は空
+                mark(4, "琥珀", ""),
+                // 返答がまだ無ければ、作業の最初の文
+                mark(8, "直して", "見ます"),
+            ]
+        );
+        // 全角は 2、半角は 1 と数えて切る
+        assert_eq!(gist(&"あ".repeat(60), 105), format!("{}…", "あ".repeat(52)));
+        assert_eq!(gist(&"a".repeat(60), 105), "a".repeat(60));
+        assert_eq!(gist(&format!("{}あい", "a".repeat(102)), 105), format!("{}あ…", "a".repeat(102)));
     }
 
     #[test]

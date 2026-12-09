@@ -397,6 +397,88 @@ impl BotnessApp {
         Self::turn(None, None::<Div>, v_flex().gap_1().children(items)).pt_1().pb_1().into_any_element()
     }
 
+    /// 選択中の Bot の会話を遡る目印
+    // ponytail: 描くたびに作り直す。読む記録は 300 件までなので軽いが、重くなったら sync_rows で作って持つ
+    pub(super) fn marks(&self) -> Vec<Mark> {
+        let tl = self.model.selected.as_ref().and_then(|b| self.model.timelines.get(b));
+        tl.map(|tl| human_marks(&self.rows, tl)).unwrap_or_default()
+    }
+
+    /// 目印を押したとき: その発言の行を会話の一番上まで送る
+    pub(super) fn jump_to_mark(&mut self, row: usize, cx: &mut Context<Self>) {
+        self.list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+        cx.notify();
+    }
+
+    /// 会話を遡る目印（M3 Code の会話の目印）。会話の右端に、人の発言ごとの短い線を縦に並べる。
+    /// 乗るとその発言と Bot の返答の書き出しを左に出し、押すとその発言まで送る。一番上に出ている行のやり取りの目印は明るく長くする
+    pub(super) fn render_marks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let marks = self.marks();
+        if marks.is_empty() {
+            return None;
+        }
+        // いちばん下まで送っている間は行の数が返るので、最後の発言の目印になる
+        let top = self.list.logical_scroll_top().item_ix;
+        let cur = marks.iter().rposition(|m| m.row <= top);
+        let rail = v_flex().absolute().top_0().bottom_0().right_0().w(px(MARK_W)).py_8().justify_center().children(marks.into_iter().enumerate().map(|(i, m)| {
+            let (hover, on) = (self.mark_hover == Some(i), cur == Some(i));
+            let row = m.row;
+            // 発言は本文の色、返答は薄く
+            let card = hover.then(|| {
+                deferred(
+                    v_flex()
+                        .absolute()
+                        .right(px(MARK_W))
+                        .top(px(-12.))
+                        .w(px(MARK_CARD_W))
+                        .px_3()
+                        .py_2p5()
+                        .gap_1p5()
+                        .rounded(px(10.))
+                        .bg(c(pal::SIDEBAR))
+                        .border_1()
+                        .border_color(gpui::white().opacity(0.10))
+                        .shadow_lg()
+                        .child(div().text_sm().text_color(c(pal::TEXT)).child(m.said))
+                        .when(!m.reply.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::MUTED)).child(m.reply))),
+                )
+                .with_priority(1)
+            });
+            h_flex()
+                .id(("mark", i))
+                .relative()
+                .flex_1()
+                .max_h(px(MARK_PITCH))
+                .w_full()
+                .pr_2()
+                .justify_end()
+                .items_center()
+                .cursor_pointer()
+                .child(div().h(px(2.)).w(px(if hover || on { 14. } else { 8. })).rounded_full().bg(c(if hover {
+                    pal::TEXT
+                } else if on {
+                    pal::MUTED
+                } else {
+                    pal::FAINT
+                })))
+                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                    if *on {
+                        this.mark_hover = Some(i);
+                    } else if this.mark_hover == Some(i) {
+                        this.mark_hover = None;
+                    }
+                    cx.notify();
+                }))
+                // 下の会話の行（畳んだ行など）に押したことを渡さない
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.jump_to_mark(row, cx);
+                }))
+                .children(card)
+        }));
+        Some(rail.into_any_element())
+    }
+
     pub(super) fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let row = match self.rows.get(ix).cloned() {
             Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
