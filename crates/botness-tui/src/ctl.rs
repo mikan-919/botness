@@ -20,6 +20,7 @@ pub const USAGE: &str = "usage: botness ctl <command>
   retry <task>                   put a failed shared task back in the queue to run again from the start
   mode <bot> <ask|auto|plan>     switch a bot's permission mode (bounded by [policy])
   model <bot> [provider/]model   switch a bot's model (and optional provider)
+  secret <bot> [NAME]            list the bot's secret names, or set NAME (value from stdin, hidden on a terminal)
   checkpoint <bot> [label]       create a timeline + git snapshot checkpoint
   checkpoints <bot>              list checkpoints for a bot
   rewind <bot> <id> [--files]    rewind timeline (and optionally workspace files) to a checkpoint
@@ -226,6 +227,26 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
                 other => bail!("unexpected reply {other:?}"),
             }
         }
+        ["secret", bot, rest @ ..] => {
+            let bot_id = bot.to_string();
+            let m = match rest {
+                [] => TuiToDaemon::ListSecrets { bot_id },
+                [name] => TuiToDaemon::SetSecret { bot_id, name: name.to_string(), value: read_secret(&format!("{name} for {bot}: "))? },
+                _ => bail!("{USAGE}"),
+            };
+            c.send(&m).await?;
+            match c.recv().await? {
+                Some(DaemonToTui::Secrets { names, .. }) => {
+                    match rest {
+                        [name] => eprintln!("{bot}: saved {name}"),
+                        _ => names.iter().for_each(|n| println!("{n}")),
+                    }
+                    Ok(0)
+                }
+                Some(DaemonToTui::Error { message, .. }) => bail!(message),
+                other => bail!("unexpected reply {other:?}"),
+            }
+        }
         ["checkpoint", bot, rest @ ..] => {
             let label = (!rest.is_empty()).then(|| rest.join(" "));
             c.send(&TuiToDaemon::CreateCheckpoint { bot_id: bot.to_string(), label }).await?;
@@ -288,6 +309,30 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             Ok(1)
         }
     }
+}
+
+/// 秘密の値を読む。端末なら打った文字を出さずに 1 行、パイプなら全部。前後の空白は除く
+fn read_secret(prompt: &str) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Read};
+    let mut s = String::new();
+    if !std::io::stdin().is_terminal() {
+        std::io::stdin().read_to_string(&mut s)?;
+        return Ok(s.trim().to_string());
+    }
+    // ponytail: Ctrl+C で抜けると表示を戻さない（多くのシェルは次のプロンプトで戻す）
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(0, &mut t) } != 0 {
+        bail!("read the terminal settings: {}", std::io::Error::last_os_error());
+    }
+    let old = t;
+    t.c_lflag &= !libc::ECHO;
+    eprint!("{prompt}");
+    unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+    let r = std::io::stdin().lock().read_line(&mut s);
+    unsafe { libc::tcsetattr(0, libc::TCSANOW, &old) };
+    eprintln!();
+    r?;
+    Ok(s.trim().to_string())
 }
 
 /// 送信直後のエラー応答だけを確認する

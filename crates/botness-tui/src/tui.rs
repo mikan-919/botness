@@ -156,6 +156,7 @@ impl App {
             | DaemonToTui::Rewound { .. }
             | DaemonToTui::Health { .. } => {}
             DaemonToTui::BotConfig { .. }
+            | DaemonToTui::Secrets { .. }
             | DaemonToTui::GlobalConfig { .. }
             | DaemonToTui::WorkspaceFiles { .. }
             | DaemonToTui::Workspace { .. }

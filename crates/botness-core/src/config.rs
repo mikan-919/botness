@@ -107,7 +107,7 @@ impl Home {
     /// 秘密の値を足す（同じ名前は置き換える）。名前は環境変数として使える形（A-Z、0-9、_）だけ
     pub fn save_secret(&self, bot: &str, name: &str, value: &str) -> anyhow::Result<()> {
         anyhow::ensure!(valid_secret_name(name), "`{name}` is not a valid name (use A-Z, 0-9 and _)");
-        anyhow::ensure!(!value.contains('\n'), "the value must be a single line");
+        anyhow::ensure!(!value.is_empty() && !value.contains('\n'), "the value must be a single non-empty line");
         let mut all: Vec<(String, String)> = self.secrets(bot).into_iter().filter(|(k, _)| k != name).collect();
         all.push((name.to_string(), value.to_string()));
         let body: String = all.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
@@ -927,6 +927,9 @@ mod secret_tests {
         assert_eq!(home.secrets("b"), vec![("OTHER".into(), "x".into()), ("API_KEY".into(), "def".into())]);
         assert!(home.save_secret("b", "bad name", "x").is_err());
         assert!(home.save_secret("b", "OK", "two\nlines").is_err());
+        assert!(home.save_secret("b", "OK", "").is_err());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(home.secrets_file("b")).unwrap().permissions()) & 0o777, 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

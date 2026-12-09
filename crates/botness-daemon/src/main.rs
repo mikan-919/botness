@@ -1318,6 +1318,19 @@ impl Daemon {
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
             }
+            // 値は secrets.env にだけ置き、返事やログには名前しか出さない
+            TuiToDaemon::ListSecrets { bot_id } => {
+                known(&bot_id)?;
+                let names = self.home.secrets(&bot_id).into_iter().map(|(k, _)| k).collect();
+                let _ = tx.send(DaemonToTui::Secrets { bot_id, names });
+            }
+            TuiToDaemon::SetSecret { bot_id, name, value } => {
+                known(&bot_id)?;
+                self.home.save_secret(&bot_id, name.trim(), value.trim())?;
+                eprintln!("botnessd: {bot_id}: the human set the secret {}", name.trim());
+                let names = self.home.secrets(&bot_id).into_iter().map(|(k, _)| k).collect();
+                let _ = tx.send(DaemonToTui::Secrets { bot_id, names });
+            }
             TuiToDaemon::GetUsage { days, tz_offset_min } => {
                 let _ = tx.send(usage::report(&self.home, &self.store, days, tz_offset_min)?);
             }

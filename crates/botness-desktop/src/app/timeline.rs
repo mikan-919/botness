@@ -781,6 +781,13 @@ impl BotnessApp {
     pub(super) fn open_settings(&mut self, bot: String, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_settings(String::new(), window, cx);
         self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
+        self.send(TuiToDaemon::ListSecrets { bot_id: bot.clone() });
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        self.secret_names.clear();
+        self.secret_saving = None;
+        for input in [&self.secret_name_input, &self.secret_value_input] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.settings = Some(bot);
         self.settings_raw = false;
         self.saving = false;
@@ -857,6 +864,21 @@ impl BotnessApp {
         cx.notify();
     }
 
+    /// 秘密の値を secrets.env に入れる。欄が空ならそこへ移るだけ
+    pub(super) fn save_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.settings.clone() else { return };
+        let name = self.secret_name_input.read(cx).value().trim().to_string();
+        let value = self.secret_value_input.read(cx).value().trim().to_string();
+        if name.is_empty() || value.is_empty() {
+            let empty = if name.is_empty() { &self.secret_name_input } else { &self.secret_value_input };
+            window.focus(&empty.focus_handle(cx));
+            return;
+        }
+        self.send(TuiToDaemon::SetSecret { bot_id: bot, name: name.clone(), value });
+        self.secret_saving = Some(name);
+        cx.notify();
+    }
+
     pub(super) fn render_form(&self, cx: &mut Context<Self>) -> Div {
         let mut i = 0;
         let mut col = v_flex().gap_6().pb_6();
@@ -901,7 +923,43 @@ impl BotnessApp {
             }
             col = col.child(sec);
         }
+        col = col.child(self.render_secrets(cx));
         col.child(div().text_xs().text_color(c(pal::FAINT)).child(t("Anything not shown here: use Edit as TOML. Scheduled routines are files in routines/ next to bot.toml.")))
+    }
+
+    /// 秘密の値は bot.toml ではなく secrets.env に入れ、画面には名前だけを出す。名前を押すと、その名前で入れ直せる
+    fn render_secrets(&self, cx: &mut Context<Self>) -> Div {
+        let row = |label: &'static str, control: AnyElement| {
+            h_flex().gap_6().items_start().child(div().w(px(220.)).flex_none().text_sm().child(label)).child(div().flex_1().min_w_0().child(control))
+        };
+        let mono = cx.theme().mono_font_family.clone();
+        let stored = h_flex().flex_wrap().gap_1p5().children(self.secret_names.iter().enumerate().map(|(ix, name)| {
+            let n = name.clone();
+            div()
+                .id(("secret-name", ix))
+                .px_2()
+                .py_0p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .font_family(mono.clone())
+                .text_xs()
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::HOVER)))
+                .child(name.clone())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.secret_name_input.update(cx, |s, cx| s.set_value(n.clone(), window, cx));
+                    window.focus(&this.secret_value_input.focus_handle(cx));
+                }))
+        }));
+        let save = button("save-secret", if self.secret_saving.is_some() { t("Saving…") } else { t("Save secret") }, Kind::Quiet)
+            .on_click(cx.listener(|this, _, window, cx| this.save_secret(window, cx)));
+        v_flex()
+            .gap_3()
+            .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Secrets")))
+            .when(!self.secret_names.is_empty(), |d| d.child(row(t("Stored"), stored.into_any_element())))
+            .child(row(t("Name"), Input::new(&self.secret_name_input).into_any_element()))
+            .child(row(t("Value"), h_flex().gap_2().child(div().flex_1().child(Input::new(&self.secret_value_input))).child(save).into_any_element()))
     }
 
     /// bot.toml をフォームか TOML のまま編集する。保存すると daemon が読み直し、読めなければ元に戻す
@@ -910,7 +968,22 @@ impl BotnessApp {
         let body: AnyElement = if self.settings_raw {
             div().size_full().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()).into_any_element()
         } else {
-            div().size_full().child(div().child(self.render_form(cx)).overflow_y_scrollbar()).into_any_element()
+            // overflow_y_scrollbar と同じ作りで、スクロール位置を外から動かせるようにする
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .id("settings-form")
+                        .flex()
+                        .flex_col()
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.settings_scroll)
+                        .child(self.render_form(cx).flex_1()),
+                )
+                .vertical_scrollbar(&self.settings_scroll)
+                .into_any_element()
         };
         v_flex()
             .size_full()

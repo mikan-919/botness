@@ -448,6 +448,7 @@ impl Model {
             | DaemonToTui::Rewound { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
             DaemonToTui::BotConfig { .. }
+            | DaemonToTui::Secrets { .. }
             | DaemonToTui::GlobalConfig { .. }
             | DaemonToTui::Workspace { .. }
             | DaemonToTui::RepoDiff { .. }

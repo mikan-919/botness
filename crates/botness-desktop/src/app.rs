@@ -226,6 +226,13 @@ pub struct BotnessApp {
     settings: Option<String>,
     saving: bool,
     settings_input: Entity<InputState>,
+    /// Bot の設定画面の秘密の値: 入っている名前（値は受け取らない）、名前と値の入力欄、保存の返事待ちの名前
+    secret_names: Vec<String>,
+    secret_name_input: Entity<InputState>,
+    secret_value_input: Entity<InputState>,
+    secret_saving: Option<String>,
+    /// Bot の設定のフォームのスクロール位置
+    settings_scroll: ScrollHandle,
     /// 全体の設定画面の config.toml 欄
     global_input: Entity<InputState>,
     /// 全体の設定画面のタブ: 0 = Bots, 1 = config.toml, 2 = Diagnostics
@@ -380,6 +387,8 @@ impl BotnessApp {
         let action_input = cx.new(|cx| InputState::new(window, cx));
         let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("What should change overall? (optional)")));
         let settings_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let secret_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("GITHUB_TOKEN"));
+        let secret_value_input = cx.new(|cx| InputState::new(window, cx).masked(true));
         let global_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let form_inputs = settings::fields().map(|f| cx.new(|cx| InputState::new(window, cx).placeholder(t(f.hint)))).collect();
         let form_vals = settings::fields().map(|_| String::new()).collect();
@@ -461,6 +470,16 @@ impl BotnessApp {
             cx.subscribe_in(&new_bot_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.create_bot(window, cx);
+                }
+            }),
+            cx.subscribe_in(&secret_name_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.save_secret(window, cx);
+                }
+            }),
+            cx.subscribe_in(&secret_value_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.save_secret(window, cx);
                 }
             }),
             cx.subscribe_in(&summary_input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -545,6 +564,11 @@ impl BotnessApp {
             settings: None,
             saving: false,
             settings_input,
+            secret_names: Vec::new(),
+            secret_name_input,
+            secret_value_input,
+            secret_saving: None,
+            settings_scroll: ScrollHandle::new(),
             global_input,
             app_tab: 0,
             output_lines: saved("tool_output_lines").and_then(|s| s.parse().ok()).filter(|n| OUTPUT_LINE_CHOICES.contains(n)).unwrap_or(1),
@@ -660,6 +684,15 @@ impl BotnessApp {
                         }
                     }
                 }
+                DaemonToTui::Secrets { bot_id, names } => {
+                    if self.settings.as_ref() == Some(&bot_id) {
+                        self.secret_names = names;
+                        if let Some(name) = self.secret_saving.take() {
+                            self.secret_value_input.update(cx, |s, cx| s.set_value("", window, cx));
+                            self.model.set_status(tf("Saved {name} for {bot}", &[("name", &name), ("bot", &self.model.name_of(&bot_id))]));
+                        }
+                    }
+                }
                 DaemonToTui::GlobalConfig { toml } => {
                     if std::mem::take(&mut self.saving) {
                         self.model.set_status(t("Saved config.toml. All bots reloaded their settings.").into());
@@ -679,9 +712,10 @@ impl BotnessApp {
                         }
                     }
                 }
-                ev @ DaemonToTui::Error { .. } if self.saving || self.creating.is_some() || self.setup.busy => {
+                ev @ DaemonToTui::Error { .. } if self.saving || self.creating.is_some() || self.setup.busy || self.secret_saving.is_some() => {
                     // 保存や作成に失敗した。編集中の内容はそのまま残す
                     self.saving = false;
+                    self.secret_saving = None;
                     self.creating = None;
                     self.setup.busy = false;
                     for m in self.model.apply(ev) {
@@ -889,7 +923,8 @@ impl BotnessApp {
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
     /// status:<知らせ> / open:<畳んだ行の鍵> /
-    /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）
+    /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
+    /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
         for step in demo.split(',') {
             let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
@@ -955,6 +990,14 @@ impl BotnessApp {
                 "steer" => {
                     self.prompt.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
                     self.submit_prompt(true, window, cx);
+                }
+                // Bot の設定の秘密の値の欄（フォームの末尾）まで送り、入れて保存する（secret:NAME=値。値が無ければ入れるだけ）
+                "secret" => {
+                    let (name, value) = arg.split_once('=').unwrap_or((arg, ""));
+                    self.settings_scroll.scroll_to_bottom();
+                    self.secret_name_input.update(cx, |s, cx| s.set_value(name.to_string(), window, cx));
+                    self.secret_value_input.update(cx, |s, cx| s.set_value(value.to_string(), window, cx));
+                    self.save_secret(window, cx);
                 }
                 "status" => self.model.set_status(arg.to_string()),
                 // 畳んだ行を開く（expanded の鍵。dock-done-open など）

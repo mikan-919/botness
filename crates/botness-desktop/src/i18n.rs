@@ -158,6 +158,12 @@ const JA: &[(&str, &str)] = &[
     ("Comma separated, wildcards ok: mcp__github__get_*", "カンマ区切り。ワイルドカード可: mcp__github__get_*"),
     ("Always deny", "常に拒否"),
     ("Comma separated", "カンマ区切り"),
+    // Bot の設定画面の秘密の値（secrets.env）
+    ("Secrets", "秘密の値"),
+    ("Stored", "入っている名前"),
+    ("Value", "値"),
+    ("Save secret", "秘密の値を保存"),
+    ("Saved {name} for {bot}", "{bot} の {name} を保存しました"),
     // 最初の設定
     ("Set up your first bot", "最初の Bot を設定する"),
     ("Welcome to botness.", "botness へようこそ。"),

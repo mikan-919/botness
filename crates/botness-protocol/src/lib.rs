@@ -415,6 +415,11 @@ pub enum TuiToDaemon {
     GetBotConfig { bot_id: String },
     /// bot.toml を書き換えて読み直す。読み直せない内容なら元に戻して Error、成功なら BotConfig を返す
     SaveBotConfig { bot_id: String, toml: String },
+    /// Bot の秘密の値（secrets.env）の名前を Secrets で返す。値は返さない
+    ListSecrets { bot_id: String },
+    /// 人から Bot に秘密の値を渡す。secrets.env に入れ（同じ名前は置き換える）、Secrets を返す。
+    /// Bot は次の bash から環境変数として使える（ACP の Bot は次の wake でエージェントを起動し直して受け取る）
+    SetSecret { bot_id: String, name: String, value: String },
     /// config.toml の中身を GlobalConfig で返す
     GetGlobalConfig,
     /// config.toml を書き換えて全 Bot を読み直す。どれかの Bot が読めない内容なら元に戻して Error、成功なら GlobalConfig を返す
@@ -521,6 +526,8 @@ pub enum DaemonToTui {
     ContextSuperseded { bot_id: String, target_seq: u64, by_seq: u64, reason: String },
     SharedContextAppended { entry_id: u64, author_bot: String, kind: String, content: String },
     BotConfig { bot_id: String, toml: String },
+    /// ListSecrets / SetSecret の結果。名前だけで、値は含めない
+    Secrets { bot_id: String, names: Vec<String> },
     GlobalConfig { toml: String },
     /// ワークスペースからの相対パス
     WorkspaceFiles { bot_id: String, paths: Vec<String> },
@@ -626,6 +633,7 @@ impl DaemonToTui {
             | DaemonToTui::StreamDelta { bot_id, .. }
             | DaemonToTui::ContextSuperseded { bot_id, .. }
             | DaemonToTui::BotConfig { bot_id, .. }
+            | DaemonToTui::Secrets { bot_id, .. }
             | DaemonToTui::WorkspaceFiles { bot_id, .. }
             | DaemonToTui::Workspace { bot_id, .. }
             | DaemonToTui::RepoDiff { bot_id, .. }
