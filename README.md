@@ -131,7 +131,7 @@ printf 'name = "coder"\nmax_steps_per_wake = 50\n' > ~/.botness/bots/coder/bot.t
 
 Run `botness doctor` (or `botness ctl health`) at any time to verify config, Docker, runner binary, daemon protocol compatibility, live MCP server health, relay, and provider connectivity.
 
-To hand a bot an API key or token without editing files, run `botness ctl secret <bot> <NAME>` (reads the value from stdin and hides it on a terminal; `botness ctl secret <bot>` lists the names) or use the Secrets section at the end of the bot's settings in the desktop app. Values are stored in `bots/<bot>/secrets.env` (0600), reach the bot's `bash` as environment variables, and are redacted from tool output; ACP agents receive them when they restart on the next wake.
+To hand a bot an API key or token without editing files, run `botness ctl secret <bot> <NAME>` (reads the value from stdin and hides it on a terminal; `botness ctl secret <bot>` lists the names) or use the Secrets section at the end of the bot's settings in the desktop app. Values are stored in `bots/<bot>/secrets.env` (0600), reach the bot's `bash` as environment variables, and are redacted from tool output; ACP agents receive them when they restart on the next wake. A `[secret_checks]` table in `bot.toml` (name → command, e.g. `CLAUDE_CODE_OAUTH_TOKEN = "npx --no-update-notifier -y @anthropic-ai/claude-code -p ok"`) runs the command in the bot's container before saving and rejects the value with the command's output (redacted) when it fails, so a mistyped token never reaches the bot.
 
 ## Built-in Benchmarking (A/B Evaluation)
 

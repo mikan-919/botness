@@ -17,7 +17,7 @@
 examples/game-studio/install.sh
 ```
 
-`lead` の Claude Code には、長期間使えるトークンを渡します。ホストで `claude setup-token` を実行し、出てきたトークンを `~/.botness/bots/lead/secrets.env` に `CLAUDE_CODE_OAUTH_TOKEN=<token>` の形で書きます（`chmod 600`）。ホストの `~/.claude` はマウントしません。ホスト用の CLAUDE.md や履歴を Bot に読ませないためです。
+`lead` の Claude Code には、長期間使えるトークンを渡します。ホストで `claude setup-token` を実行し、最後に出るトークンを `botness ctl secret lead CLAUDE_CODE_OAUTH_TOKEN` で入れます（貼った値は画面に出ません。デスクトップアプリの lead の設定の「秘密の値」からも入れられます）。入れた値は、保存する前に lead のコンテナで Claude Code を 1 回呼んで確かめます（`lead/bot.toml` の `[secret_checks]`）。途中でブラウザに出る認証コードを取り違えると、401 の理由を返して保存しません。ホストの `~/.claude` はマウントしません。ホスト用の CLAUDE.md や履歴を Bot に読ませないためです。
 
 ## 使い方
 

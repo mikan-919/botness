@@ -213,7 +213,7 @@ botness-desktop
 | 判断待ち | 選択中の Bot が人間を待っていると、入力欄の枠が琥珀色になり、入力の上に古い 1 件を出す。2 件目からは件数だけ出し、押すと判断待ちのページを開く。承認（Approve / Edit arguments / Deny。bash はコマンドをそのまま見せる）、成果物や提案の説明（Markdown で描き、10 行を超える分は「続きを読む」で開く）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss |
 | 使用量 | サイドバーの下に今日の費用（値段が無ければ入力と出力のトークン数）を出し、押すと直近 30 日の使用量のページを開く。今日の合計、Bot ごとの合計、日ごとの合計を、呼び出し数・入力・出力・キャッシュ読み・費用で出す（値段の分かる行が無ければ費用の列は出さない）。LLM の呼び出し 1 回ごとの記録（サブエージェントの分を含む）は `botness.db` の `llm_usage` に残り、Bot を消しても消えない。日の区切りはデスクトップアプリの動いている端末の時刻に合わせる |
 | 設定 | Bot の一覧（押すとその Bot の設定を開く）と削除、テーマ、ツール出力の行数、config.toml の編集、**Diagnostics** タブ（daemon の稼働時間・プロトコル版・コンテナ状態・各 Bot の MCP サーバー稼働状態と stderr の末尾）、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存）。クライアントと daemon のプロトコル版が異なる場合は通知を出します |
-| Bot の設定 | 列の上の設定のボタンで開く。`bot.toml` の項目をフォームか TOML のまま編集し、保存すると Bot が読み直す（読めない設定は元に戻す）。末尾の「秘密の値」で名前と値を入れて保存すると `secrets.env` に入る。入っている名前は押すとその名前で入れ直せる。値は画面に戻さない |
+| Bot の設定 | 列の上の設定のボタンで開く。`bot.toml` の項目をフォームか TOML のまま編集し、保存すると Bot が読み直す（読めない設定は元に戻す）。末尾の「秘密の値」で名前と値を入れて保存すると `secrets.env` に入る（`[secret_checks]` に確かめ方があれば、通ったときだけ）。入っている名前は押すとその名前で入れ直せる。値は画面に戻さない |
 | 入力欄 | Enter で選択中の Bot に送信。Bot が作業中なら、Enter は順番待ちに積み（今の作業の後に読む）、Ctrl+Enter（mac は Cmd+Enter）は今の作業を止めてから送る（割り込み）。下書きは Bot ごとに保存され、別の Bot へ切り替えても消えません。入力欄の下にモデル（クリックで `SetBotModel` による安全な切り替え、`provider/model` 形式も可）、承認モード（`Ask` / `Plan` / `Auto` のインライン切り替え）、プロンプトの退避（Stash。下書きを書いているときと、退避した下書きがあるときだけ出る）、作業場所、git のブランチを出します。`/group `（`@bot_id` 全員へ送信）、`/focuson <場所>` / `/focusoff`（作業場所の切り替え）、`/mode ask\|plan\|auto`、`/checkpoint [名前]`、`/rewind [id] [files]`、`/stash`、`/handoff <bot_id>`、`/health` などのスラッシュコマンドが使えます。Bot も `focus_on` / `focus_off` ツールで自分の作業場所を変えられる |
 | ターミナル | 列の上のボタンで、選択中の Bot のコンテナの中の bash を会話の列の下の引き出しに開く。上の境目をドラッグして高さを変える。Bot と同じ利用者で、作業場所（focus）から始まる。押すとキー入力を受け取り、ホイールで過去の行を遡る。貼り付けは Ctrl+Shift+V。botnessd が `docker exec -it` を PTY 付きで動かして中継するので、リレー越しの端末でも使える。日本語の入力（IME）にはまだ対応していない |
 | Workspace 欄 | 会話の領域の右上に浮かせたカード（幅 280px）。作業場所（右のボタンで場所を写す・取り直す）、git リポジトリの変更、`.botness/project.toml` で定義されたプロジェクト共通スクリプト（1 クリックでコンテナ内ターミナル実行）、チェックポイント（Save で保存、Rewind でタイムラインを巻き戻し、+Files で git 作業ツリーも復元）、サブエージェント、共有タスクの受け渡し場所を出す。会話の列はカードを避けて縮む。変更の行を押すと、差分を画面の右端に付けた欄に開き、左の境目をドラッグして幅を変える |
@@ -338,7 +338,7 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 | `health` | daemon の稼働時間・プロトコル版、各 Bot のコンテナ状態・無操作時間・MCP サーバーの稼働状態とエラーを表示 |
 | `mode <bot> <ask\|auto\|plan>` | Bot の実行権限モードを安全に切り替える（`[policy]` に反する場合は拒否） |
 | `model <bot> <model_id\|provider/model_id>` | `bot.toml` のモデルだけを原子的に書き換えてリロードする |
-| `secret <bot> [名前]` | Bot の秘密の値（`secrets.env`）の名前を一覧する。名前を付けると、値を標準入力から読んで入れる（端末では打った文字を出さない。同じ名前は置き換える）。Bot は次の `bash` から環境変数として使い、ACP の Bot は次の wake でエージェントを起動し直して受け取る |
+| `secret <bot> [名前]` | Bot の秘密の値（`secrets.env`）の名前を一覧する。名前を付けると、値を標準入力から読んで入れる（端末では打った文字を出さない。同じ名前は置き換える。`[secret_checks]` に確かめ方があれば、通ったときだけ入れる）。Bot は次の `bash` から環境変数として使い、ACP の Bot は次の wake でエージェントを起動し直して受け取る |
 | `checkpoint <bot> [ラベル]` | 現在のタイムライン位置と git 作業ツリーのスナップショットをチェックポイントとして保存 |
 | `checkpoints <bot>` | 保存済みチェックポイントの一覧（人間からの各ターンの前にも自動で作成されます） |
 | `rewind <bot> <checkpoint_id> [--files]` | 指定チェックポイントまでタイムラインを巻き戻す（`--files` で git 作業ツリーも復元） |
@@ -473,7 +473,12 @@ mounts = ["~/.gitconfig:/etc/gitconfig:ro"]  # 省略可。追加のバインド
 mcp_default = "ask"              # MCP ツールの既定: "ask" | "allow" | "deny"
 allow = ["mcp__github__get_*", "mcp__github__list_*"]
 deny = []                        # 名前が一致したツールは常に拒否（組み込みツールにも効く）
+
+[secret_checks]                  # 省略可。秘密の値の確かめ方（名前 → Bot のコンテナで走らせるコマンド）
+GITHUB_TOKEN = 'curl -sf -o /dev/null -H "Authorization: Bearer $GITHUB_TOKEN" https://api.github.com/user'
 ```
+
+`[secret_checks]` に書いた名前の値を人が入れると（`ctl secret`、デスクトップアプリの Bot の設定、`request_secret` のカード）、daemon は保存する前に、今の秘密に入れる値を重ねた環境変数でそのコマンドを Bot のコンテナで 1 回走らせます（120 秒まで。休んでいる Bot は起こし、止まっている Bot では断る）。0 で終わらなければ保存せず、終了コードと出力（値は伏せる）を理由として返します。`request_secret` のカードは開いたまま残ります。
 
 値の優先順位は、コマンドラインの引数、`bot.toml`、`extends` で指定した `config.toml` の `[profiles.<名前>]`、`config.toml` の `[defaults]`、組み込みの既定値の順です。表（`[approval]` など）は項目ごとに重なり、配列（`allow` など）は丸ごと置き換わります。`name` は既定から受け継ぎません。
 
@@ -555,7 +560,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 
 | ツール | 実行場所 | 既定の承認 | 説明 |
 | --- | --- | --- | --- |
-| `request_secret` | API キーなどの秘密の値を人に求める。判断待ちに伏せ字の欄が出て（`placeholder` で値の形、`url` で値を手に入れるページを開くボタンを出せる。`fields` でメールアドレスとパスワードのような複数の値を 1 枚で求め、`secret: false` の欄は伏せない）、入れた値は会話や DB に残さず `bots/<bot_id>/secrets.env`（0600）に保存する。値は Bot の `bash`（見張りのコマンドを含む）の環境変数になり、どのツールの出力に出ても `[secret 名前]` に伏せてから記録する |
+| `request_secret` | API キーなどの秘密の値を人に求める。判断待ちに伏せ字の欄が出て（`placeholder` で値の形、`url` で値を手に入れるページを開くボタンを出せる。`fields` でメールアドレスとパスワードのような複数の値を 1 枚で求め、`secret: false` の欄は伏せない）、入れた値は会話や DB に残さず `bots/<bot_id>/secrets.env`（0600）に保存する（`[secret_checks]` に確かめ方のある名前は、通ったときだけ）。値は Bot の `bash`（見張りのコマンドを含む）の環境変数になり、どのツールの出力に出ても `[secret 名前]` に伏せてから記録する |
 | `view_image` | 画像（png、jpg、gif、webp、3.75 MB まで）を見る。人が添付したスクリーンショットなど。見せるのは 3 ターンの間で、その後は Supersede で外れる。/workspace と /shared の外を指すシンボリックリンクは断る。デスクトップアプリは、その画像を返答の下にも出す（Bot が描いた図や表を人が会話の中で見られる） |
 | `fs_read` | コンテナ | 不要 | `行番号:ハッシュ\| 内容` 形式で読む |
 | `fs_edit` | コンテナ | 不要 | アンカーで置換・削除・挿入。200 行以下なら編集後の全文を新しいアンカー付きで返す |
@@ -594,7 +599,7 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 - エージェントは `docker exec -i` で常駐させ、`botness-runner exec-as-bot` を通して bash と同じ UID で起動します。plan モードでは UID 10004 の読取専用で起動し直します。この起動方法を使うので、既存の Bot はコンテナを作り直してから使います。
 - エージェントの許可要求は承認の項目になり、`auto` モードでは自動で通します。
 - 新しいセッションの最初の指示に、`AGENTS.md`・`SOUL.md`・`MEMORY.md` を前置きします。
-- エージェントの認証はコンテナ内で行います。Bot の秘密（`request_secret` や `secrets.env`）は環境変数としてエージェントに渡るので、`botness ctl secret <bot> CLAUDE_CODE_OAUTH_TOKEN` やデスクトップアプリの Bot の設定で `ANTHROPIC_API_KEY` などを入れるか、端末から `claude` などでログインします。この場合、キーはコンテナ内のプロセスから読めます。
+- エージェントの認証はコンテナ内で行います。Bot の秘密（`request_secret` や `secrets.env`）は環境変数としてエージェントに渡るので、`botness ctl secret <bot> CLAUDE_CODE_OAUTH_TOKEN` やデスクトップアプリの Bot の設定で `ANTHROPIC_API_KEY` などを入れるか、端末から `claude` などでログインします。`[secret_checks]` に `CLAUDE_CODE_OAUTH_TOKEN = "npx --no-update-notifier -y @anthropic-ai/claude-code -p ok"` と書いておくと、取り違えたトークンは 401 の理由を返して保存しません。この場合、キーはコンテナ内のプロセスから読めます。
 - ワーカーグループのメンバーには、`groups/<名前>/auth/` の `.claude`・`.codex`・`.config/gh` を、HOME の同じ場所に自動でマウントします。1 台でログインすれば、ほかのメンバーや自動で増えたメンバーも同じ認証で動きます。既存のメンバーには、コンテナを作り直すと効きます。
 - エージェントには、daemon の MCP ブリッジ（MCP サーバー `botness`）から `create_shared_task`・`mention`・`finish_task`・`publish_fact`・`publish_correction`・`expand`・`read_memory`・`update_memory`・`request_secret` を渡します。shared task は、`finish_task` を呼ばずに返答で終わっても done（`BLOCKED:` で始まれば failed）になります。
 - `request_secret` は、人が受信箱のカードで値を渡すか断るまで呼び出しを返しません（1 時間で打ち切り）。渡された値は `secrets.env` に入り、同じセッションの中ではコンテナ内の `/dev/shm/botness-secrets/<名前>`（tmpfs で、ホストのディスクには残らない。Bot の UID で 0600）から読みます。秘密が増えると次の wake でエージェントを起動し直し、環境変数としても渡します。

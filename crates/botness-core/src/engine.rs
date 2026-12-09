@@ -1024,12 +1024,7 @@ impl Engine {
             }
             // 秘密の値はここで Bot の secrets.env に移し、記録には残さない
             ItemDecision::Reply { message } if item.kind == "secret" => {
-                // fields の無い古い項目は、name の 1 欄として読む
-                let fields = match item.payload["fields"].as_array() {
-                    Some(f) => f.clone(),
-                    None => tools::secret_fields(&item.payload).map_err(anyhow::Error::msg)?,
-                };
-                for (name, value) in tools::secret_values(&fields, message).map_err(anyhow::Error::msg)? {
+                for (name, value) in tools::secret_reply(&item.payload, message).map_err(anyhow::Error::msg)? {
                     self.home.save_secret(&item.bot_id, &name, &value)?;
                 }
                 ("commented", Some(json!({"message": "(stored)"})))
@@ -1275,6 +1270,14 @@ mod tests {
                                 }
                             }
                             HostToRunner::FsWrite { id, path, .. } => RunnerToHost::FsWriteOk { id, sha256: format!("sha-written-{path}") },
+                            // check-fail は秘密の確かめの失敗: 渡された環境変数の値を stderr に出して 1 で終える
+                            HostToRunner::ExecStart { id, cmd, env, .. } if cmd == "check-fail" => {
+                                let chunk = format!("401 with {}", env.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(" "));
+                                let mut out = serde_json::to_vec(&RunnerToHost::ExecOutput { id, stream: botness_protocol::StreamKind::Stderr, chunk }).unwrap();
+                                out.push(b'\n');
+                                let _ = w.lock().await.write_all(&out).await;
+                                RunnerToHost::ExecExit { id, exit_code: Some(1), timed_out: false }
+                            }
                             HostToRunner::ExecStart { id, .. } => RunnerToHost::ExecExit { id, exit_code: Some(0), timed_out: false },
                             HostToRunner::ExecCancel { id } | HostToRunner::ExecFetch { id } => {
                                 RunnerToHost::Error { id, code: botness_protocol::ErrorCode::ExecNotFound, message: "none".into() }
@@ -1335,6 +1338,7 @@ mod tests {
             allow_root: true,
             harness: "builtin".into(),
             approval: Approval::default(),
+            secret_checks: Default::default(),
         };
         let rt = BotRt {
             llm: Llm::from_provider(&provider, &Default::default()),
@@ -1440,6 +1444,22 @@ mod tests {
         assert!(text.contains("/dev/shm/botness-secrets/API_TOKEN"), "{text}");
         assert_eq!(out["result"]["isError"], false);
         assert_eq!(engine.home.secrets("alice"), vec![("API_TOKEN".into(), "tok-1234".into())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 確かめ方のある名前だけを、今の秘密に入れる値を重ねた環境変数で試す。通らなければ理由を返し、出力の値は伏せる
+    #[tokio::test]
+    async fn secret_checks_run_before_saving() {
+        let (dir, engine, mut rt, _) = make_fixture(vec![], None).await;
+        engine.home.save_secret("alice", "OTHER", "keep-9999").unwrap();
+        rt.cfg.secret_checks.insert("GOOD_TOKEN".into(), "true".into());
+        rt.cfg.secret_checks.insert("BAD_TOKEN".into(), "check-fail".into());
+        let ok = [("GOOD_TOKEN".to_string(), "good-1234".to_string()), ("NO_CHECK".to_string(), "x".to_string())];
+        assert_eq!(tools::check_secrets(&rt.cfg, &rt.runner, &engine.home, &ok).await, Ok(()));
+        let bad = [("BAD_TOKEN".to_string(), "wrong-5678".to_string())];
+        let err = tools::check_secrets(&rt.cfg, &rt.runner, &engine.home, &bad).await.unwrap_err();
+        assert!(err.starts_with("BAD_TOKEN was not saved: `check-fail` exited with 1: 401 with"), "{err}");
+        assert!(err.contains("[secret BAD_TOKEN]") && err.contains("[secret OTHER]") && !err.contains("wrong-5678"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

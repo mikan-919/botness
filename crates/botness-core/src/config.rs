@@ -475,6 +475,9 @@ pub struct BotToml {
     pub harness: Option<String>,
     #[serde(default)]
     pub approval: Approval,
+    /// 秘密の値の確かめ方（名前 → コンテナ内で走らせるコマンド）。人が入れた値は、これが 0 で終わったときだけ保存する
+    #[serde(default)]
+    pub secret_checks: std::collections::BTreeMap<String, String>,
 }
 
 /// config.toml と bot.toml を重ねた結果
@@ -508,6 +511,7 @@ pub struct BotConfig {
     /// bash の root（apt など）を使えるか。[policy] forbid_root で false
     pub allow_root: bool,
     pub approval: Approval,
+    pub secret_checks: std::collections::BTreeMap<String, String>,
 }
 
 fn read_toml<T: for<'de> Deserialize<'de> + Default>(path: &Path, required: bool) -> Result<T, String> {
@@ -685,6 +689,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         harness,
         allow_root: !p.forbid_root,
         approval,
+        secret_checks: bot.secret_checks,
     })
 }
 

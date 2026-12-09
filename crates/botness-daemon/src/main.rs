@@ -465,6 +465,16 @@ impl Daemon {
         Ok(slot.rt.lock().await.clone())
     }
 
+    /// 人が入れる秘密のうち、bot.toml の [secret_checks] に確かめ方のある名前を、Bot のコンテナで試す（休んでいれば起こす）。
+    /// 確かめ方が無ければ何もしない。止まっている Bot では試せないので断る
+    async fn check_secrets(self: &Arc<Self>, bot_id: &str, values: &[(String, String)]) -> Result<()> {
+        let cfg = config::load_bot(&self.home, Some(bot_id)).map_err(anyhow::Error::msg)?;
+        let Some((name, _)) = values.iter().find(|(n, _)| cfg.secret_checks.contains_key(n)) else { return Ok(()) };
+        let slot = self.slot(bot_id).with_context(|| format!("unknown bot `{bot_id}`"))?;
+        let rt = self.ensure_awake(&slot).await?.with_context(|| format!("{name} is checked in {bot_id}'s container before saving: start {bot_id} first"))?;
+        botness_core::tools::check_secrets(&cfg, &rt.runner, &self.home, values).await.map_err(anyhow::Error::msg)
+    }
+
     async fn stop(&self, slot: &Arc<Slot>) -> Result<()> {
         slot.cancel.lock().unwrap().cancel();
         let rt = slot.rt.lock().await.take();
@@ -1266,6 +1276,13 @@ impl Daemon {
                 delm::post_group_message(&self.store, self.engine.host.as_ref(), &request_id, &content, &|g| self.home.group_members(g))?;
             }
             TuiToDaemon::ResolveItem { item_id, decision } => {
+                // 秘密への返事は、確かめ方のある名前を保存する前に試す。通らなければ項目は開いたまま
+                if let botness_protocol::ItemDecision::Reply { message } = &decision {
+                    if let Some(item) = self.store.with(|db| db.item(&item_id))?.filter(|i| i.kind == "secret" && i.status == "open") {
+                        let values = botness_core::tools::secret_reply(&item.payload, message).map_err(anyhow::Error::msg)?;
+                        self.check_secrets(&item.bot_id, &values).await?;
+                    }
+                }
                 self.engine.resolve_item(&item_id, decision)?;
                 self.emit(self.snapshot());
             }
@@ -1322,14 +1339,16 @@ impl Daemon {
             TuiToDaemon::ListSecrets { bot_id } => {
                 known(&bot_id)?;
                 let names = self.home.secrets(&bot_id).into_iter().map(|(k, _)| k).collect();
-                let _ = tx.send(DaemonToTui::Secrets { bot_id, names });
+                let _ = tx.send(DaemonToTui::Secrets { bot_id, names, saved: None });
             }
             TuiToDaemon::SetSecret { bot_id, name, value } => {
                 known(&bot_id)?;
-                self.home.save_secret(&bot_id, name.trim(), value.trim())?;
-                eprintln!("botnessd: {bot_id}: the human set the secret {}", name.trim());
+                let (name, value) = (name.trim().to_string(), value.trim().to_string());
+                self.check_secrets(&bot_id, &[(name.clone(), value.clone())]).await?;
+                self.home.save_secret(&bot_id, &name, &value)?;
+                eprintln!("botnessd: {bot_id}: the human set the secret {name}");
                 let names = self.home.secrets(&bot_id).into_iter().map(|(k, _)| k).collect();
-                let _ = tx.send(DaemonToTui::Secrets { bot_id, names });
+                let _ = tx.send(DaemonToTui::Secrets { bot_id, names, saved: Some(name) });
             }
             TuiToDaemon::GetUsage { days, tz_offset_min } => {
                 let _ = tx.send(usage::report(&self.home, &self.store, days, tz_offset_min)?);

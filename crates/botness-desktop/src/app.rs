@@ -684,10 +684,12 @@ impl BotnessApp {
                         }
                     }
                 }
-                DaemonToTui::Secrets { bot_id, names } => {
+                DaemonToTui::Secrets { bot_id, names, saved } => {
                     if self.settings.as_ref() == Some(&bot_id) {
                         self.secret_names = names;
-                        if let Some(name) = self.secret_saving.take() {
+                        // 設定を開いたときの一覧の返事は saved が無い。保存の返事のときだけ値の欄を空にする
+                        if let Some(name) = saved.filter(|n| self.secret_saving.as_ref() == Some(n)) {
+                            self.secret_saving = None;
                             self.secret_value_input.update(cx, |s, cx| s.set_value("", window, cx));
                             self.model.set_status(tf("Saved {name} for {bot}", &[("name", &name), ("bot", &self.model.name_of(&bot_id))]));
                         }

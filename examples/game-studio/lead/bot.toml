@@ -4,3 +4,7 @@ harness = "acp:claude"
 docker_image = "node:22-bookworm"
 permission_mode = "auto"
 max_steps_per_wake = 80
+
+# 人が入れたトークンは、保存する前にコンテナで Claude Code を 1 回呼んで確かめる（取り違えた値は 401 の理由を返して入れない）
+[secret_checks]
+CLAUDE_CODE_OAUTH_TOKEN = "npx --no-update-notifier -y @anthropic-ai/claude-code -p ok"

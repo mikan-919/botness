@@ -526,8 +526,13 @@ pub enum DaemonToTui {
     ContextSuperseded { bot_id: String, target_seq: u64, by_seq: u64, reason: String },
     SharedContextAppended { entry_id: u64, author_bot: String, kind: String, content: String },
     BotConfig { bot_id: String, toml: String },
-    /// ListSecrets / SetSecret の結果。名前だけで、値は含めない
-    Secrets { bot_id: String, names: Vec<String> },
+    /// ListSecrets / SetSecret の結果。名前だけで、値は含めない。saved は SetSecret で保存した名前
+    Secrets {
+        bot_id: String,
+        names: Vec<String>,
+        #[serde(default)]
+        saved: Option<String>,
+    },
     GlobalConfig { toml: String },
     /// ワークスペースからの相対パス
     WorkspaceFiles { bot_id: String, paths: Vec<String> },

@@ -28,7 +28,7 @@ put "$here/lead" "$home/bots/lead" && lead_new=1 || lead_new=0
 put "$here/arcade" "$home/groups/arcade" || true
 
 if [ ! -s "$home/bots/lead/secrets.env" ] || ! grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' "$home/bots/lead/secrets.env"; then
-  echo "lead needs a Claude token: run \`claude setup-token\` and put CLAUDE_CODE_OAUTH_TOKEN=<token> in $home/bots/lead/secrets.env (mode 600)"
+  echo "lead needs a Claude token: run \`claude setup-token\`, then \`botness ctl secret lead CLAUDE_CODE_OAUTH_TOKEN\` and paste the token (it is checked in lead's container before saving)"
 fi
 if [ "$lead_new" -eq 1 ] && command -v botness >/dev/null; then
   botness ctl reload lead >/dev/null 2>&1 && echo "registered lead" || echo "could not register lead (is botnessd running?)"

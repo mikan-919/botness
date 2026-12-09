@@ -1303,6 +1303,35 @@ pub fn secret_item(args: &Value) -> Result<(String, Value), String> {
     Ok((title, json!({"tool_name": "request_secret", "name": names, "reason": args["reason"], "url": args["url"], "fields": fields})))
 }
 
+/// 秘密の項目への返事を、入れる値（名前と値）にする。fields の無い古い項目は name の 1 欄として読む
+pub fn secret_reply(payload: &Value, message: &str) -> Result<Vec<(String, String)>, String> {
+    let fields = match payload["fields"].as_array() {
+        Some(f) => f.clone(),
+        None => secret_fields(payload)?,
+    };
+    secret_values(&fields, message)
+}
+
+/// 確かめ方（bot.toml の [secret_checks]）のある名前を、保存する前にコンテナ内で試す。今の秘密に入れる値を重ねて環境変数にし、
+/// コマンドが 0 で終わらなければ、保存しない理由（終了コードと出力。値は伏せる）を返す
+pub async fn check_secrets(cfg: &BotConfig, runner: &crate::runner::RunnerClient, home: &Home, values: &[(String, String)]) -> Result<(), String> {
+    let mut env: Vec<(String, String)> = home.secrets(&cfg.bot_id).into_iter().filter(|(k, _)| !values.iter().any(|(n, _)| n == k)).collect();
+    env.extend(values.iter().cloned());
+    for (name, _) in values {
+        let Some(cmd) = cfg.secret_checks.get(name) else { continue };
+        let r = runner
+            .exec(next_id(), cmd, Some(&home.focus(&cfg.bot_id)), DEFAULT_TIMEOUT_MS, false, env.clone(), |_, _| {}, &CancellationToken::new())
+            .await
+            .map_err(|e| format!("{name} was not saved: `{cmd}` could not run: {e:#}"))?;
+        if r.exit_code != Some(0) {
+            let how = if r.timed_out { "timed out".to_string() } else { format!("exited with {}", r.exit_code.map_or("none".into(), |c| c.to_string())) };
+            let out = redact(format!("{}\n{}", r.stdout.trim(), r.stderr.trim()).trim(), &env);
+            return Err(format!("{name} was not saved: `{cmd}` {how}: {}", clip(&out, 600, 200)));
+        }
+    }
+    Ok(())
+}
+
 /// 人の返事を欄ごとの値にする。1 欄なら返事がそのまま値、2 欄以上なら {"NAME": "値"} の JSON。どれかが空なら受け取らない
 pub fn secret_values(fields: &[Value], message: &str) -> Result<Vec<(String, String)>, String> {
     let names: Vec<&str> = fields.iter().filter_map(|f| f["name"].as_str()).collect();
