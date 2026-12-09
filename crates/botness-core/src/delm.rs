@@ -266,15 +266,24 @@ pub fn finish_task(store: &Store, host: &dyn Host, bot_id: &str, task_id: &str, 
 
 /// 判断待ちのカードに添える画像。人の承認の段は前の段（たどれるだけ上流を近い順に）、成果物はその仕事のタスクの、
 /// 受け渡し場所（/artifacts/<task_id>/）にある画像。見出しはタスクの scope（screen.png 以外はファイル名も）。
-/// 画面が重くならないよう 12 枚・合わせて 12 MB まで
+/// 成果物に Bot が添えた画像（submit_deliverable の images）は、見出し無しで先に出す。
+/// 画面が重くならないよう 12 枚・合わせて 12 MB まで。シンボリックリンクで /workspace・/shared・/artifacts の外を指すものは読まない
 pub fn item_images(home: &crate::config::Home, tasks: &[SharedTask], item: &crate::store::Item) -> Vec<botness_protocol::ItemImage> {
     use base64::Engine as _;
-    let Some(start) = item.shared_task_id.as_deref() else { return vec![] };
     let deps = |id: &str| tasks.iter().find(|t| t.task_id == id).map(|t| t.depends_on.clone()).unwrap_or_default();
+    // (見出し, ファイル名, ホストの側のパス)
+    let mut files: Vec<(String, String, std::path::PathBuf)> = vec![];
     let mut order: Vec<String> = vec![];
-    match item.kind.as_str() {
-        "deliverable" => order.push(start.to_string()),
-        "gate" => {
+    match (item.kind.as_str(), item.shared_task_id.as_deref()) {
+        ("deliverable", task) => {
+            for p in item.payload["images"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+                if let Some(f) = home.container_to_host(&item.bot_id, p) {
+                    files.push((String::new(), p.to_string(), f));
+                }
+            }
+            order.extend(task.map(String::from));
+        }
+        ("gate", Some(start)) => {
             let mut queue: std::collections::VecDeque<String> = deps(start).into();
             while let Some(id) = queue.pop_front() {
                 if !order.contains(&id) {
@@ -285,22 +294,30 @@ pub fn item_images(home: &crate::config::Home, tasks: &[SharedTask], item: &crat
         }
         _ => {}
     }
-    let (mut out, mut total) = (vec![], 0usize);
     for id in &order {
         let scope = tasks.iter().find(|t| &t.task_id == id).map_or(id.as_str(), |t| t.scope.as_str());
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(home.artifacts().join(id)).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        files.sort();
-        for f in files {
+        let mut paths: Vec<std::path::PathBuf> = std::fs::read_dir(home.artifacts().join(id)).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for f in paths {
             let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let Some(mime) = crate::tools::image_mime(&name) else { continue };
-            let Ok(bytes) = std::fs::read(&f) else { continue };
-            if bytes.len() as u64 > crate::tools::MAX_IMAGE_BYTES || out.len() >= 12 || total + bytes.len() > 12_000_000 {
-                continue;
-            }
-            total += bytes.len();
             let caption = if name == "screen.png" { scope.to_string() } else { format!("{scope} · {name}") };
-            out.push(botness_protocol::ItemImage { caption, mime: mime.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) });
+            files.push((caption, name, f));
         }
+    }
+    let roots = [home.workspace(&item.bot_id), home.shared(), home.artifacts()].map(|r| r.canonicalize().unwrap_or(r));
+    let (mut out, mut total) = (vec![], 0usize);
+    for (caption, name, f) in files {
+        let Some(mime) = crate::tools::image_mime(&name) else { continue };
+        let Ok(real) = f.canonicalize() else { continue };
+        if !roots.iter().any(|r| real.starts_with(r)) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&real) else { continue };
+        if bytes.len() as u64 > crate::tools::MAX_IMAGE_BYTES || out.len() >= 12 || total + bytes.len() > 12_000_000 {
+            continue;
+        }
+        total += bytes.len();
+        out.push(botness_protocol::ItemImage { caption, mime: mime.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) });
     }
     out
 }
@@ -339,7 +356,7 @@ mod tests {
             blocks_bot: false,
             kind: kind.into(),
             title: String::new(),
-            payload: json!({}),
+            payload: json!({"images": ["/workspace/shot.png", "/shared/logo.webp", "/workspace/gone.png", "/workspace/out.png", "/etc/x.png"]}),
             status: "open".into(),
             response: None,
             created_at: 0,
@@ -348,7 +365,20 @@ mod tests {
         assert_eq!(captions(item("gate", Some("g"))), ["game: one", "game: two · chart.jpg", "game: two"]);
         assert_eq!(captions(item("deliverable", Some("w2"))), ["game: two · chart.jpg", "game: two"]);
         assert!(captions(item("ask", Some("g"))).is_empty() && captions(item("gate", None)).is_empty());
-        let one = &item_images(&home, &tasks, &item("deliverable", Some("w1")))[0];
+        // 人が直接頼んだ仕事の成果物は、Bot が添えた画像だけ（無いファイルと、外を指すシンボリックリンクは出さない）
+        std::fs::create_dir_all(home.workspace("lead")).unwrap();
+        std::fs::create_dir_all(home.shared()).unwrap();
+        std::fs::write(home.workspace("lead").join("shot.png"), "s").unwrap();
+        std::fs::write(home.shared().join("logo.webp"), "l").unwrap();
+        std::fs::write(dir.join("secret.png"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("secret.png"), home.workspace("lead").join("out.png")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("secret.png"), home.artifacts().join("w1").join("leak.png")).unwrap();
+        let mine = item_images(&home, &tasks, &item("deliverable", None));
+        assert_eq!(mine.iter().map(|x| (x.caption.as_str(), x.mime.as_str())).collect::<Vec<_>>(), [("", "image/png"), ("", "image/webp")]);
+        assert_eq!(captions(item("deliverable", Some("w1"))), ["", "", "game: one"]);
+        let one = item_images(&home, &tasks, &item("deliverable", Some("w1"))).pop().unwrap();
         assert_eq!((one.mime.as_str(), one.data.as_str()), ("image/png", "dzE="));
         std::fs::remove_dir_all(&dir).unwrap();
     }

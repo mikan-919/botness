@@ -394,7 +394,7 @@ pub struct SharedTaskDetail {
 /// 判断待ちのカードに添える画像
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ItemImage {
-    /// どの仕事の画像か（タスクの scope。screen.png 以外はファイル名も）
+    /// どの仕事の画像か（タスクの scope。screen.png 以外はファイル名も）。Bot が成果物に添えた画像は空
     pub caption: String,
     pub mime: String,
     /// base64
@@ -445,7 +445,7 @@ pub enum TuiToDaemon {
     /// 共有タスク 1 つの中身を SharedTaskDetail で返す
     GetSharedTask { task_id: String },
     /// 判断待ちの項目に添える画像を ItemImages で返す。人の承認の段は前の段（たどれるだけ上流）の、
-    /// 成果物はその仕事のタスクの、受け渡し場所（/artifacts/<task_id>/）にある画像
+    /// 成果物はその仕事のタスクの、受け渡し場所（/artifacts/<task_id>/）にある画像。成果物に Bot が添えた画像（submit_deliverable の images）も
     GetItemImages { item_id: String },
     /// 失敗した shared task を未着手に戻し、最初からやり直させる（失敗の知らせが開いていれば、それも閉じる）
     RetrySharedTask { task_id: String },

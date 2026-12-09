@@ -603,7 +603,7 @@ impl BotnessApp {
         }
         actions = actions.child(button(k("dismiss"), t("Dismiss"), Kind::Quiet).on_click(decide(ItemDecision::Dismiss)));
 
-        // 承認の段と成果物には、前の仕事の受け渡し場所にある画像（browse の最後の画面など）を並べる。
+        // 承認の段と成果物には、前の仕事の受け渡し場所にある画像（browse の最後の画面など）と、Bot が成果物に添えた画像を並べる。
         // 入力欄の上では小さく、判断待ちのページ（in_panel）では大きく出す。枠の大きさを決めておき、画像は縦横比を保って収める
         let (tw, th) = if in_panel { (336., 224.) } else { (180., 120.) };
         let thumbs: Vec<AnyElement> = self
@@ -618,7 +618,7 @@ impl BotnessApp {
                     .gap_1()
                     .w(px(tw))
                     .child(img(image).w(px(tw)).h(px(th)).rounded(px(6.)).border_1().border_color(c(pal::LINE)))
-                    .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(caption))
+                    .when(!caption.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(caption)))
                     .into_any_element()
             })
             .collect();

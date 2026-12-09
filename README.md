@@ -161,7 +161,7 @@ botness run --headless --ephemeral --bench-jsonl tasks.jsonl \
 
 ## Documentation
 
-- **[Full Japanese Guide (`README.ja.md`)](README.ja.md)** — complete reference for configuration, `[policy]`, routines, webhooks (GitHub / Slack / Linear), MCP, `code_agent`, `preview_port`, `browse` (open a page in a headless Chromium inside the container and report errors, visible text and what each key press changed; during a shared task the last screen is kept in its artifacts, and approval cards show the images of the tasks before them), `botness share`, and Windows cross-builds.
+- **[Full Japanese Guide (`README.ja.md`)](README.ja.md)** — complete reference for configuration, `[policy]`, routines, webhooks (GitHub / Slack / Linear), MCP, `code_agent`, `preview_port`, `browse` (open a page in a headless Chromium inside the container and report errors, visible text and what each key press changed; during a shared task the last screen is kept in its artifacts, and approval cards show the images of the tasks before them; outside shared tasks a bot passes the screenshot to `submit_deliverable` `images` to show it on the deliverable card), `botness share`, and Windows cross-builds.
 - **[Design Specification (`docs/design-spec-v4.md`)](docs/design-spec-v4.md)** — architecture, security model, context engine, and durability invariants.
 
 ## License

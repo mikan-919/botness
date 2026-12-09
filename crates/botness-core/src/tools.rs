@@ -154,8 +154,8 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "submit_deliverable" => def(
             "submit_deliverable",
-            "Hand a finished result to the human for review (branch name, diff, artifact path). Does not merge anything.",
-            obj(json!({"title": s, "branch": s, "diff": s, "artifact_path": s, "summary": s}), &["title", "summary"]),
+            "Hand a finished result to the human for review (branch name, diff, artifact path). Does not merge anything. images: up to 12 png, jpg, gif or webp files under /workspace or /shared (such as the screenshot browse saved) shown to the human on the card, so they can see the result without opening it.",
+            obj(json!({"title": s, "branch": s, "diff": s, "artifact_path": s, "summary": s, "images": {"type": "array", "items": s}}), &["title", "summary"]),
         ),
         "web_search" => def(
             "web_search",
@@ -190,7 +190,7 @@ fn builtin(name: &str) -> Option<ToolDef> {
         ),
         "browse" => def(
             "browse",
-            "Open a web page in a headless Chromium inside your container and report what a person would see: the title, errors (uncaught exceptions, console errors, files that failed to load), the visible text, and what changed after each key you press. Use it to check that a page or game you built really loads and responds, not only that its code parses. url: a file path (/shared/arcade/snake/index.html) or an http(s) URL (a server in your container is http://localhost:PORT). keys: keys to press in order, each held 150 ms (ArrowLeft, Space, Enter, KeyR, or one character such as r). wait_ms: how long the page gets to react after each key (default 300). The last screen is saved as a PNG that view_image can show you; while you work on a shared task it is also kept as /artifacts/<task_id>/screen.png, which the human sees when approving. The first call in a container installs the browser (about a minute).",
+            "Open a web page in a headless Chromium inside your container and report what a person would see: the title, errors (uncaught exceptions, console errors, files that failed to load), the visible text, and what changed after each key you press. Use it to check that a page or game you built really loads and responds, not only that its code parses. url: a file path (/shared/arcade/snake/index.html) or an http(s) URL (a server in your container is http://localhost:PORT). keys: keys to press in order, each held 150 ms (ArrowLeft, Space, Enter, KeyR, or one character such as r). wait_ms: how long the page gets to react after each key (default 300). The last screen is saved as a PNG that view_image can show you; while you work on a shared task it is also kept as /artifacts/<task_id>/screen.png, which the human sees when approving. Otherwise pass it in submit_deliverable images to show it to the human. The first call in a container installs the browser (about a minute).",
             obj(json!({"url": s, "keys": {"type": "array", "items": {"type": "string"}}, "wait_ms": i}), &["url"]),
         ),
         "code_agent" => def(
@@ -834,9 +834,22 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
         }
         "submit_deliverable" => {
             let task = ctx.bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
-            let item = ctx
-                .store
-                .with(|db| db.create_item(bot_id, "deliverable", false, str_arg(a, "title")?, a, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref()))?;
+            // 添える画像は、読めることを今確かめ、/workspace・/shared からの絶対パスで残す（カードを出すときに読む）
+            let mut payload = a.clone();
+            if let Some(images) = a["images"].as_array() {
+                anyhow::ensure!(images.len() <= 12, "attach at most 12 images");
+                let paths = images
+                    .iter()
+                    .map(|p| {
+                        let p = norm_path(&ctx.base(), p.as_str().unwrap_or_default());
+                        read_image(ctx.home, bot_id, &p).map(|_| p)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                payload["images"] = json!(paths);
+            }
+            let item = ctx.store.with(|db| {
+                db.create_item(bot_id, "deliverable", false, str_arg(a, "title")?, &payload, Some(ctx.entry_seq), Some(ctx.call_id), task.as_deref())
+            })?;
             ctx.host.event(DaemonToTui::ItemCreated { item: item.summary() });
             Ok(ToolOutput::text(format!("submitted as {} for human review", item.item_id)))
         }

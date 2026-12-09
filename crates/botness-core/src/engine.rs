@@ -1499,6 +1499,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 成果物に添える画像は、今の作業場所からのパスを絶対パスにして残す。読めないものが 1 つでもあれば出さずに理由を返す
+    #[tokio::test]
+    async fn submit_deliverable_keeps_the_images_it_can_read() {
+        let call = |id: &str, images: Value| sse_response("", &[(id, "submit_deliverable", json!({"title": "game", "summary": "made it", "images": images}))]);
+        let (dir, engine, rt, _) = make_fixture(vec![call("c1", json!(["shot.png", "missing.png"])), call("c2", json!(["shot.png", "/shared/logo.png"])), sse_response("sent", &[])], None).await;
+        let home = Home::new(&dir);
+        std::fs::create_dir_all(home.workspace("alice")).unwrap();
+        std::fs::create_dir_all(home.shared()).unwrap();
+        std::fs::write(home.workspace("alice").join("shot.png"), "s").unwrap();
+        std::fs::write(home.shared().join("logo.png"), "l").unwrap();
+        engine.ingest("alice", "req-1", "user", "make a game").unwrap();
+        let end = engine.wake(&rt, Mode::Normal, OnWait::Block, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end, WakeEnd::Done("sent".into()));
+        let entries = engine.store.with(|db| db.entries("alice")).unwrap();
+        let outs: Vec<&str> = entries.iter().filter(|e| e.role == "tool_result").map(|e| e.payload["content"].as_str().unwrap_or("")).collect();
+        assert!(outs[0].contains("/workspace/missing.png") && outs[1].starts_with("submitted as"), "{outs:?}");
+        let items = engine.store.with(|db| db.open_items(Some("alice"))).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].payload["images"], json!(["/workspace/shot.png", "/shared/logo.png"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn fs_write_supersedes_previous_fs_read() {
         let r1 = sse_response("", &[("c1", "fs_read", json!({"path": "calc.py"}))]);
