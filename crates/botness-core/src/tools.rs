@@ -19,6 +19,10 @@ pub const ECHO_LINES: usize = 200;
 const OUTPUT_CAP: usize = 32 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const BACKGROUND_TIMEOUT_MS: u64 = 3_600_000;
+/// browse が使う Playwright の版。Bot の $HOME（ワークスペースの中）に入れるので、コンテナを作り直しても残る
+const PLAYWRIGHT: &str = "1.65.1";
+const BROWSE_DIR: &str = "/workspace/.botness-home/.botness-browse";
+const BROWSE_JS: &str = include_str!("browse.js");
 
 /// 使えるツールの組
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,6 +188,11 @@ fn builtin(name: &str) -> Option<ToolDef> {
             "Let the human open a server you run in your container (a dev server, a report site) in their own browser: botness relays a free port on the human's machine (127.0.0.1) to `port` in your container and returns the URL to give them. Start the server first and make it listen on 0.0.0.0, not only 127.0.0.1.",
             obj(json!({"port": i}), &["port"]),
         ),
+        "browse" => def(
+            "browse",
+            "Open a web page in a headless Chromium inside your container and report what a person would see: the title, errors (uncaught exceptions, console errors, files that failed to load), the visible text, and what changed after each key you press. Use it to check that a page or game you built really loads and responds, not only that its code parses. url: a file path (/shared/arcade/snake/index.html) or an http(s) URL (a server in your container is http://localhost:PORT). keys: keys to press in order, each held 150 ms (ArrowLeft, Space, Enter, KeyR, or one character such as r). wait_ms: how long the page gets to react after each key (default 300). The last screen is saved as a PNG that view_image can show you. The first call in a container installs the browser (about a minute).",
+            obj(json!({"url": s, "keys": {"type": "array", "items": {"type": "string"}}, "wait_ms": i}), &["url"]),
+        ),
         "code_agent" => def(
             "code_agent",
             "Hand a coding task to a coding agent CLI in your container, using the human's own subscription: agent claude (Claude Code, `claude -p`) or codex (Codex, `codex exec`). The CLI must be installed in the container and logged in once by the human from the app's terminal (`claude` then /login, or `codex login --device-auth`); its login stays in your home. It runs with full permissions inside the container. worktree (a git repository path) runs it in its own git worktree on a new branch, as for subagent. Returns the agent's final output; long output is cut.",
@@ -252,6 +261,7 @@ pub fn tool_names(mode: ToolMode) -> &'static [&'static str] {
             "subagent",
             "code_agent",
             "preview_port",
+            "browse",
             "mention",
             "publish_fact",
             "publish_correction",
@@ -869,6 +879,46 @@ async fn run(ctx: &ToolCtx<'_>, name: &str, a: &Value) -> Result<ToolOutput> {
             let port = a["port"].as_u64().filter(|p| (1..=65535).contains(p)).ok_or_else(|| anyhow!("port must be 1 to 65535"))? as u16;
             let host = preview_port(ctx.home, &ctx.bot.cfg, port).await?;
             Ok(ToolOutput::text(format!("The human can open http://127.0.0.1:{host}/ (relayed to port {port} in your container) on the machine where botnessd runs. Give them this URL.")))
+        }
+        "browse" => {
+            let base = ctx.base();
+            let url = str_arg(a, "url")?;
+            let url = if url.contains("://") { url.to_string() } else { format!("file://{}", norm_path(&base, url)) };
+            let keys: Vec<&str> = a["keys"].as_array().map(|k| k.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            anyhow::ensure!(keys.len() <= 40, "press at most 40 keys per call");
+            let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+            let args = json!({"url": url, "keys": keys, "wait_ms": a["wait_ms"].as_u64().unwrap_or(300).min(10_000), "shot": format!("/workspace/.browse/{millis}.png")});
+            let env: Vec<(String, String)> =
+                [("BOTNESS_BROWSE_DIR", BROWSE_DIR.to_string()), ("BOTNESS_BROWSE_ARGS", args.to_string()), ("BOTNESS_BROWSE_JS", BROWSE_JS.to_string())].map(|(k, v)| (k.to_string(), v)).into();
+            let open = || ctx.bot.runner.exec(next_id(), "mkdir -p /workspace/.browse && node -e \"$BOTNESS_BROWSE_JS\"", Some(&base), DEFAULT_TIMEOUT_MS, false, env.clone(), |_, _| {}, ctx.cancel);
+            // 5 はブラウザが無いか起動できない。Playwright と Chromium を Bot の利用者で入れ、まだ起動できなければ足りないライブラリを root で入れる
+            let pw = "\"$BOTNESS_BROWSE_DIR/node_modules/.bin/playwright\"";
+            let steps = [
+                (format!("npm i --prefix \"$BOTNESS_BROWSE_DIR\" --no-audit --no-fund --no-update-notifier --loglevel=error playwright@{PLAYWRIGHT} && {pw} install --only-shell chromium"), false),
+                (format!("{pw} install-deps chromium"), true),
+            ];
+            let mut r = open().await?;
+            let mut installed = false;
+            for (cmd, root) in steps {
+                if r.exit_code != Some(5) {
+                    break;
+                }
+                anyhow::ensure!(!root || ctx.bot.cfg.allow_root, "Chromium needs system libraries that only root can install, and root is forbidden by [policy] forbid_root in config.toml");
+                let i = ctx.bot.runner.exec_as(next_id(), &cmd, None, 600_000, false, root, env.clone(), |_, _| {}, ctx.cancel).await?;
+                anyhow::ensure!(i.exit_code == Some(0), "could not install the browser: `{cmd}` exited with {:?}\n{}", i.exit_code, clip(format!("{}\n{}", i.stdout, i.stderr).trim(), 1000, 2000));
+                installed = true;
+                r = open().await?;
+            }
+            match r.exit_code {
+                Some(0) => Ok(ToolOutput {
+                    content: redact(&format!("{}{}", if installed { "(installed Chromium in this container for browse)\n" } else { "" }, r.stdout.trim()), &ctx.home.secrets(bot_id)),
+                    resource_key: Some(ResourceKey::EphemeralCmd { tag: "browse".into() }),
+                    ttl_turns: Some(DEFAULT_TTL_TURNS),
+                    ..Default::default()
+                }),
+                Some(127) => bail!("browse needs node in the container: use a node image such as node:22-bookworm, or install nodejs with bash root"),
+                c => bail!("browse failed (exit {c:?}): {}", clip(r.stderr.trim(), 1000, 2000)),
+            }
         }
         "code_agent" => {
             let prompt = str_arg(a, "prompt")?;

@@ -1244,12 +1244,15 @@ mod tests {
                 let (r, w) = stream.into_split();
                 let w = Arc::new(tokio::sync::Mutex::new(w));
                 let inflight = Arc::new(AtomicUsize::new(0));
+                // browse のブラウザ: install-deps を root で走らせるまでは無い
+                let browser = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let mut lines = BufReader::new(r).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let Ok(msg) = serde_json::from_str::<HostToRunner>(&line) else { continue };
                     let w = w.clone();
                     let inflight = inflight.clone();
                     let max_inflight = max_inflight.clone();
+                    let browser = browser.clone();
                     tokio::spawn(async move {
                         let reply = match msg {
                             HostToRunner::Ping { id } => RunnerToHost::Pong { id, active_execs: vec![], completed_execs: vec![] },
@@ -1277,6 +1280,24 @@ mod tests {
                                 out.push(b'\n');
                                 let _ = w.lock().await.write_all(&out).await;
                                 RunnerToHost::ExecExit { id, exit_code: Some(1), timed_out: false }
+                            }
+                            // browse: ブラウザが無ければ 5 で終える。あれば受け取った引数を報告として返す
+                            HostToRunner::ExecStart { id, cmd, env, root, .. } if cmd.contains("playwright") || cmd.contains("BOTNESS_BROWSE_JS") => {
+                                let code = if cmd.contains("install-deps") {
+                                    browser.store(root, Ordering::SeqCst);
+                                    if root { 0 } else { 1 }
+                                } else if cmd.contains("npm i") {
+                                    0
+                                } else if !browser.load(Ordering::SeqCst) {
+                                    5
+                                } else {
+                                    let args = env.iter().find(|(k, _)| k == "BOTNESS_BROWSE_ARGS").map(|(_, v)| v.clone()).unwrap_or_default();
+                                    let mut out = serde_json::to_vec(&RunnerToHost::ExecOutput { id, stream: botness_protocol::StreamKind::Stdout, chunk: format!("title: ok {args}") }).unwrap();
+                                    out.push(b'\n');
+                                    let _ = w.lock().await.write_all(&out).await;
+                                    0
+                                };
+                                RunnerToHost::ExecExit { id, exit_code: Some(code), timed_out: false }
                             }
                             HostToRunner::ExecStart { id, .. } => RunnerToHost::ExecExit { id, exit_code: Some(0), timed_out: false },
                             HostToRunner::ExecCancel { id } | HostToRunner::ExecFetch { id } => {
@@ -1460,6 +1481,21 @@ mod tests {
         let err = tools::check_secrets(&rt.cfg, &rt.runner, &engine.home, &bad).await.unwrap_err();
         assert!(err.starts_with("BAD_TOKEN was not saved: `check-fail` exited with 1: 401 with"), "{err}");
         assert!(err.contains("[secret BAD_TOKEN]") && err.contains("[secret OTHER]") && !err.contains("wrong-5678"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// browse はブラウザが起動できなければ（5）、Bot の利用者で入れ、まだなら root でライブラリを入れてからやり直す。2 回目は入れない
+    #[tokio::test]
+    async fn browse_installs_the_browser_once() {
+        let call = |id: &str| sse_response("", &[(id, "browse", json!({"url": "game/index.html", "keys": ["ArrowLeft"]}))]);
+        let (dir, engine, rt, _) = make_fixture(vec![call("c1"), call("c2"), sse_response("checked", &[])], None).await;
+        engine.ingest("alice", "req-1", "user", "check the game").unwrap();
+        let end = engine.wake(&rt, Mode::Normal, OnWait::Block, &CancellationToken::new()).await.unwrap();
+        assert_eq!(end, WakeEnd::Done("checked".into()));
+        let entries = engine.store.with(|db| db.entries("alice")).unwrap();
+        let outs: Vec<&str> = entries.iter().filter(|e| e.role == "tool_result").map(|e| e.payload["content"].as_str().unwrap_or("")).collect();
+        assert!(outs[0].starts_with("(installed Chromium") && outs[0].contains(r#""url":"file:///workspace/game/index.html""#) && outs[0].contains("ArrowLeft"), "{}", outs[0]);
+        assert!(outs[1].starts_with("title: ok"), "{}", outs[1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

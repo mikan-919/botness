@@ -26,7 +26,7 @@ impl BotnessApp {
         let pending = result.is_none();
         let running = pending && !waiting;
         // 動詞は薄く、対象（コマンドやパス）は等幅で本文の色。行に乗せると対象だけ明るくなる
-        let code = matches!(name.as_str(), "bash" | "fs_read" | "fs_write" | "fs_edit" | "view_image" | "apply" | "expand");
+        let code = matches!(name.as_str(), "bash" | "fs_read" | "fs_write" | "fs_edit" | "view_image" | "browse" | "apply" | "expand");
         let verb_color = if err { c(pal::ROSE) } else { c(pal::FAINT) };
         let verb = |s: String| div().flex_none().text_color(verb_color).child(s).into_any_element();
         let what_el = |w: String| div().min_w_0().truncate().when(code, |d| d.font_family(mono.clone()).text_size(px(13.))).child(w).into_any_element();

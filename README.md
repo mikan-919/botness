@@ -161,7 +161,7 @@ botness run --headless --ephemeral --bench-jsonl tasks.jsonl \
 
 ## Documentation
 
-- **[Full Japanese Guide (`README.ja.md`)](README.ja.md)** — complete reference for configuration, `[policy]`, routines, webhooks (GitHub / Slack / Linear), MCP, `code_agent`, `preview_port`, `botness share`, and Windows cross-builds.
+- **[Full Japanese Guide (`README.ja.md`)](README.ja.md)** — complete reference for configuration, `[policy]`, routines, webhooks (GitHub / Slack / Linear), MCP, `code_agent`, `preview_port`, `browse` (open a page in a headless Chromium inside the container and report errors, visible text and what each key press changed), `botness share`, and Windows cross-builds.
 - **[Design Specification (`docs/design-spec-v4.md`)](docs/design-spec-v4.md)** — architecture, security model, context engine, and durability invariants.
 
 ## License

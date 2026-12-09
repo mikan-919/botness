@@ -335,6 +335,8 @@ const JA: &[(&str, &str)] = &[
     ("Open the page", "ページを開く"),
     ("Looking at an image", "画像を見ています"),
     ("Viewed image", "画像を見た"),
+    ("Opening in a browser", "ブラウザで開いています"),
+    ("Opened in a browser", "ブラウザで開いた"),
     ("Edit settings", "Bot の設定"),
     ("Type a command or a bot name", "コマンドか Bot の名前"),
     ("Find in conversation", "会話の中を探す"),

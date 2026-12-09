@@ -248,6 +248,7 @@ pub(super) fn tool_icon(name: &str) -> Icon {
         "ask_user" | "suggest" => IconName::Inbox.into(),
         "publish_fact" | "publish_correction" => IconName::Globe.into(),
         "submit_deliverable" => IconName::Star.into(),
+        "browse" => IconName::Eye.into(),
         _ => Ico::Wrench.into(),
     }
 }
@@ -434,6 +435,7 @@ pub(super) fn active_verb(name: &str) -> String {
         "bash" => t("Running").into(),
         "fs_read" => t("Reading").into(),
         "view_image" => t("Looking at an image").into(),
+        "browse" => t("Opening in a browser").into(),
         "fs_edit" => t("Editing").into(),
         "fs_write" => t("Writing").into(),
         "subagent" => t("Waiting for a subagent").into(),
@@ -448,6 +450,7 @@ pub(super) fn call_verb(name: &str) -> String {
         "bash" => t("Ran"),
         "fs_read" => t("Read"),
         "view_image" => t("Viewed image"),
+        "browse" => t("Opened in a browser"),
         "fs_edit" => t("Edited"),
         "fs_write" => t("Wrote"),
         "load_skill" => t("Loaded skill"),
@@ -477,7 +480,7 @@ pub(super) fn key_arg(args: &Value) -> String {
     if let (Some(from), Some(to)) = (args["from_turn"].as_u64(), args["to_turn"].as_u64()) {
         return format!("{from}–{to}");
     }
-    for k in ["path", "cmd", "name", "query", "objective", "prompt", "task_id", "target_bot", "title", "content", "summary"] {
+    for k in ["path", "cmd", "name", "query", "objective", "prompt", "task_id", "target_bot", "title", "content", "summary", "url"] {
         if let Some(v) = args[k].as_str() {
             return short(v, 140);
         }
