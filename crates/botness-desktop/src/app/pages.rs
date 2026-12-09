@@ -282,7 +282,8 @@ impl BotnessApp {
             .bg(c(pal::SIDEBAR))
             .border_r_1()
             .border_color(c(pal::LINE))
-            // 名前と、つないでいる botnessd の場所（同じ行の右に薄く）。高さは右の列の見出しの帯（52px）にそろえる
+            // 名前と、つないでいる環境（同じ行の右に薄く。押すと設定の環境のタブ）。高さは右の列の見出しの帯（52px）にそろえる。
+            // Windows ではこの行もウィンドウをつかむ場所なので、環境の名前は occlude で押せるようにする
             .child(
                 h_flex()
                     .h(px(SIDE_TOP))
@@ -292,9 +293,20 @@ impl BotnessApp {
                     .gap_2()
                     .items_center()
                     .child(div().flex_none().text_base().font_weight(FontWeight::SEMIBOLD).child("botness"))
-                    .when_some(self.model.daemon_host.clone().filter(|_| connected), |d, host| {
-                        d.child(div().flex_1().min_w_0().text_right().truncate().text_xs().text_color(c(pal::FAINT)).child(host))
-                    }),
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("env-label")
+                            .occlude()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(c(pal::FAINT))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(pal::TEXT)))
+                            .child(self.active_env_label())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_app_settings(Some(3), cx))),
+                    ),
             )
             .when_some(conn, |d, msg| d.child(div().pl(px(8. + ROW_PAD)).pr_4().text_xs().text_color(c(pal::ROSE)).child(msg)))
             // 全 Bot にまたがるページ: 出来事（未読の数）、判断待ち（待っている数）、共有タスク（終わっていない数）
@@ -669,8 +681,12 @@ impl BotnessApp {
                     .border_color(c(pal::LINE))
                     .child(tab("tab-bots", t("Bots"), 0))
                     .child(tab("tab-config", "config.toml", 1))
-                    .child(tab("tab-diag", t("Diagnostics"), 2)),
+                    .child(tab("tab-diag", t("Diagnostics"), 2))
+                    .child(tab("tab-envs", t("Environments"), 3)),
             );
+        if self.app_tab == 3 {
+            return v_flex().size_full().child(head).child(div().flex_1().min_h_0().child(div().child(self.render_envs_tab(cx)).overflow_y_scrollbar())).into_any_element();
+        }
         if self.app_tab == 1 {
             let mono = cx.theme().mono_font_family.clone();
             return v_flex()

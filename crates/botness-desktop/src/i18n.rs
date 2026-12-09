@@ -195,6 +195,23 @@ const JA: &[(&str, &str)] = &[
     ("local", "ローカル"),
     ("paired with the daemon through {relay}", "{relay} 経由で daemon とペアリングしました"),
     ("pairing failed: {error}", "ペアリングに失敗しました: {error}"),
+    // つなぐ先（環境）
+    ("Environments", "環境"),
+    ("This PC", "この PC"),
+    ("Connected", "接続中"),
+    ("Connecting…", "接続しています…"),
+    ("Can't connect: {reason}", "接続できません: {reason}"),
+    ("Add an environment", "環境を足す"),
+    ("Address", "接続先"),
+    ("Token", "トークン"),
+    ("Pairing…", "ペアリングしています…"),
+    ("Add and connect", "足してつなぐ"),
+    ("Blank: the daemon's machine name", "空ならつないだ daemon のマシン名"),
+    ("Pairing link or host:port", "ペアリングのリンクか host:port"),
+    ("daemon.token, for host:port", "host:port のときの daemon.token"),
+    ("Paste a pairing link, or enter host:port and its daemon.token", "ペアリングのリンクか、host:port とその daemon.token を入れてください"),
+    ("Could not read the environments: {error}", "環境の一覧を読めません: {error}"),
+    ("Could not save the environments: {error}", "環境の一覧を保存できません: {error}"),
     ("paired a new device: {name}", "新しい端末とペアリングしました: {name}"),
     ("botnessd reported an error: {message}", "botnessd のエラー: {message}"),
     // WSL への導入（local.rs）
@@ -564,6 +581,7 @@ mod tests {
     fn every_string_has_a_japanese_translation_with_the_same_holes() {
         let srcs = [
             include_str!("app.rs"),
+            include_str!("app/environments.rs"),
             include_str!("app/helpers.rs"),
             include_str!("app/overlays.rs"),
             include_str!("app/pages.rs"),

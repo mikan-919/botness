@@ -91,7 +91,7 @@ fn main() {
     // ponytail: すでに開いているアプリがあっても、リンクからはもう 1 つ起動する。1 つにまとめるのは、困ったら足す
     let pair_link = std::env::args().skip(1).find(|a| a.starts_with("botness://pair"));
     let (distro_tx, distro_rx) = std::sync::mpsc::channel();
-    let (cmd, events) = bridge::start(pair_link, distro_rx);
+    let (cmd, ctl, events) = bridge::start(pair_link, distro_rx);
     Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
             log::warn!("could not load the bundled fonts: {e:#}");
@@ -116,7 +116,7 @@ fn main() {
         };
         let mut events = Some(events);
         cx.open_window(options, |window, cx| {
-            let view = cx.new(|cx| app::BotnessApp::new(cmd.clone(), distro_tx.clone(), events.take().unwrap(), window, cx));
+            let view = cx.new(|cx| app::BotnessApp::new(cmd.clone(), ctl.clone(), distro_tx.clone(), events.take().unwrap(), window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         })
         .expect("open window");

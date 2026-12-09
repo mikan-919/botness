@@ -1,8 +1,9 @@
 //! メイン画面。左のサイドバー（あなた待ち・Bot・共有タスク）と、右の会話の列（タイムライン、
 //! 判断待ちの帯、入力欄）の 2 列。差し色の琥珀は「人間の判断待ち」にだけ使う。
 
-use crate::bridge::Incoming;
+use crate::bridge::{Control, Incoming};
 use crate::i18n::{t, tf};
+use botness_client::envs::{self, At, Env};
 use crate::model::{usage_by, Conn, Model, Row, UsageSum};
 use crate::settings;
 use botness_client::{parse_diff, request_id, short, superseded_reason, DiffLine};
@@ -24,6 +25,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 
 mod diff;
+mod environments;
 mod helpers;
 mod overlays;
 mod pages;
@@ -214,6 +216,19 @@ pub struct Mention {
 pub struct BotnessApp {
     model: Model,
     cmd: UnboundedSender<TuiToDaemon>,
+    /// つなぐ先の切り替えとペアリング（bridge へ）
+    ctl: UnboundedSender<Control>,
+    /// つなぐ先の daemon（環境）。先頭はこの PC。env_active はつないでいる環境の id（None は環境変数 BOTNESS_DAEMON の接続先）。
+    /// env_switching の間は、前の daemon から届いた出来事を捨てる（次の Connected まで）
+    envs: Vec<Env>,
+    env_active: Option<String>,
+    env_switching: bool,
+    /// 設定の環境のタブ: 足す環境の名前・接続先・トークンの欄、ペアリングの返事待ち（足す名前）、消すのを確かめている環境
+    env_name_input: Entity<InputState>,
+    env_addr_input: Entity<InputState>,
+    env_token_input: Entity<InputState>,
+    env_pairing: Option<String>,
+    confirm_env_remove: Option<String>,
     /// 初回の設定で選んだ WSL のディストリビューションを bridge に返す
     distro_tx: std::sync::mpsc::Sender<String>,
     list: ListState,
@@ -389,6 +404,7 @@ struct Setup {
 impl BotnessApp {
     pub fn new(
         cmd: UnboundedSender<TuiToDaemon>,
+        ctl: UnboundedSender<Control>,
         distro_tx: std::sync::mpsc::Sender<String>,
         mut events: futures::channel::mpsc::UnboundedReceiver<Incoming>,
         window: &mut Window,
@@ -558,10 +574,30 @@ impl BotnessApp {
             let d = d.clone();
             prompt.update(cx, |s, cx| s.set_value(d, window, cx));
         }
+        // 前に開いていた Bot（一覧に残っていれば、接続したときにそのまま選ぶ）
+        let mut model = Model { selected: init_bot, ..Model::new() };
+        // つなぐ先を決めて bridge に伝える。環境変数 BOTNESS_DAEMON があれば、それにつなぐ
+        let envs = envs::load().unwrap_or_else(|e| {
+            model.set_status(tf("Could not read the environments: {error}", &[("error", &format!("{e:#}"))]));
+            vec![Env::local()]
+        });
+        let env_active = std::env::var_os("BOTNESS_DAEMON").is_none().then(|| envs::selected(&envs, saved("environment").as_deref()).id.clone());
+        let _ = ctl.send(Control::Switch(env_active.as_ref().and_then(|id| envs.iter().find(|e| &e.id == id)).cloned()));
+        let env_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Blank: the daemon's machine name")));
+        let env_addr_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Pairing link or host:port")));
+        let env_token_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("daemon.token, for host:port")).masked(true));
         BotnessApp {
-            // 前に開いていた Bot（一覧に残っていれば、接続したときにそのまま選ぶ）
-            model: Model { selected: init_bot, ..Model::new() },
+            model,
             cmd,
+            ctl,
+            envs,
+            env_active,
+            env_switching: true,
+            env_name_input,
+            env_addr_input,
+            env_token_input,
+            env_pairing: None,
+            confirm_env_remove: None,
             distro_tx,
             list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
             rows: vec![],
@@ -660,6 +696,7 @@ impl BotnessApp {
         match msg {
             Incoming::Connected(route) => {
                 self.model.conn = Conn::Connected;
+                self.env_switching = false;
                 // 画面の確認用の操作（最初につながったときに 1 回だけ）
                 static DEMO: std::sync::Once = std::sync::Once::new();
                 if let Ok(demo) = std::env::var("BOTNESS_DEMO") {
@@ -678,6 +715,9 @@ impl BotnessApp {
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
             Incoming::Notice(s) => self.model.set_status(s),
             Incoming::ChooseDistro(list) => self.model.distros = Some(list),
+            Incoming::Paired(r) => self.paired(r, cx),
+            // つなぐ先を替えた後、新しい daemon につながるまでに届いたのは、前の daemon の出来事
+            Incoming::Event(_) if self.env_switching => {}
             Incoming::Event(ev) => match *ev {
                 DaemonToTui::BotConfig { bot_id, toml } => {
                     if self.creating.as_ref() == Some(&bot_id) {
@@ -795,6 +835,9 @@ impl BotnessApp {
                 }
                 ev => {
                     let files = matches!(ev, DaemonToTui::WorkspaceFiles { .. });
+                    if let DaemonToTui::DaemonInfo { host_name, .. } = &ev {
+                        self.name_env(host_name);
+                    }
                     // 出来事が増えうる知らせが来たら、全 Bot の出来事を取り直す
                     if matches!(ev, DaemonToTui::Snapshot { .. } | DaemonToTui::ItemCreated { .. } | DaemonToTui::ItemResolved { .. })
                         || matches!(ev, DaemonToTui::BotStatusChanged { status, .. } if status != BotStatus::Running)
@@ -937,7 +980,7 @@ impl BotnessApp {
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
-    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> /
+    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / envadd:<host:port>|<トークン> / env:<環境の id> /
     /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
     /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1015,6 +1058,15 @@ impl BotnessApp {
                     self.save_secret(window, cx);
                 }
                 "status" => self.model.set_status(arg.to_string()),
+                // 設定の環境のタブで、接続先とトークンを入れて「足してつなぐ」を押す（envadd:host:port|トークン）
+                "envadd" => {
+                    let (addr, token) = arg.split_once('|').unwrap_or((arg, ""));
+                    self.env_addr_input.update(cx, |s, cx| s.set_value(addr.to_string(), window, cx));
+                    self.env_token_input.update(cx, |s, cx| s.set_value(token.to_string(), window, cx));
+                    self.add_env(window, cx);
+                }
+                // 環境の一覧の行を押す（env:<id>。この PC は local）
+                "env" => self.switch_env(arg.to_string(), cx),
                 // 会話を遡る目印の n 番目（上から 0, 1, …）に乗せて押す
                 "mark" => {
                     let n = arg.parse().unwrap_or(0);

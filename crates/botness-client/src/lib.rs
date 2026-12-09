@@ -4,6 +4,7 @@
 //! `{"auth": "<token>"}` を送り、daemon の `daemon.token` と一致しなければ切断される。
 //! ペアリング済みなら、リレー経由の E2EE の接続も使える（[`pairing`]）。
 
+pub mod envs;
 pub mod pairing;
 
 use anyhow::{bail, Context, Result};

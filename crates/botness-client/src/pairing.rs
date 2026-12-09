@@ -33,21 +33,33 @@ pub fn load() -> Result<Option<Pairing>> {
         Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
     };
     let v: serde_json::Value = serde_json::from_str(&s).with_context(|| format!("parse {}", p.display()))?;
-    let get = |k: &str| v[k].as_str().with_context(|| format!("{}: missing {k}", p.display()));
-    Ok(Some(Pairing { relay: get("relay")?.into(), room: get("room")?.into(), daemon: key32(get("daemon")?)?, key: Keypair::from_text(get("key")?)? }))
+    from_json(&v).map(Some).with_context(|| p.display().to_string())
+}
+
+/// pairing.json の形の JSON から読む。environments.json のリレーの環境も同じ形で持つ
+pub fn from_json(v: &serde_json::Value) -> Result<Pairing> {
+    let get = |k: &str| v[k].as_str().with_context(|| format!("missing {k}"));
+    Ok(Pairing { relay: get("relay")?.into(), room: get("room")?.into(), daemon: key32(get("daemon")?)?, key: Keypair::from_text(get("key")?)? })
+}
+
+pub fn to_json(p: &Pairing) -> serde_json::Value {
+    json!({ "relay": p.relay, "room": p.room, "daemon": b64(&p.daemon), "key": p.key.to_text() })
 }
 
 fn save(p: &Pairing) -> Result<()> {
-    let path = path();
+    write_private(&path(), &serde_json::to_string_pretty(&to_json(p))?)
+}
+
+/// 本人だけが読めるように書く（Unix では 0600）。この端末の鍵やトークンを含むファイル用
+pub fn write_private(path: &std::path::Path, s: &str) -> Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let s = serde_json::to_string_pretty(&json!({ "relay": p.relay, "room": p.room, "daemon": b64(&p.daemon), "key": p.key.to_text() }))?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    std::io::Write::write_all(&mut o.open(&path).with_context(|| format!("write {}", path.display()))?, s.as_bytes())?;
+    std::io::Write::write_all(&mut o.open(path).with_context(|| format!("write {}", path.display()))?, s.as_bytes())?;
     Ok(())
 }
 
@@ -87,12 +99,17 @@ fn percent_decode(s: &str) -> Result<String> {
     Ok(String::from_utf8(out)?)
 }
 
-/// リンクでペアリングし、成功したら pairing.json に保存する。name は daemon 側の端末一覧に出る名前
-pub async fn pair(link: &str, name: &str) -> Result<Pairing> {
+/// リンクでペアリングし、この端末の鍵を含むペアリングの情報を返す（保存はしない）。name は daemon 側の端末一覧に出る名前
+pub async fn handshake(link: &str, name: &str) -> Result<Pairing> {
     let (relay, code) = parse_link(link)?;
     let key = Keypair::generate();
     let (_r, _w) = botness_relay::connect(&relay, &code.room, &code.daemon, &key, Hello::Pair { id: code.id, psk: code.psk, name }).await?;
-    let p = Pairing { relay, room: code.room, daemon: code.daemon, key };
+    Ok(Pairing { relay, room: code.room, daemon: code.daemon, key })
+}
+
+/// リンクでペアリングし、成功したら pairing.json に保存する
+pub async fn pair(link: &str, name: &str) -> Result<Pairing> {
+    let p = handshake(link, name).await?;
     save(&p)?;
     Ok(p)
 }

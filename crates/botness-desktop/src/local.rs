@@ -1,7 +1,6 @@
 //! Windows で、同じ PC の WSL に botnessd を置いて起動する。
 //!
-//! 接続先を指定していない（BOTNESS_DAEMON も pairing.json も無い）のに 127.0.0.1:7878 で daemon が
-//! 待ち受けていなければ、次の順に進める。
+//! つなぐ先（環境）にこの PC を選んだのに 127.0.0.1:7878 で daemon が待ち受けていなければ、次の順に進める。
 //!
 //! 1. botnessd を置く WSL 2 のディストリビューションを決める。1 つならそれを使い、複数あれば画面で選んでもらう。
 //!    選んだものは %APPDATA%\botness\wsl_distro に覚える（botness_client::wsl_distro）
@@ -52,10 +51,11 @@ fn parse_wsl_list(raw: &[u8]) -> Vec<Distro> {
         .collect()
 }
 
-/// 進み具合とエラーを画面の下の行に出す。choose は複数のディストリビューションから 1 つを選んでもらう（選ばなければ None）
+/// つなぐ先にこの PC を選んだときに呼ぶ。進み具合とエラーを画面の下の行に出す。choose は複数のディストリビューションから
+/// 1 つを選んでもらう（選ばなければ None）
 #[cfg(windows)]
 pub fn ensure(notice: &dyn Fn(String), choose: &dyn Fn(Vec<Distro>) -> Option<String>) {
-    if std::env::var_os("BOTNESS_DAEMON").is_some() || botness_client::pairing::path().exists() || tcp_up() {
+    if tcp_up() {
         return;
     }
     if let Err(e) = pick_distro(choose).and_then(|()| start(notice)) {

@@ -212,7 +212,7 @@ botness-desktop
 | キーボード | Ctrl+K（mac は Cmd+K）でコマンドパレット（Bot の切り替え、ページ、Workspace、ターミナル、Bot の起動・停止など）。Ctrl+F で会話の中を探す（Enter で次の当たり）。Ctrl+Shift+E で出来事、Ctrl+Shift+I で判断待ち、Ctrl+B で Workspace、Ctrl+` でターミナル、Alt+↑↓ で Bot を切り替える。ターミナルにキーを渡している間は、Ctrl+` 以外は効かない |
 | 判断待ち | 選択中の Bot が人間を待っていると、入力欄の枠が琥珀色になり、入力の上に古い 1 件を出す。2 件目からは件数だけ出し、押すと判断待ちのページを開く。承認（Approve / Edit arguments / Deny。bash はコマンドをそのまま見せる）、成果物や提案の説明（Markdown で描き、10 行を超える分は「続きを読む」で開く）、質問への返信、成果物の Approve と Review changes、提案の Go ahead、ステップ上限での Continue / Stop here、Dismiss。人の承認の段のカードには前の段（たどれるだけ上流）の、成果物のカードにはその仕事のタスクの、受け渡し場所（`/artifacts/<task_id>/`）にある画像（`browse` の最後の画面など）をタスクの scope を添えて並べる。成果物のカードには、Bot が `submit_deliverable` の `images` で添えた画像も先に並べる（入力欄の上では小さく、判断待ちのページでは大きく。12 枚まで） |
 | 使用量 | サイドバーの下に今日の費用（値段が無ければ入力と出力のトークン数）を出し、押すと直近 30 日の使用量のページを開く。今日の合計、Bot ごとの合計、日ごとの合計を、呼び出し数・入力・出力・キャッシュ読み・費用で出す（値段の分かる行が無ければ費用の列は出さない）。LLM の呼び出し 1 回ごとの記録（サブエージェントの分を含む）は `botness.db` の `llm_usage` に残り、Bot を消しても消えない。日の区切りはデスクトップアプリの動いている端末の時刻に合わせる |
-| 設定 | Bot の一覧（押すとその Bot の設定を開く）と削除、テーマ、ツール出力の行数、config.toml の編集、**Diagnostics** タブ（daemon の稼働時間・プロトコル版・コンテナ状態・各 Bot の MCP サーバー稼働状態と stderr の末尾）、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存）。クライアントと daemon のプロトコル版が異なる場合は通知を出します |
+| 設定 | Bot の一覧（押すとその Bot の設定を開く）と削除、テーマ、ツール出力の行数、config.toml の編集、**Diagnostics** タブ（daemon の稼働時間・プロトコル版・コンテナ状態・各 Bot の MCP サーバー稼働状態と stderr の末尾）、**環境** タブ（つなぐ先の daemon の一覧。この PC の daemon のほかに、別のマシンの daemon を `host:port` とその `daemon.token`、または `botness pair` のペアリングのリンクで足す。行を押すとつなぎ替え、前の daemon の Bot や出来事は画面から外す。名前を空にすると、つないだ daemon のマシン名が入る。一覧は `%APPDATA%\botness\environments.json`、Linux では `~/.botness/environments.json`。サイドバーの上の、つないでいる環境の名前を押しても開く）、画面の言語（自動 / English / 日本語。自動は OS の言語に合わせる。選んだものは `%APPDATA%\botness\language`、Linux では `~/.botness/language` に保存）。クライアントと daemon のプロトコル版が異なる場合は通知を出します |
 | Bot の設定 | 列の上の設定のボタンで開く。`bot.toml` の項目をフォームか TOML のまま編集し、保存すると Bot が読み直す（読めない設定は元に戻す）。末尾の「秘密の値」で名前と値を入れて保存すると `secrets.env` に入る（`[secret_checks]` に確かめ方があれば、通ったときだけ）。入っている名前は押すとその名前で入れ直せる。値は画面に戻さない |
 | 入力欄 | Enter で選択中の Bot に送信。Bot が作業中なら、Enter は順番待ちに積み（今の作業の後に読む）、Ctrl+Enter（mac は Cmd+Enter）は今の作業を止めてから送る（割り込み）。下書きは Bot ごとに保存され、別の Bot へ切り替えても消えません。入力欄の下にモデル（クリックで `SetBotModel` による安全な切り替え、`provider/model` 形式も可）、承認モード（`Ask` / `Plan` / `Auto` のインライン切り替え）、プロンプトの退避（Stash。下書きを書いているときと、退避した下書きがあるときだけ出る）、作業場所、git のブランチを出します。`/group `（`@bot_id` 全員へ送信）、`/focuson <場所>` / `/focusoff`（作業場所の切り替え）、`/mode ask\|plan\|auto`、`/checkpoint [名前]`、`/rewind [id] [files]`、`/stash`、`/handoff <bot_id>`、`/health` などのスラッシュコマンドが使えます。Bot も `focus_on` / `focus_off` ツールで自分の作業場所を変えられる |
 | ターミナル | 列の上のボタンで、選択中の Bot のコンテナの中の bash を会話の列の下の引き出しに開く。上の境目をドラッグして高さを変える。Bot と同じ利用者で、作業場所（focus）から始まる。押すとキー入力を受け取り、ホイールで過去の行を遡る。貼り付けは Ctrl+Shift+V。botnessd が `docker exec -it` を PTY 付きで動かして中継するので、リレー越しの端末でも使える。日本語の入力（IME）にはまだ対応していない |
@@ -232,7 +232,7 @@ VK_ICD_FILENAMES=$(nix build --no-link --print-out-paths nixpkgs#mesa)/share/vul
 
 `botnessd` は Linux（WSL2 を含む）でしか動きませんが、`botness-desktop` は Windows でネイティブに動かせます。WSL2 の中の daemon には TCP で接続します。WSL2 は別の仮想マシンなので、Windows のプロセスからは Linux 側の Unix ソケットに接続できないためです。
 
-リリースの `botness-v*-windows-x64.exe` は、Linux 版の `botnessd` と `botness-runner`（musl の静的リンク）を埋め込んでいます。接続先を指定しておらず（`BOTNESS_DAEMON` も `pairing.json` も無い）、`127.0.0.1:7878` に daemon がいなければ、起動時に次のことを自動で行います。
+リリースの `botness-v*-windows-x64.exe` は、Linux 版の `botnessd` と `botness-runner`（musl の静的リンク）を埋め込んでいます。つなぐ先（設定の環境）に「この PC」を選んでいて（`BOTNESS_DAEMON` は指定していない）、`127.0.0.1:7878` に daemon がいなければ、起動時やこの PC につなぎ替えたときに次のことを自動で行います。
 
 1. botnessd を置く WSL 2 のディストリビューションを決める。1 つならそれを使い、複数あれば画面で選んでもらう（Docker Desktop の `docker-desktop` は除く）。選んだものは `%APPDATA%\botness\wsl_distro` に覚える
 2. そのディストリビューションと、その中の Docker が使えるかを確かめる（使えなければ、入れ方を画面の下に出す）
@@ -299,7 +299,7 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
    ```
 
 3. 接続したい端末でリンクを開きます。リンクの `#` 以降（コード）はブラウザがサーバーへ送らないので、リレーには届きません。
-   - Windows: デスクトップアプリを一度起動しておくと `botness://` の URL スキームが登録され、リンクを開くとアプリが起動してペアリングします。以降はリレー経由で接続します（`%APPDATA%\botness\pairing.json`）。
+   - Windows: デスクトップアプリを一度起動しておくと `botness://` の URL スキームが登録され、リンクを開くとアプリが起動してペアリングし、その daemon を環境として足してつなぎ替えます（`%APPDATA%\botness\environments.json`）。リンクは設定の環境のタブの「接続先」に貼っても足せます。
    - Linux: `botness pair '<リンク>'` でペアリングし、`BOTNESS_DAEMON=relay` を指定して接続します（`BOTNESS_HOME/pairing.json`）。
 
 ペアリングが済むと、daemon はログに端末の名前を出し、接続中のクライアントにも知らせます。`botness devices` で一覧を見て、`botness devices rm <公開鍵>` で外せます。外した端末の、すでにつながっている接続は、切れるまで残ります。
@@ -722,7 +722,7 @@ cargo clippy --workspace --all-targets
 cargo build --release -p botness-runner --target x86_64-unknown-linux-musl
 ```
 
-デスクトップアプリの画面を自動で確かめるときは、キーやクリックを送る代わりに環境変数 `BOTNESS_DEMO` を使います。接続して 5 秒後に、キーで呼ぶのと同じ操作を順に行います。例: `BOTNESS_DEMO='find:step,palette:work,events,steer:text'`（`find` は会話の中を探す、`palette` はコマンドパレットに打つ、`events` は出来事のページ、`steer` は入力欄に text を入れて Ctrl+Enter と同じ割り込みで送る）。ほかに `bot:<id>`（Bot を開く）、`inbox`、`usage`、`settings:<0〜2>`（全体の設定のタブ）、`botsettings`、`ws`、`term`、`model`、`type:<文>`（入力欄に入れるだけ）、`split:<id>`、`tasks`（共有タスクのページ）、`task:<番号>`（共有タスクのページでその行を開く）、`open:<鍵>`（畳んだ行を開く）、`mark:<番号>`（会話の右端の目印の、上から数えて番号の目印に乗せて押す。0 から数える）、`status:<文>`（知らせを出す）、`sample:ask|approval|secret`（daemon に無い判断待ちを画面にだけ足す）、`secret:<名前>=<値>`（`botsettings` の後で、末尾の秘密の値の欄まで送って入れ、保存する。`=<値>` が無ければ名前を入れるだけ）があります。Windows では `APPDATA` を別のフォルダにして起動すると、ふだん使う画面の設定（選んだ Bot など）を変えずに撮れます。
+デスクトップアプリの画面を自動で確かめるときは、キーやクリックを送る代わりに環境変数 `BOTNESS_DEMO` を使います。接続して 5 秒後に、キーで呼ぶのと同じ操作を順に行います。例: `BOTNESS_DEMO='find:step,palette:work,events,steer:text'`（`find` は会話の中を探す、`palette` はコマンドパレットに打つ、`events` は出来事のページ、`steer` は入力欄に text を入れて Ctrl+Enter と同じ割り込みで送る）。ほかに `bot:<id>`（Bot を開く）、`inbox`、`usage`、`settings:<0〜2>`（全体の設定のタブ）、`botsettings`、`ws`、`term`、`model`、`type:<文>`（入力欄に入れるだけ）、`split:<id>`、`tasks`（共有タスクのページ）、`task:<番号>`（共有タスクのページでその行を開く）、`open:<鍵>`（畳んだ行を開く）、`mark:<番号>`（会話の右端の目印の、上から数えて番号の目印に乗せて押す。0 から数える）、`envadd:<host:port>|<トークン>`（設定の環境のタブで接続先とトークンを入れて足す）、`env:<id>`（環境の一覧の行を押してつなぎ替える。この PC は `local`）、`status:<文>`（知らせを出す）、`sample:ask|approval|secret`（daemon に無い判断待ちを画面にだけ足す）、`secret:<名前>=<値>`（`botsettings` の後で、末尾の秘密の値の欄まで送って入れ、保存する。`=<値>` が無ければ名前を入れるだけ）があります。Windows では `APPDATA` を別のフォルダにして起動すると、ふだん使う画面の設定（選んだ Bot など）を変えずに撮れます。
 
 | クレート | 内容 |
 | --- | --- |

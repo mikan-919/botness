@@ -858,6 +858,9 @@ impl BotnessApp {
             (&self.new_bot_input, t("bot id (a-z 0-9 _ -)")),
             (&self.diff_comment_input, t("Comment on this line (Enter to add)")),
             (&self.model_picker_input, t("Model id (Enter to switch)")),
+            (&self.env_name_input, t("Blank: the daemon's machine name")),
+            (&self.env_addr_input, t("Pairing link or host:port")),
+            (&self.env_token_input, t("daemon.token, for host:port")),
         ] {
             input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
         }
