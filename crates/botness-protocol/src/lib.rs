@@ -149,8 +149,9 @@ pub enum EntryLifecycle {
 // botnessd <-> botness（TUI / CLI）
 // ---------------------------------------------------------------------------
 
-/// クライアントと daemon の互換性を確認するためのプロトコル版
-pub const PROTOCOL_VERSION: u32 = 2;
+/// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
+/// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
