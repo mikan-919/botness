@@ -161,7 +161,8 @@ impl BotnessApp {
                         )
                     });
                     let who = (source != "user").then(|| div().text_xs().text_color(c(pal::MUTED)).child(source_label(source)));
-                    return Self::turn(Some(e.created_at), who, v_flex().gap_2().children(ctx_row(cx)).children(bubble)).into_any_element();
+                    let copy = (!body.trim().is_empty()).then(|| copy_button(format!("copy-user-{}", e.seq), body.trim().to_string(), "turn"));
+                    return Self::turn_with(Some(e.created_at), who, v_flex().gap_2().children(ctx_row(cx)).children(bubble), copy).into_any_element();
                 }
                 // Bot への依頼や botness の注記は、畳んだ 1 行にする（開くと全文）。依頼の前に付いた更新は件数だけ添える
                 let note = source == "system";
@@ -380,6 +381,8 @@ impl BotnessApp {
         }
         if let Some(a) = answer {
             items.push(div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &a, window, cx)).into_any_element());
+            // 返答を丸ごと写すボタン（行に乗せたときだけ、返答の下の左に）
+            items.push(h_flex().child(copy_button(format!("copy-answer-{key}"), a, "turn")).into_any_element());
         }
         if !active {
             // 作業の中で見た画像は、記録を畳んでも下に出す

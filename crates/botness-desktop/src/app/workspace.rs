@@ -777,6 +777,11 @@ impl BotnessApp {
 
     /// 発言者名と本文を、会話の本文の幅に並べる。at があれば、行に乗せたときだけ下の右端に時刻を出す（T3 Code の吹き出しと同じ）
     pub(super) fn turn(at: Option<i64>, who: Option<impl IntoElement>, body: impl IntoElement) -> Div {
+        Self::turn_with(at, who, body, None)
+    }
+
+    /// turn に、時刻の左に並べる写すボタン（copy_button）を足したもの
+    pub(super) fn turn_with(at: Option<i64>, who: Option<impl IntoElement>, body: impl IntoElement, copy: Option<AnyElement>) -> Div {
         v_flex()
             .group("turn")
             .px(px(LANE_PAD))
@@ -786,7 +791,7 @@ impl BotnessApp {
             .gap_1()
             .children(who)
             .child(body)
-            .when_some(at, |d, at| d.child(h_flex().justify_end().child(hover_time(at, "turn"))))
+            .when(at.is_some() || copy.is_some(), |d| d.child(h_flex().justify_end().gap_1().items_center().children(copy).children(at.map(|at| hover_time(at, "turn")))))
     }
 
     /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す。

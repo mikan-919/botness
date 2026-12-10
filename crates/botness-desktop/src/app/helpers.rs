@@ -205,10 +205,21 @@ pub(super) fn cleared_reason(r: &str) -> &'static str {
     }
 }
 
-/// Markdown として描く文（Bot の発言や人の発言）。選択してコピーできる
+/// Markdown として描く文（Bot の発言や人の発言）。選択してコピーできる。コードの枠には右上に写すボタンを置く
 pub(super) fn md(id: String, text: &str, window: &mut Window, cx: &mut App) -> TextView {
     let style = TextViewStyle { is_dark: true, highlight_theme: cx.theme().highlight_theme.clone(), ..Default::default() }.paragraph_gap(rems(0.6));
-    TextView::markdown(SharedString::from(id), text.to_string(), window, cx).style(style).selectable(true)
+    TextView::markdown(SharedString::from(id), text.to_string(), window, cx).style(style).selectable(true).code_block_actions(|code, _, _| {
+        // 同じ文の中の枠ごとに、押した印を分ける
+        let code = code.code();
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&code, &mut h);
+        gpui_component::clipboard::Clipboard::new(SharedString::from(format!("code-{}", std::hash::Hasher::finish(&h)))).value(code)
+    })
+}
+
+/// 行（group）に乗せたときだけ出す、文を写すボタン。押すと 2 秒だけチェックの印になる（T3 Code の発言の下のボタン）
+pub(super) fn copy_button(id: String, text: String, group: &'static str) -> AnyElement {
+    div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(gpui_component::clipboard::Clipboard::new(SharedString::from(id)).value(text)).into_any_element()
 }
 
 /// Bot に渡した文を、botness が前に付けた共有コンテキストの更新と、依頼の本文に分ける。
