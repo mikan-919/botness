@@ -2191,6 +2191,10 @@ impl BotnessApp {
             v.push((t("Workspace").into(), format!("{m}+B"), Cmd::ToggleWorkspace));
             v.push((t("Terminal").into(), format!("{m}+`"), Cmd::ToggleTerminal));
             v.push((t("Find in conversation").into(), format!("{m}+F"), Cmd::Find));
+            if !b.harness.starts_with("acp:") {
+                v.push((t("Switch model").into(), format!("{m}+Shift+M"), Cmd::Model));
+            }
+            v.push((t("Change the permission mode").into(), format!("{m}+Shift+A"), Cmd::Mode));
             v.push((t("Save a checkpoint").into(), "/checkpoint".into(), Cmd::Checkpoint));
             v.push((t("Stash the draft").into(), "/stash".into(), Cmd::Stash));
             v.push((t("Edit settings").into(), String::new(), Cmd::BotSettings));
@@ -2290,6 +2294,8 @@ impl BotnessApp {
             }
             Cmd::Stash => self.stash_current(window, cx),
             Cmd::Diagnostics => self.open_diagnostics(cx),
+            Cmd::Model => self.toggle_model_picker(window, cx),
+            Cmd::Mode => self.cycle_permission_mode(cx),
             Cmd::Hit { bot, seq } => {
                 self.select_bot(bot.clone(), window, cx);
                 self.pending_jump = Some((bot, seq));
@@ -2646,8 +2652,6 @@ impl Render for BotnessApp {
                     // 何行も書いたら、ボタンは下の端にそろえる
                     .items_end()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.prompt).appearance(false)))
-                    // ファイルを入力欄に落としても添付できる
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
                     // 添付と送信はアイコンだけのボタン（何のボタンかはツールチップで出す）
                     .child(composer_button("attach", Ico::Paperclip, t("Attach"), false).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
                     // 作業中は送信の左に中断のボタン（T3 Code と、横に並べた欄の入力欄と同じ）
@@ -2733,6 +2737,11 @@ impl Render for BotnessApp {
                 let convo = v_flex()
                     .size_full()
                     .relative()
+                    // ファイルは会話の列のどこに落としても添付する（T3 Code と同じ）。持って重ねている間は列を少し明るくする
+                    .when(sel.is_some(), |d| {
+                        d.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(c(pal::HOVER)))
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
+                    })
                     .child(self.render_header())
                     .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx).map(centered)))
                     .when(sel.is_none(), |d| d.children(self.render_setup(cx).map(centered)))
@@ -2927,6 +2936,8 @@ impl Render for BotnessApp {
             .on_action(cx.listener(|this, _: &crate::keys::NextBot, window, cx| this.step_bot(1, window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::PrevBot, window, cx| this.step_bot(-1, window, cx)))
             .on_action(cx.listener(|this, a: &crate::keys::JumpToBot, window, cx| this.jump_bot(a.0, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::SwitchModel, window, cx| this.toggle_model_picker(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::CycleMode, _, cx| this.cycle_permission_mode(cx)))
     }
 }
 

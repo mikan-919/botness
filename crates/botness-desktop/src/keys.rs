@@ -3,7 +3,7 @@
 
 use gpui::{actions, Action, App, KeyBinding};
 
-actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, ToggleWorkspace, NextBot, PrevBot, NewLine]);
+actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, ToggleWorkspace, NextBot, PrevBot, NewLine, SwitchModel, CycleMode]);
 
 /// サイドバーの並びで n 番目（0 から）の Bot を開く（Ctrl+1〜9）
 #[derive(Action, Clone, PartialEq)]
@@ -25,6 +25,9 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(&format!("{m}-b"), ToggleWorkspace, ctx),
         KeyBinding::new("alt-down", NextBot, ctx),
         KeyBinding::new("alt-up", PrevBot, ctx),
+        // T3 Code と同じ: モデルの切り替え（M）と承認モード（A）
+        KeyBinding::new(&format!("{m}-shift-m"), SwitchModel, ctx),
+        KeyBinding::new(&format!("{m}-shift-a"), CycleMode, ctx),
     ]);
     cx.bind_keys((1..=9).map(|n| KeyBinding::new(&format!("{m}-{n}"), JumpToBot(n - 1), ctx)));
 }
@@ -50,6 +53,8 @@ pub enum Cmd {
     Checkpoint,
     Stash,
     Diagnostics,
+    Model,
+    Mode,
     /// 会話の検索で当たった発言（Bot と seq）を開く
     Hit { bot: String, seq: u64 },
 }
