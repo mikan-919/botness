@@ -16,6 +16,7 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::{Icon, IconName, Sizable};
 use crate::assets::Ico;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
@@ -2292,14 +2293,15 @@ impl BotnessApp {
         if !window.is_window_active() || !conversation {
             return;
         }
-        let mut changed = false;
         for id in [self.model.selected.clone(), self.split_bot.clone()].into_iter().flatten() {
-            if let Some(at) = unseen_reply(&self.activity, &id, self.bot_seen.get(&id).copied(), self.activity_seen) {
-                self.bot_seen.insert(id, at);
-                changed = true;
-            }
+            self.mark_bot_read(&id);
         }
-        if changed {
+    }
+
+    /// Bot の返答を既読にする（会話を出したときと、サイドバーの右クリックの「既読にする」）
+    pub(super) fn mark_bot_read(&mut self, id: &str) {
+        if let Some(at) = unseen_reply(&self.activity, id, self.bot_seen.get(id).copied(), self.activity_seen) {
+            self.bot_seen.insert(id.to_string(), at);
             if let Ok(j) = serde_json::to_string(&self.bot_seen) {
                 let _ = botness_client::save_setting("bot_seen", &j);
             }
@@ -2552,6 +2554,15 @@ impl Render for BotnessApp {
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
                     // 添付と送信はアイコンだけのボタン（何のボタンかはツールチップで出す）
                     .child(composer_button("attach", Ico::Paperclip, t("Attach"), false).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
+                    // 作業中は送信の左に中断のボタン（T3 Code と、横に並べた欄の入力欄と同じ）
+                    .when(self.model.selected_bot().is_some_and(|b| b.status == BotStatus::Running), |d| {
+                        d.child(composer_button("stop", Ico::Stop, t("Interrupt"), false).on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(bot_id) = this.model.selected.clone() {
+                                this.send(TuiToDaemon::CancelBot { bot_id });
+                            }
+                            cx.notify();
+                        })))
+                    })
                     // 送るものが無い間は、送信のボタンを薄くしておく
                     .child(
                         composer_button("send", IconName::ArrowUp, t("Send"), true)

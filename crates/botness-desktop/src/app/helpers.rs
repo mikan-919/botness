@@ -448,6 +448,15 @@ pub(super) fn fmt_secs(s: u64) -> String {
     }
 }
 
+/// サイドバーに出す短い経過時間（45s、12m、1h 5m）。分より細かい数字が並んで動かないようにする
+pub(super) fn fmt_mins(s: u64) -> String {
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        _ => format!("{}h {}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 /// UNIX ミリ秒の時刻が今からどれだけ前か（30 秒前、5 分前）
 pub(super) fn ago(ms: i64) -> String {
     let now = chrono::Utc::now().timestamp_millis();

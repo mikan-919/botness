@@ -504,6 +504,9 @@ const JA: &[(&str, &str)] = &[
     ("No checkpoint before this message", "この発言より前のチェックポイントがありません"),
     // 2 つ目の Bot を並べる表示
     ("Open side by side", "横に並べて開く"),
+    ("Close the side view", "横に並べた欄を閉じる"),
+    ("Mark as read", "既読にする"),
+    ("Copy the bot id", "Bot の ID を写す"),
     ("Swap", "入れ替える"),
     ("Stop", "止める"),
     ("Message {who}…", "{who} にメッセージ…"),

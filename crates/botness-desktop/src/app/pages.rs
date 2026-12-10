@@ -108,6 +108,37 @@ impl BotnessApp {
         div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
     }
 
+    /// サイドバーの Bot の行を右クリックしたときのメニュー（Orca の作業場所の右クリック）。選ばなくても、その Bot を動かす・止める・並べるなどができる
+    fn bot_menu(&self, b: &botness_protocol::BotSummary, unread: bool, is_split: bool, cx: &mut Context<Self>) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let (weak, id, status) = (cx.entity().downgrade(), b.bot_id.clone(), b.status);
+        move |menu, _, _| {
+            let item = |label: &'static str, icon: Icon, f: fn(&mut BotnessApp, String, &mut Window, &mut Context<BotnessApp>)| {
+                let (weak, id) = (weak.clone(), id.clone());
+                PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        f(this, id.clone(), window, cx);
+                        cx.notify();
+                    });
+                })
+            };
+            menu.item(item(if is_split { t("Close the side view") } else { t("Open side by side") }, Icon::new(IconName::PanelRight), |this, id, _, cx| this.toggle_split_bot(id, cx)))
+                .item(match status {
+                    BotStatus::Running => item(t("Interrupt"), Icon::from(Ico::Stop), |this, id, _, _| this.send(TuiToDaemon::CancelBot { bot_id: id })),
+                    BotStatus::Stopped | BotStatus::Sleeping | BotStatus::Error => {
+                        item(t("Start"), Icon::from(Ico::Play), |this, id, _, _| this.send(TuiToDaemon::StartBot { bot_id: id }))
+                    }
+                    _ => item(t("Stop container"), Icon::from(Ico::Power), |this, id, _, _| this.send(TuiToDaemon::StopBot { bot_id: id })),
+                })
+                .item(item(t("Edit settings"), Icon::new(IconName::Settings), |this, id, window, cx| {
+                    this.select_bot(id.clone(), window, cx);
+                    this.open_settings(id, window, cx);
+                }))
+                .when(unread, |m| m.item(item(t("Mark as read"), Icon::new(IconName::Check), |this, id, _, _| this.mark_bot_read(&id))))
+                .separator()
+                .item(item(t("Copy the bot id"), Icon::new(IconName::Copy), |_, id, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id))))
+        }
+    }
+
     /// ワーカーグループの見出しの行。左の矢印で開閉し、右にいちばん目を引く状態と判断待ちの数を出す
     fn group_row(&self, rix: usize, name: String, members: &[usize], cx: &mut Context<Self>) -> AnyElement {
         let open = !self.collapsed_groups.contains(&name);
@@ -233,6 +264,10 @@ impl BotnessApp {
                     )
                 })
                 .when(b.open_blocking_items > 0, |d| d.child(badge(b.open_blocking_items, true)))
+                // 作業中は、作業を始めてからの時間を印の左に薄く出す（T3 Code の一覧の Working と経過時間）
+                .when_some(self.model.running_since.get(&b.bot_id).filter(|_| b.status == BotStatus::Running), |d, at| {
+                    d.child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(fmt_mins(at.elapsed().as_secs())))
+                })
                 // 休んでいる・待機中は印を出さない（作業中・判断待ち・エラーだけが目に入るように）。見た後に返答していれば未読の印
                 .child(match b.status {
                     _ if unread && resting => unread_dot(),
@@ -240,6 +275,7 @@ impl BotnessApp {
                     s => status_dot(("dot", ix), s),
                 })
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
+                .context_menu(self.bot_menu(b, unread, is_split, cx))
                 .into_any_element()
         };
         let mut bots: Vec<AnyElement> = vec![];
