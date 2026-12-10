@@ -416,6 +416,31 @@ impl BotnessApp {
                 }))
         };
         let draft_n = self.diff_draft_comments.len();
+        // ファイルが 2 つ以上なら、全部のファイルをまとめて開く・閉じる（1 つのときは初めから開いている）
+        let keys: Vec<String> = p.files.iter().map(|f| format!("diff-{}-{}-{}", p.bot_id, p.repo, f.path)).collect();
+        let all_open = keys.iter().all(|k| self.expanded.contains(k));
+        let fold_all = (keys.len() > 1).then(|| {
+            div()
+                .id("diff-fold-all")
+                .px_2()
+                .py_0p5()
+                .rounded(px(5.))
+                .text_xs()
+                .cursor_pointer()
+                .text_color(c(pal::FAINT))
+                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                .child(if all_open { t("Collapse all") } else { t("Expand all") })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    for k in &keys {
+                        if all_open {
+                            this.expanded.remove(k);
+                        } else {
+                            this.expanded.insert(k.clone());
+                        }
+                    }
+                    cx.notify();
+                }))
+        });
         let head = h_flex()
             .h(px(44.))
             .pl_4()
@@ -428,6 +453,7 @@ impl BotnessApp {
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t("Changes")))
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(if repo == "." { self.ws.as_ref().map_or("/workspace".to_string(), |w| w.focus.clone()) } else { repo.clone() }))
             .child(counts(a, d))
+            .children(fold_all)
             .child(
                 h_flex()
                     .p_0p5()
@@ -489,6 +515,7 @@ impl BotnessApp {
             );
             let file_hdr = h_flex()
                 .id(("diff-file", ix))
+                .group("diff-file-hdr")
                 .h(px(34.))
                 .px_3()
                 .gap_2()
@@ -500,6 +527,8 @@ impl BotnessApp {
                 .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
                 .child(div().w(px(14.)).flex_none().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).text_color(status_color).child(f.status))
                 .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(f.path.clone()))
+                // 行に乗せると、ファイルのパスを写すボタン（押しても開閉しない）
+                .child(copy_button(format!("copy-diff-path-{ix}"), f.path.clone(), "diff-file-hdr"))
                 .child(counts(f.added, f.removed))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)));
 

@@ -1117,7 +1117,7 @@ impl BotnessApp {
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
     /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / rewindask:<目印の番号>（ここまで戻すの確かめの行） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
     /// sample:<ask|approval|secret|deliverable>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
-    /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）/ ctx:<トークン>（文脈の目盛り）/ userimg:<PNG のパス>（画像を添えた人の発言）
+    /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）/ ctx:<トークン>（文脈の目盛り）/ userimg:<PNG のパス>（画像を添えた人の発言）/ diff（見本の差分）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
         let steps: Vec<&str> = demo.split(',').collect();
         for (i, step) in steps.iter().enumerate() {
@@ -1149,6 +1149,13 @@ impl BotnessApp {
                         let image = botness_protocol::ItemImage { caption: "pasted.png".into(), mime: "image/png".into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) };
                         self.model.msg_images.insert((bot, seq), vec![image]);
                         self.sync_rows();
+                    }
+                }
+                // 2 つのファイルの見本の差分を、差分の欄に出す（画面にだけ）
+                "diff" => {
+                    if let Some(bot_id) = self.model.selected.clone() {
+                        let sample = "diff --git a/src/game.js b/src/game.js\n--- a/src/game.js\n+++ b/src/game.js\n@@ -1,3 +1,3 @@\n const speed = 2;\n-let lives = 3;\n+let lives = 5;\n start();\ndiff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n # Star Keeper\n+Press R to restart.\n";
+                        self.diff_pane = Some(DiffPane { bot_id, repo: ".".into(), files: crate::model::split_diff(sample) });
                     }
                 }
                 // 選んでいる Bot の手元の記録に、送った文脈の大きさ（トークン）を持つ返答を足す（画面にだけ。文脈の目盛りを確かめる）

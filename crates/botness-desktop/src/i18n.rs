@@ -498,6 +498,8 @@ const JA: &[(&str, &str)] = &[
     ("Theme", "テーマ"),
     ("Theme: {name}", "テーマ: {name}"),
     ("Jump to latest", "最新へ"),
+    ("Expand all", "すべて開く"),
+    ("Collapse all", "すべて閉じる"),
     ("Change the permission mode", "承認モードを切り替える"),
     ("Context {used} of {window} tokens", "コンテキスト {used} / {window} トークン"),
     ("Edit", "書き直す"),
