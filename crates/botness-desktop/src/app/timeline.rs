@@ -304,6 +304,40 @@ impl BotnessApp {
         self.fold_row(key, Some(icon), parts, c(pal::MUTED), pending && !waiting, Some(body), cx)
     }
 
+    /// 作業で書き込んだファイルの行。畳んだときはファイル名、開くとパスを 1 行ずつ（2 回以上書いたものは回数を添える）
+    fn edited_files_row(&self, key: u64, files: Vec<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let names = files.iter().map(|(p, _)| p.rsplit('/').next().unwrap_or(p)).collect::<Vec<_>>().join(", ");
+        let parts = vec![
+            div().flex_none().child(tf("{n} files edited", &[("n", &files.len())])).into_any_element(),
+            div().min_w_0().truncate().text_color(c(pal::FAINT)).font_family(mono.clone()).text_size(px(13.)).child(names).into_any_element(),
+        ];
+        let fkey = format!("files-{key}");
+        let body = self.expanded.contains(&fkey).then(|| {
+            v_flex()
+                .children(files.into_iter().enumerate().map(|(i, (path, n))| {
+                    let copy = path.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("file-{key}-{i}")))
+                        .gap_2()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .cursor_pointer()
+                        .text_color(c(pal::MUTED))
+                        .hover(|s| s.text_color(c(pal::TEXT)))
+                        .child(div().min_w_0().truncate().font_family(mono.clone()).child(path))
+                        .when(n > 1, |d| d.child(div().flex_none().text_color(c(pal::FAINT)).child(format!("×{n}"))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        });
+        self.fold_row(fkey, Some(ico(Ico::FilePen, c(pal::FAINT)).into_any_element()), parts, c(pal::MUTED), false, body, cx)
+    }
+
     /// 続けて動いた Bot の応答 1 まとまり。途中の発言はそのまま並べ、続けて呼んだツールは 1 行にまとめる。
     /// 今動いている作業は最近の手順だけを出す。終わった作業は「作業の記録」の 1 行に畳み、返答（ツールを呼ばずに返した最後の文）だけを出す。
     /// last はタイムラインの最後のまとまりか
@@ -434,6 +468,12 @@ impl BotnessApp {
             items.push(h_flex().child(copy_button(format!("copy-answer-{key}"), a, "turn")).into_any_element());
         }
         if !active {
+            // この作業で書き込んだファイル（T3 Code の「Changed files」）。畳んだ行に名前を並べ、開くとパス（押すとコピー）
+            let calls: Vec<Value> = entries.iter().flat_map(|e| e.payload["tool_calls"].as_array().cloned().unwrap_or_default()).collect();
+            let files = edited_files(&calls, |id| self.model.result_for(id).is_some_and(|r| r.payload["is_error"].as_bool() == Some(true)));
+            if !files.is_empty() {
+                items.push(self.edited_files_row(key, files, cx));
+            }
             // 作業の中で見た画像は、記録を畳んでも下に出す
             items.extend(
                 entries

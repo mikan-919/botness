@@ -3076,6 +3076,23 @@ mod tests {
     }
 
     #[test]
+    fn edited_files_count_successful_writes_in_order() {
+        use super::edited_files;
+        use serde_json::json;
+        let calls = vec![
+            json!({"id": "1", "name": "fs_write", "arguments": {"path": "/workspace/b.js", "content": "x"}}),
+            json!({"id": "2", "name": "fs_read", "arguments": {"path": "/workspace/a.js"}}),
+            // 引数が JSON の文字列のまま残っている呼び出しも読む
+            json!({"id": "3", "name": "fs_edit", "arguments": "{\"path\": \"/workspace/a.js\"}"}),
+            json!({"id": "4", "name": "fs_edit", "arguments": {"path": "/workspace/b.js"}}),
+            json!({"id": "5", "name": "fs_edit", "arguments": {"path": "/workspace/c.js"}}),
+        ];
+        // 失敗した呼び出し（5）は数えない
+        assert_eq!(edited_files(&calls, |id| id == "5"), vec![("/workspace/b.js".to_string(), 2), ("/workspace/a.js".to_string(), 1)]);
+        assert!(edited_files(&calls[1..2], |_| false).is_empty());
+    }
+
+    #[test]
     fn splits_question_and_answer() {
         assert_eq!(split_answer("The human answered your question \"色\" (item-1a): エメラルド: 濃いめ"), ("色", "エメラルド: 濃いめ"));
         assert_eq!(split_answer("plain"), ("", "plain"));

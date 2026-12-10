@@ -423,6 +423,27 @@ pub(super) fn set_text_end(s: &mut InputState, text: impl Into<SharedString>, wi
 
 /// モデルの切り替えで並べる順（今のモデル、前に選んだもの、プロバイダの一覧）。重なりを除き、打った文字（大文字小文字を区別しない）で絞り、
 /// 打った文字と同じものがあれば先頭に置く
+/// 作業の中で fs_write / fs_edit が書き込んだファイルと回数（初めて書いた順）。失敗した呼び出しは数えない。
+/// bash で変えたファイルは分からないので入らない
+pub(super) fn edited_files(calls: &[Value], failed: impl Fn(&str) -> bool) -> Vec<(String, usize)> {
+    let mut files: Vec<(String, usize)> = vec![];
+    for c in calls.iter().filter(|c| matches!(c["name"].as_str(), Some("fs_write" | "fs_edit"))) {
+        let args = match &c["arguments"] {
+            Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+            v => v.clone(),
+        };
+        let Some(path) = args["path"].as_str().map(str::trim).filter(|p| !p.is_empty()) else { continue };
+        if failed(c["id"].as_str().unwrap_or("")) {
+            continue;
+        }
+        match files.iter_mut().find(|(p, _)| p == path) {
+            Some(f) => f.1 += 1,
+            None => files.push((path.to_string(), 1)),
+        }
+    }
+    files
+}
+
 pub(super) fn pick_models(cur: &str, recent: &[String], fetched: &[String], typed: &str) -> Vec<String> {
     let typed = typed.to_lowercase();
     let mut seen = HashSet::new();
