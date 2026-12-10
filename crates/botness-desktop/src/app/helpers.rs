@@ -423,6 +423,27 @@ pub(super) fn set_text_end(s: &mut InputState, text: impl Into<SharedString>, wi
 
 /// モデルの切り替えで並べる順（今のモデル、前に選んだもの、プロバイダの一覧）。重なりを除き、打った文字（大文字小文字を区別しない）で絞り、
 /// 打った文字と同じものがあれば先頭に置く
+/// 作業の上限で止まった知らせに添える、取っていた shared task と最後のツール呼び出し（daemon が task と recent に入れる）
+pub(super) fn fuse_detail(p: &Value) -> Option<String> {
+    let mut parts = vec![];
+    if let Some(task) = p["task"].as_str().filter(|s| !s.is_empty()) {
+        parts.push(tf("Shared task: {task}", &[("task", &task)]));
+    }
+    let calls: Vec<String> = p["recent"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| match c["arg"].as_str().filter(|s| !s.is_empty()) {
+            Some(arg) => format!("- {} `{}`", c["name"].as_str().unwrap_or(""), arg.replace('`', "'")),
+            None => format!("- {}", c["name"].as_str().unwrap_or("")),
+        })
+        .collect();
+    if !calls.is_empty() {
+        parts.push(format!("{}\n\n{}", t("Last tool calls (newest first):"), calls.join("\n")));
+    }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
 /// 作業の中で fs_write / fs_edit が書き込んだファイルと回数（初めて書いた順）。失敗した呼び出しは数えない。
 /// bash で変えたファイルは分からないので入らない
 pub(super) fn edited_files(calls: &[Value], failed: impl Fn(&str) -> bool) -> Vec<(String, usize)> {

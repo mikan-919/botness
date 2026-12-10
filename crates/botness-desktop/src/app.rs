@@ -1136,7 +1136,7 @@ impl BotnessApp {
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする。pick:<n> はパレットの n 番目を選ぶ）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / newterm（端末のタブを足す） / closeterm（見せているタブを閉じる） / model / type:<入力欄の文> / split:<bot> / task:<番号> /
     /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / rewindask:<目印の番号>（ここまで戻すの確かめの行） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
-    /// sample:<ask|approval|secret|deliverable>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
+    /// sample:<ask|approval|secret|deliverable|fuse>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
     /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）/ ctx:<トークン>（文脈の目盛り）/ userimg:<PNG のパス>（画像を添えた人の発言）/ diff（見本の差分）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
         let steps: Vec<&str> = demo.split(',').collect();
@@ -1234,6 +1234,15 @@ impl BotnessApp {
                             "deliverable" => (
                                 "Star Keeper",
                                 serde_json::json!({"title": "Star Keeper", "summary": "Built the game and checked it in a browser.", "branch": "feat/star-keeper", "artifact_path": "/shared/arcade/star-keeper/index.html"}),
+                            ),
+                            // 作業の上限で止まった知らせ（daemon の engine と同じ形）
+                            "fuse" => (
+                                "max_steps_per_wake reached",
+                                serde_json::json!({
+                                    "question": format!("{bot_id} ran 120 steps in one wake and was paused. Approve to continue, reply to give new instructions, or deny to stop."),
+                                    "task": "game: kana-chain",
+                                    "recent": [{"name": "bash", "arg": "node --check /shared/arcade/kana-chain/game.js"}, {"name": "fs_edit", "arg": "/shared/arcade/kana-chain/game.js"}, {"name": "browse", "arg": "file:///shared/arcade/kana-chain/index.html"}],
+                                }),
                             ),
                             _ => ("Which palette?", serde_json::json!({"question": "Which palette should the title screen use?", "options": ["Amber", "Teal", "Gray"]})),
                         };

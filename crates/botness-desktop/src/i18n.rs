@@ -408,6 +408,8 @@ const JA: &[(&str, &str)] = &[
     ("{who} wants to change its role (SOUL.md)", "{who} が役割（SOUL.md）の変更を求めています"),
     ("{who} wants to run", "{who} が実行の許可を求めています"),
     ("{who} paused after many steps", "{who} が多くのステップを進めたので止まりました"),
+    ("Shared task: {task}", "共有タスク: {task}"),
+    ("Last tool calls (newest first):", "最後のツール呼び出し（新しい順）:"),
     ("{who} asks", "{who} からの質問"),
     ("{who} asks and waits", "{who} からの質問（返事待ち）"),
     ("Questions ({n})", "質問（{n}）"),

@@ -488,7 +488,7 @@ GITHUB_TOKEN = 'curl -sf -o /dev/null -H "Authorization: Bearer $GITHUB_TOKEN" h
 | `model_id` | `gpt-5` | 使うモデル（ACP の Bot では使わない） |
 | `context_window` | `200000` | `condense` を促す段階と、自動の Compaction の判定に使うトークン数 |
 | `docker_image` | `ubuntu:24.04` | コンテナのイメージ。bash が無ければ `/bin/sh` を使う |
-| `max_steps_per_wake` | `150` | 1 回の作業での LLM 呼び出し回数の上限。超えると受信箱に報告して止まる |
+| `max_steps_per_wake` | `150` | 1 回の作業での LLM 呼び出し回数の上限。超えると受信箱に報告して止まる（知らせには、取っていた shared task と最後のツール呼び出し 5 つを添える） |
 
 ### routines/<name>.md
 

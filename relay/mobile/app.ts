@@ -135,6 +135,18 @@ function updateBotControls() {
 // ---------------------------------------------------------------------------------------------
 // 判断待ち（approval / ask / secret / guest / deliverable / suggestion）
 
+/** 作業の上限で止まった知らせに添える、取っていた共有タスクと最後のツール呼び出し（daemon が task と recent に入れる） */
+function fuseDetail(p: any): string | undefined {
+  const lines: string[] = [];
+  if (typeof p.task === "string" && p.task) lines.push(`共有タスク: ${p.task}`);
+  const calls = Array.isArray(p.recent) ? p.recent : [];
+  if (calls.length) {
+    lines.push("最後のツール呼び出し（新しい順）:");
+    for (const c of calls) lines.push(`- ${c.name ?? ""}${c.arg ? ` ${c.arg}` : ""}`);
+  }
+  return lines.length ? lines.join("\n") : undefined;
+}
+
 function card(i: Item): HTMLElement {
   const p = i.payload_json ?? {};
   const tool: string | undefined = p.tool_name;
@@ -185,7 +197,9 @@ function card(i: Item): HTMLElement {
           ? p.body
           : failed
             ? p.question
-            : undefined;
+            : fuse
+              ? fuseDetail(p)
+              : undefined;
 
   const c = el("article", { className: "card" }, el("div", { className: "lead" }, `${nameOf(i.bot_id)} · ${lead}`), el("div", { className: "main" }, String(main)));
   // 成果物のブランチと置き場所（どこを開けばよいか）
@@ -193,7 +207,7 @@ function card(i: Item): HTMLElement {
     const meta = [p.branch, p.artifact_path].filter((s): s is string => typeof s === "string" && s.trim() !== "");
     if (meta.length) c.append(el("div", { className: "meta" }, ...meta.map((s) => el("code", {}, s.trim()))));
   }
-  if (detail) c.append(el(i.kind === "approval" ? "pre" : "div", { className: "detail" }, String(detail)));
+  if (detail) c.append(el(i.kind === "approval" || fuse ? "pre" : "div", { className: "detail" }, String(detail)));
   if (i.kind === "deliverable" && typeof p.diff === "string" && p.diff.trim()) {
     c.append(renderDiffElement(p.diff));
   }

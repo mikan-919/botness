@@ -154,6 +154,23 @@ If you cannot finish it, call `finish_task` with a summary starting with `BLOCKE
 /// ここに達するのはプロバイダが tool_choice を無視したときだけ
 const CONFIRM_STOP_MAX: usize = 3;
 
+/// 最後のツール呼び出し n 個（新しい順）。名前と、何に対してか（コマンドやパスなど、1 行目の 100 文字まで）
+pub fn recent_calls(entries: &[Entry], n: usize) -> Value {
+    let calls = entries.iter().rev().filter(|e| e.role == "assistant").flat_map(|e| e.payload["tool_calls"].as_array().cloned().unwrap_or_default().into_iter().rev());
+    let list: Vec<Value> = calls
+        .take(n)
+        .map(|c| {
+            let args = match &c["arguments"] {
+                Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                v => v.clone(),
+            };
+            let arg = ["cmd", "path", "query", "url", "scope", "target_bot", "name"].iter().find_map(|k| args[*k].as_str()).unwrap_or("");
+            json!({"name": c["name"], "arg": arg.lines().next().unwrap_or("").chars().take(100).collect::<String>()})
+        })
+        .collect();
+    json!(list)
+}
+
 /// LLM を呼ぶ必要があるか（最後のエントリが user / tool_result）
 pub fn needs_llm(entries: &[Entry]) -> bool {
     entries.iter().filter(|e| !is_compacted(e)).max_by_key(|e| e.seq).is_some_and(|e| e.role != "assistant")
@@ -519,13 +536,22 @@ impl Engine {
                 return Ok(WakeEnd::Done(text.to_string()));
             }
             if steps >= bot.cfg.max_steps_per_wake {
+                // 続けるかをその場で決められるように、取っている shared task と最後のツール呼び出しを添える
+                let task = bot.shared_task.lock().unwrap().clone().and_then(|(t, _)| self.store.with(|db| db.shared_task(&t)).ok().flatten()).map(|t| t.scope);
+                let mut payload = json!({
+                    "question": format!("{id} ran {steps} steps in one wake and was paused. Approve to continue, reply to give new instructions, or deny to stop."),
+                    "recent": recent_calls(&entries, 5),
+                });
+                if let Some(t) = task {
+                    payload["task"] = json!(t);
+                }
                 let item = self.store.with(|db| {
                     db.create_item(
                         id,
                         "ask",
                         true,
                         "max_steps_per_wake reached",
-                        &json!({"question": format!("{id} ran {steps} steps in one wake and was paused. Approve to continue, reply to give new instructions, or deny to stop.")}),
+                        &payload,
                         None,
                         None,
                         None,
@@ -1399,6 +1425,32 @@ mod tests {
         };
         let engine = Engine { home, store, host: Arc::new(TestHost), tracer: None };
         (dir, engine, rt, max_inflight)
+    }
+
+    #[test]
+    fn recent_calls_are_newest_first_with_what_they_touched() {
+        let e = |seq: u64, role: &str, payload: Value| Entry {
+            seq,
+            turn: 1,
+            role: role.into(),
+            request_id: None,
+            payload,
+            resource_key: None,
+            sha256: None,
+            ttl_turns: None,
+            lifecycle: EntryLifecycle::Active,
+            created_at: 0,
+        };
+        let entries = vec![
+            e(1, "assistant", json!({"tool_calls": [{"name": "fs_read", "arguments": {"path": "/workspace/a.js"}}, {"name": "bash", "arguments": "{\"cmd\": \"npm test\\nnpm run lint\"}"}]})),
+            e(2, "tool_result", json!({"content": "ok"})),
+            e(3, "assistant", json!({"tool_calls": [{"name": "web_search", "arguments": {"query": "x"}}]})),
+        ];
+        assert_eq!(
+            recent_calls(&entries, 2),
+            json!([{"name": "web_search", "arg": "x"}, {"name": "bash", "arg": "npm test"}])
+        );
+        assert_eq!(recent_calls(&entries[1..2], 5), json!([]));
     }
 
     #[tokio::test]

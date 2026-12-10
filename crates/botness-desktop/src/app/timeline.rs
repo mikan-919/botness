@@ -716,6 +716,8 @@ impl BotnessApp {
             "suggestion" => p["body"].as_str().map(String::from),
             "secret" => p["reason"].as_str().map(String::from),
             "ask" if failed => p["question"].as_str().map(String::from),
+            // 作業の上限で止まったときは、取っていた shared task と最後のツール呼び出し（続けるかをその場で決める材料）
+            "ask" if is_fuse => fuse_detail(p),
             _ => None,
         };
         // 承認を求められたコマンドや引数は、枠に入れて本文と分ける。成果物の説明などの文は Markdown として描き、
