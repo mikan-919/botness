@@ -1109,15 +1109,24 @@ impl BotnessApp {
 
     /// 人が使う端末。会話の列の一番下に出す。押すとキー入力を受け取り、ホイールで過去の行を遡る
     pub(super) fn render_term(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let sel = self.model.selected.clone();
+        let sel = self.model.selected.clone()?;
         let mono = cx.theme().mono_font_family.clone();
-        // 閉じたばかりなら、閉じる動きの間だけ前の端末を描く
-        let closing = if self.term.is_some() { None } else { self.term_closing.as_ref().map(|(_, at)| *at).filter(|at| at.elapsed() < MORPH) };
-        let tv = match closing {
-            None => self.term.as_mut(),
-            Some(_) => self.term_closing.as_mut().map(|(t, _)| t),
-        }
-        .filter(|tv| Some(&tv.bot_id) == sel.as_ref())?;
+        // 欄を出している Bot の、見せているタブ。隠したばかりや最後のタブを閉じたばかりなら、閉じる動きの間だけ描く
+        let shown = self.term_shown.contains(&sel);
+        let hiding = self.term_hidden_at.as_ref().filter(|(b, at)| !shown && *b == sel && at.elapsed() < MORPH).map(|(_, at)| *at);
+        let closed = self.term_closing.as_ref().filter(|(t, at)| !shown && hiding.is_none() && t.bot_id == sel && at.elapsed() < MORPH).map(|(_, at)| *at);
+        let closing = hiding.or(closed);
+        // タブの並び（この Bot の端末）。押すとそのタブに移り、× で閉じる
+        let tabs: Vec<(String, bool)> = self.terms.iter().filter(|t| t.bot_id == sel).map(|t| (t.id.clone(), t.exited)).collect();
+        let cur_id = self.term_tab.get(&sel).cloned();
+        let tv = if closed.is_some() {
+            self.term_closing.as_mut().map(|(t, _)| t)?
+        } else if shown || hiding.is_some() {
+            let id = cur_id.clone()?;
+            self.terms.iter_mut().find(|t| t.id == id)?
+        } else {
+            return None;
+        };
         // 前のフレームで描いた枠から桁数と行数を出し、変わったら botnessd に伝える
         let b = tv.bounds.get();
         let mut resize = None;
@@ -1150,21 +1159,94 @@ impl BotnessApp {
             self.send(m);
         }
         let click_focus = focus.clone();
+        // タブの行（T3 Code・Orca の端末のタブ）。上の線をドラッグして欄の高さを変える
+        let tab_row = h_flex()
+            .relative()
+            .h(px(TERM_TABS_H))
+            .flex_none()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .bg(bg)
+            .border_t_1()
+            .border_color(c(pal::LINE))
+            .text_xs()
+            .children(tabs.into_iter().enumerate().map(|(i, (id, dead))| {
+                let active = Some(&id) == cur_id.as_ref();
+                let (pick, close, bot) = (id.clone(), id.clone(), sel.clone());
+                h_flex()
+                    .id(SharedString::from(format!("term-tab-{id}")))
+                    .h(px(22.))
+                    .pl_2()
+                    .pr_0p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(dead, |d| d.opacity(0.55))
+                    .when(active, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                    .when(!active, |d| d.text_color(c(pal::FAINT)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                    .child(Icon::new(IconName::SquareTerminal).size_3())
+                    .child(tf("Terminal {n}", &[("n", &(i + 1))]))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("term-close-{id}")))
+                            .p_0p5()
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(c(pal::HOVER)))
+                            .child(Icon::new(IconName::Close).size_3())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.close_term(&close, window, cx);
+                                cx.stop_propagation();
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(t) = this.terms.iter().find(|t| t.id == pick) {
+                            window.focus(&t.focus);
+                        }
+                        this.term_tab.insert(bot.clone(), pick.clone());
+                        cx.notify();
+                    }))
+            }))
+            .child(
+                div()
+                    .id("term-new")
+                    .p_1()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .text_color(c(pal::FAINT))
+                    .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                    .child(Icon::new(IconName::Plus).size_3p5())
+                    .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("New terminal")).build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_term(window, cx))),
+            )
+            .child(
+                div()
+                    .id("term-resize")
+                    .absolute()
+                    .top(px(-3.))
+                    .left_0()
+                    .w_full()
+                    .h(px(6.))
+                    .cursor_row_resize()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.drag = Some(Drag::Term);
+                        cx.stop_propagation();
+                    })),
+            );
         Some(
-            div().flex_none().overflow_hidden().child(
+            v_flex().flex_none().overflow_hidden().child(tab_row).child(
             div()
                 .id("terminal")
                 .key_context("Terminal")
                 .track_focus(&focus)
                 .relative()
-                // 会話の列の下に付けた引き出し。上の線をドラッグして高さを変える
-                .h(px(height))
+                // 会話の列の下に付けた引き出し（高さはタブの行を含めて term_height）
+                .h(px(height - TERM_TABS_H))
                 .flex_none()
                 .p(px(TERM_PAD))
                 .overflow_hidden()
                 .bg(bg)
-                .border_t_1()
-                .border_color(c(pal::LINE))
                 .font_family(mono)
                 .text_size(px(TERM_FONT))
                 .line_height(px(TERM_LINE))
@@ -1184,7 +1266,8 @@ impl BotnessApp {
                     cx.stop_propagation();
                 }))
                 .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
-                    if let Some(tv) = this.term.as_mut() {
+                    let id = this.model.selected.as_ref().and_then(|b| this.term_tab.get(b)).cloned();
+                    if let Some(tv) = this.terms.iter_mut().find(|t| Some(&t.id) == id.as_ref()) {
                         let n = (f32::from(ev.delta.pixel_delta(window.line_height()).y) / TERM_LINE).round() as isize;
                         let cur = tv.parser.screen().scrollback() as isize;
                         tv.parser.set_scrollback((cur + n).max(0) as usize);
@@ -1194,20 +1277,6 @@ impl BotnessApp {
                 .children(lines)
                 .when(exited, |d| d.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
                 .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
-                .child(
-                    div()
-                        .id("term-resize")
-                        .absolute()
-                        .top(px(-3.))
-                        .left_0()
-                        .w_full()
-                        .h(px(6.))
-                        .cursor_row_resize()
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.drag = Some(Drag::Term);
-                            cx.stop_propagation();
-                        })),
-                )
             )
             // 開いたときは高さを 0 から伸ばし、会話もそれに合わせて押し上がる（中の端末の大きさは変えない）
             .with_animation(
@@ -1365,7 +1434,7 @@ impl BotnessApp {
             })
         };
         let ws = tool("tb-workspace", Icon::new(IconName::PanelRight), t("Workspace"), self.ws_open).on_click(cx.listener(|this, _, _, cx| this.toggle_ws(cx)));
-        let term = tool("tb-terminal", Icon::new(IconName::SquareTerminal), t("Terminal"), self.term.is_some()).on_click(cx.listener(|this, _, window, cx| this.toggle_term(window, cx)));
+        let term = tool("tb-terminal", Icon::new(IconName::SquareTerminal), t("Terminal"), self.model.selected.as_ref().is_some_and(|b| self.term_shown.contains(b))).on_click(cx.listener(|this, _, window, cx| this.toggle_term(window, cx)));
         let id = b.bot_id.clone();
         let settings = tool("tb-settings", Icon::new(IconName::Settings), t("Edit settings"), self.settings.is_some())
             .on_click(cx.listener(move |this, _, window, cx| {

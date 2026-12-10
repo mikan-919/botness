@@ -3,7 +3,7 @@
 
 use gpui::{actions, Action, App, KeyBinding};
 
-actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, ToggleWorkspace, NextBot, PrevBot, NewLine, SwitchModel, CycleMode]);
+actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, NewTerminal, ToggleWorkspace, NextBot, PrevBot, NewLine, SwitchModel, CycleMode]);
 
 /// サイドバーの並びで n 番目（0 から）の Bot を開く（Ctrl+1〜9）
 #[derive(Action, Clone, PartialEq)]
@@ -22,6 +22,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(&format!("{m}-shift-e"), OpenEvents, ctx),
         KeyBinding::new(&format!("{m}-shift-i"), OpenInbox, ctx),
         KeyBinding::new(&format!("{m}-`"), ToggleTerminal, Some("BotnessApp")),
+        KeyBinding::new(&format!("{m}-shift-`"), NewTerminal, Some("BotnessApp")),
         KeyBinding::new(&format!("{m}-b"), ToggleWorkspace, ctx),
         KeyBinding::new("alt-down", NextBot, ctx),
         KeyBinding::new("alt-up", PrevBot, ctx),

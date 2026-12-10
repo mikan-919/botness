@@ -38,7 +38,9 @@ impl BotnessApp {
         self.older_end.clear();
         self.ws = None;
         self.diff_pane = None;
-        self.term = None;
+        self.terms.clear();
+        self.term_tab.clear();
+        self.term_shown.clear();
         self.split_bot = None;
         self.review = None;
         self.settings = None;

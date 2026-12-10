@@ -150,6 +150,8 @@ const TERM_FONT: f32 = 13.;
 const TERM_LINE: f32 = 18.;
 const TERM_HEIGHT: f32 = 300.;
 const TERM_PAD: f32 = 16.;
+/// 端末の欄の上のタブの行の高さ
+const TERM_TABS_H: f32 = 30.;
 const TERM_SCROLLBACK: usize = 2000;
 
 /// ドラッグで大きさを変えている境目
@@ -388,9 +390,14 @@ pub struct BotnessApp {
     expanded: HashSet<String>,
     /// 開閉を切り替えた時刻。押した直後だけ矢印の回転と中身の現れ方を補間する
     toggled: HashMap<String, std::time::Instant>,
-    /// 開いている端末（選んでいる Bot のもの）
-    term: Option<TermView>,
-    /// 閉じたばかりの端末と閉じた時刻（閉じる動きの間だけ描く）
+    /// 開いている端末（全 Bot。Bot を切り替えても、欄を隠しても動き続ける）。並びはタブの並び
+    terms: Vec<TermView>,
+    /// Bot ごとの、見せている端末（タブ）の id
+    term_tab: HashMap<String, String>,
+    /// 端末の欄を出している Bot（Ctrl+` で出し入れする）と、最後に隠した Bot と時刻（隠す動きの間だけ描く）
+    term_shown: HashSet<String>,
+    term_hidden_at: Option<(String, std::time::Instant)>,
+    /// 最後の端末を閉じたときの端末と閉じた時刻（閉じる動きの間だけ描く）
     term_closing: Option<(TermView, std::time::Instant)>,
     /// サイドバーで選んでいる Bot の行と、前に選んでいた行・切り替えた時刻（背景を滑らせる）
     sel_ix: Option<usize>,
@@ -751,7 +758,10 @@ impl BotnessApp {
             setup,
             expanded: HashSet::new(),
             toggled: HashMap::new(),
-            term: None,
+            terms: vec![],
+            term_tab: HashMap::new(),
+            term_shown: HashSet::new(),
+            term_hidden_at: None,
             term_closing: None,
             sel_ix: None,
             sel_from: None,
@@ -789,6 +799,10 @@ impl BotnessApp {
                 self.model.status.clear();
                 // 切れる前に頼んだ前の記録の返事は来ないので、もう一度頼めるようにする
                 self.older_req.clear();
+                // 切れる前に開いた端末は、daemon の側で閉じている
+                for t in &mut self.terms {
+                    t.exited = true;
+                }
             }
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
             Incoming::Notice(s) => self.model.set_status(s),
@@ -919,12 +933,12 @@ impl BotnessApp {
                 }
                 DaemonToTui::TermOutput { term_id, data } => {
                     use base64::Engine as _;
-                    if let (Some(t), Ok(b)) = (self.term.as_mut().filter(|t| t.id == term_id), base64::engine::general_purpose::STANDARD.decode(data.as_bytes())) {
+                    if let (Some(t), Ok(b)) = (self.terms.iter_mut().find(|t| t.id == term_id), base64::engine::general_purpose::STANDARD.decode(data.as_bytes())) {
                         t.parser.process(&b);
                     }
                 }
                 DaemonToTui::TermExit { term_id } => {
-                    if let Some(t) = self.term.as_mut().filter(|t| t.id == term_id) {
+                    if let Some(t) = self.terms.iter_mut().find(|t| t.id == term_id) {
                         t.exited = true;
                     }
                 }
@@ -1065,10 +1079,6 @@ impl BotnessApp {
             }
         }
         let _ = botness_client::save_setting("selected_bot", &id);
-        // 別の Bot に移ったら、前の Bot の端末は閉じる
-        if self.term.as_ref().is_some_and(|t| t.bot_id != id) {
-            self.close_term();
-        }
         // Bot を選んだら全体の設定画面から会話に戻る
         self.app_settings = false;
         self.inbox = false;
@@ -1114,7 +1124,7 @@ impl BotnessApp {
 
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする。pick:<n> はパレットの n 番目を選ぶ）。
-    /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
+    /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / newterm（端末のタブを足す） / closeterm（見せているタブを閉じる） / model / type:<入力欄の文> / split:<bot> / task:<番号> /
     /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / rewindask:<目印の番号>（ここまで戻すの確かめの行） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
     /// sample:<ask|approval|secret|deliverable>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
     /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）/ ctx:<トークン>（文脈の目盛り）/ userimg:<PNG のパス>（画像を添えた人の発言）/ diff（見本の差分）
@@ -1182,6 +1192,13 @@ impl BotnessApp {
                 }
                 "ws" => self.toggle_ws(cx),
                 "term" => self.toggle_term(window, cx),
+                "newterm" => self.new_term(window, cx),
+                // 見せている端末のタブを閉じる（× を押したのと同じ）
+                "closeterm" => {
+                    if let Some(id) = self.model.selected.as_ref().and_then(|b| self.term_tab.get(b)).cloned() {
+                        self.close_term(&id, window, cx);
+                    }
+                }
                 "model" => self.toggle_model_picker(window, cx),
                 "type" => {
                     // \n は改行にする（複数行の入力欄の見た目を確かめる）
@@ -1788,12 +1805,12 @@ impl BotnessApp {
     /// `.botness/project.toml` のスクリプトをコンテナ端末でワンクリック実行する
     fn run_project_script(&mut self, repo: String, cmd: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bot_id) = self.model.selected.clone() else { return };
-        let need_open = !self.term.as_ref().is_some_and(|t| t.bot_id == bot_id && !t.exited);
+        // 見せている端末が動いていればそこで、無いか終わっていれば新しいタブで走らせる
+        let need_open = !self.cur_term(&bot_id).is_some_and(|t| !t.exited);
         if need_open {
-            if self.term.is_some() {
-                self.close_term();
-            }
-            self.toggle_term(window, cx);
+            self.new_term(window, cx);
+        } else {
+            self.term_shown.insert(bot_id);
         }
         let line = if repo == "." { format!("{cmd}\n") } else { format!("cd {repo} && {cmd}\n") };
         if need_open {
@@ -2084,12 +2101,30 @@ impl BotnessApp {
         }
     }
 
-    /// 選んでいる Bot の端末を開く。開いていれば閉じる
+    /// Bot の見せている端末（タブ）
+    pub(super) fn cur_term(&self, bot: &str) -> Option<&TermView> {
+        let id = self.term_tab.get(bot)?;
+        self.terms.iter().find(|t| &t.id == id)
+    }
+
+    /// 選んでいる Bot の端末の欄を出し入れする（隠しても端末は動き続ける）。端末が無ければ開く
     fn toggle_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.close_term() {
-            cx.notify();
-            return;
+        let Some(bot) = self.model.selected.clone() else { return };
+        if self.term_shown.remove(&bot) {
+            self.term_hidden_at = Some((bot, std::time::Instant::now()));
+            self.prompt.update(cx, |s, cx| s.focus(window, cx));
+        } else if let Some(focus) = self.cur_term(&bot).map(|t| t.focus.clone()) {
+            self.term_shown.insert(bot);
+            self.term_hidden_at = None;
+            window.focus(&focus);
+        } else {
+            self.new_term(window, cx);
         }
+        cx.notify();
+    }
+
+    /// 選んでいる Bot の端末を新しいタブで開き、欄に出す
+    fn new_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bot_id) = self.model.selected.clone() else { return };
         let id = format!("term-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
         let (cols, rows) = (100, 16);
@@ -2097,7 +2132,10 @@ impl BotnessApp {
         let focus = cx.focus_handle();
         window.focus(&focus);
         self.term_closing = None;
-        self.term = Some(TermView {
+        self.term_hidden_at = None;
+        self.term_tab.insert(bot_id.clone(), id.clone());
+        self.term_shown.insert(bot_id.clone());
+        self.terms.push(TermView {
             id,
             bot_id,
             parser: vt100::Parser::new(rows, cols, TERM_SCROLLBACK),
@@ -2109,24 +2147,38 @@ impl BotnessApp {
         cx.notify();
     }
 
-    /// 端末を閉じる。開いていなければ false
-    fn close_term(&mut self) -> bool {
-        match self.term.take() {
-            Some(t) => {
-                if !t.exited {
-                    self.send(TuiToDaemon::TermClose { term_id: t.id.clone() });
-                }
-                // 閉じる動きの間だけ描き続ける
-                self.term_closing = Some((t, std::time::Instant::now()));
-                true
-            }
-            None => false,
+    /// 端末（タブ）を閉じる。見せていたタブなら同じ Bot の隣のタブに移り、最後の 1 つなら欄も閉じる
+    pub(super) fn close_term(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.terms.iter().position(|t| t.id == id) else { return };
+        let t = self.terms.remove(i);
+        if !t.exited {
+            self.send(TuiToDaemon::TermClose { term_id: t.id.clone() });
         }
+        let bot = t.bot_id.clone();
+        if self.term_tab.get(&bot) == Some(&t.id) {
+            let next = self.terms[..i].iter().rev().chain(&self.terms[i..]).find(|x| x.bot_id == bot).map(|x| (x.id.clone(), x.focus.clone()));
+            match next {
+                Some((next, focus)) => {
+                    self.term_tab.insert(bot, next);
+                    window.focus(&focus);
+                }
+                None => {
+                    self.term_tab.remove(&bot);
+                    // 閉じる動きの間だけ描き続ける
+                    if self.term_shown.remove(&bot) {
+                        self.term_closing = Some((t, std::time::Instant::now()));
+                    }
+                    self.prompt.update(cx, |s, cx| s.focus(window, cx));
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn term_send(&mut self, bytes: &[u8]) {
         use base64::Engine as _;
-        if let Some(t) = self.term.as_mut().filter(|t| !t.exited) {
+        let id = self.model.selected.as_ref().and_then(|b| self.term_tab.get(b)).cloned();
+        if let Some(t) = self.terms.iter_mut().find(|t| Some(&t.id) == id.as_ref() && !t.exited) {
             // 入力したら最新の画面に戻す
             t.parser.set_scrollback(0);
             let msg = TuiToDaemon::TermInput { term_id: t.id.clone(), data: base64::engine::general_purpose::STANDARD.encode(bytes) };
@@ -2706,7 +2758,7 @@ impl Render for BotnessApp {
                 // 2 Bot 分割中は Workspace カードを自動収納して会話が重ならないようにする
                 let card_shown = !has_split && sel.is_some() && wide && (self.ws_open || ws_closing.is_some());
                 let avoid = if !has_split && sel.is_some() && wide && self.ws_open { DETAILS_W + DETAILS_GAP + DETAILS_CLEARANCE } else { 0. };
-                let term_h = if self.term.is_some() { self.term_height } else { 0. };
+                let term_h = if sel.as_ref().is_some_and(|b| self.term_shown.contains(b)) { self.term_height } else { 0. };
                 let card = sel.clone().filter(|_| card_shown).map(|bot| {
                     let top = SIDE_TOP + DETAILS_GAP;
                     div()
@@ -2935,6 +2987,7 @@ impl Render for BotnessApp {
             .on_action(cx.listener(|this, _: &crate::keys::OpenEvents, _, cx| this.open_activity(cx)))
             .on_action(cx.listener(|this, _: &crate::keys::OpenInbox, _, cx| this.open_inbox(cx)))
             .on_action(cx.listener(|this, _: &crate::keys::ToggleTerminal, window, cx| this.toggle_term(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::NewTerminal, window, cx| this.new_term(window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::ToggleWorkspace, _, cx| this.toggle_ws(cx)))
             .on_action(cx.listener(|this, _: &crate::keys::NextBot, window, cx| this.step_bot(1, window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::PrevBot, window, cx| this.step_bot(-1, window, cx)))

@@ -262,6 +262,8 @@ const JA: &[(&str, &str)] = &[
     ("Background task", "バックグラウンド"),
     ("Terminal", "ターミナル"),
     ("[exited]", "[終了しました]"),
+    ("Terminal {n}", "ターミナル {n}"),
+    ("New terminal", "新しいターミナル"),
     ("Searched the web for", "ウェブ検索"),
     ("Searching the web", "ウェブを検索中"),
     ("Ran {n} command(s)", "{n} 個のコマンドを実行しました"),
