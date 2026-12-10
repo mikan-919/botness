@@ -48,7 +48,8 @@ impl BotnessApp {
             parts.push(div().flex_none().text_color(c(pal::AMBER)).child(format!("· {}", t("Waiting on you"))).into_any_element());
         }
         let color = if err { c(pal::ROSE) } else { c(pal::MUTED) };
-        let body: Option<AnyElement> = result.map(|r| match superseded_reason(&r) {
+        // 要約で文脈から外した（compacted）結果は中身が残っているので、そのまま見せる
+        let body: Option<AnyElement> = result.map(|r| match superseded_reason(&r).filter(|r| r != "compacted") {
             Some(reason) => div().text_xs().italic().text_color(c(pal::FAINT)).child(cleared_reason(&reason)).into_any_element(),
             None => {
                 let content = r.payload["content"].as_str().unwrap_or("").trim_end();
@@ -479,7 +480,51 @@ impl BotnessApp {
         Some(rail.into_any_element())
     }
 
+    /// 選んでいる Bot の前の記録を読み足す（頼んでいる間と、最初まで読んだ後は頼まない）
+    pub(super) fn load_older(&mut self) {
+        let Some(bot) = self.model.selected.clone() else { return };
+        if self.older_req.contains_key(&bot) || self.older_end.contains(&bot) {
+            return;
+        }
+        let Some(first) = self.model.timelines.get(&bot).and_then(|t| t.first()).map(|e| e.seq) else { return };
+        self.older_req.insert(bot.clone(), first);
+        self.send(TuiToDaemon::GetBotTimeline { bot_id: bot, before_seq: Some(first), limit: OLDER_PAGE, include_superseded: true });
+    }
+
+    /// 上に戻って読んでいる間だけ出す、いちばん下（最新）へ戻るボタン（T3 Code の会話の下の矢印）
+    pub(super) fn render_jump_latest(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.list.logical_scroll_top().item_ix >= self.rows.len() {
+            return None;
+        }
+        let button = div()
+            .id("jump-latest")
+            .occlude()
+            .size(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(c(pal::SURFACE))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .shadow_lg()
+            .cursor_pointer()
+            .text_color(c(pal::MUTED))
+            .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
+            .child(Icon::new(IconName::ArrowDown).size_4())
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Jump to latest")).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.list.scroll_to(ListOffset { item_ix: this.rows.len(), offset_in_item: px(0.) });
+                cx.notify();
+            }));
+        Some(h_flex().absolute().left_0().right_0().bottom(px(16.)).justify_center().child(button).into_any_element())
+    }
+
     pub(super) fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // 一番上の行を描くのは、上の端が見える（先に描く分の範囲に入った）とき。前の記録を読み足しておく
+        if ix == 0 {
+            self.load_older();
+        }
         let row = match self.rows.get(ix).cloned() {
             Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
                 Some(e) => self.render_entry(&e, window, cx),

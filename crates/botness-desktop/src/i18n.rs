@@ -497,6 +497,7 @@ const JA: &[(&str, &str)] = &[
     ("{bot} is now in {mode} mode", "{bot} を {mode} モードにしました"),
     ("Theme", "テーマ"),
     ("Theme: {name}", "テーマ: {name}"),
+    ("Jump to latest", "最新へ"),
     // 2 つ目の Bot を並べる表示
     ("Open side by side", "横に並べて開く"),
     ("Swap", "入れ替える"),

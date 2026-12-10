@@ -279,7 +279,8 @@ impl Model {
             .get(id)
             .into_iter()
             .flatten()
-            .filter(|e| e.role != "tool_result" && botness_client::superseded_reason(e).as_deref() != Some("compacted"));
+            // 要約して Bot の文脈から外した（compacted）やり取りも、人が遡れるように残す（要約した位置には区切りの線が出る）
+            .filter(|e| e.role != "tool_result");
         for e in shown {
             match (e.role.as_str(), rows.last_mut()) {
                 ("assistant", Some(Row::Group { seqs, .. })) => seqs.push(e.seq),

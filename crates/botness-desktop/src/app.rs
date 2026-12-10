@@ -101,6 +101,8 @@ const QUIET_SECS: u64 = 20;
 const TOOLBAR_TOP: f32 = 12.;
 /// 全 Bot の出来事を取る件数
 const ACTIVITY_LIMIT: u32 = 150;
+/// 会話の上の端に近づいたときに読み足す、前の記録の件数
+const OLDER_PAGE: usize = 200;
 /// Workspace のカード（T3 Code の詳細の欄）の幅、右と上の間、会話の列との間
 const DETAILS_W: f32 = 280.;
 const DETAILS_GAP: f32 = 12.;
@@ -348,6 +350,11 @@ pub struct BotnessApp {
     find_cur: usize,
     /// 会話を遡る目印のうち、乗せている目印の番号
     mark_hover: Option<usize>,
+    /// 会話の上の端に近づいたら前の記録を読み足す。頼んでいる Bot と、そのとき一番古かった seq。最初まで読んだ Bot
+    older_req: HashMap<String, u64>,
+    older_end: HashSet<String>,
+    /// 選んでいる Bot の前の記録が届いた（次に行を並べ直すとき、見ている場所を保つ）
+    older_arrived: bool,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -682,6 +689,9 @@ impl BotnessApp {
             find_hits: vec![],
             find_cur: 0,
             mark_hover: None,
+            older_req: HashMap::new(),
+            older_end: HashSet::new(),
+            older_arrived: false,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -724,6 +734,8 @@ impl BotnessApp {
                 self.model.route = route;
                 self.model.daemon_host = None;
                 self.model.status.clear();
+                // 切れる前に頼んだ前の記録の返事は来ないので、もう一度頼めるようにする
+                self.older_req.clear();
             }
             Incoming::Disconnected(why) => self.model.conn = Conn::Disconnected(why),
             Incoming::Notice(s) => self.model.set_status(s),
@@ -857,6 +869,16 @@ impl BotnessApp {
                     {
                         self.send(TuiToDaemon::GetActivity { limit: ACTIVITY_LIMIT });
                     }
+                    // 頼んだ前の記録の返事（頼んだ位置より前の行だけが来る）。1 回分に足りなければ最初まで読んだ
+                    if let DaemonToTui::BotTimeline { bot_id, entries } = &ev {
+                        if self.older_req.get(bot_id).is_some_and(|before| entries.iter().all(|e| e.seq < *before)) {
+                            self.older_req.remove(bot_id);
+                            if entries.len() < OLDER_PAGE {
+                                self.older_end.insert(bot_id.clone());
+                            }
+                            self.older_arrived = self.model.selected.as_ref() == Some(bot_id);
+                        }
+                    }
                     // アプリが前に出ていないときは、人の判断が要ることと作業が終わったことを OS の通知で知らせる
                     if !window.is_window_active() {
                         match &ev {
@@ -894,17 +916,19 @@ impl BotnessApp {
     fn sync_rows(&mut self) {
         let new = self.model.rows();
         let touched = std::mem::take(&mut self.model.touched);
-        Self::sync_list(&mut self.rows, &mut self.list, new, touched);
+        let older = std::mem::take(&mut self.older_arrived);
+        Self::sync_list(&mut self.rows, &mut self.list, new, touched, older);
         if let Some(split_id) = self.split_bot.clone() {
             let snew = self.model.rows_for(&split_id);
-            Self::sync_list(&mut self.split_rows, &mut self.split_list, snew, touched);
+            Self::sync_list(&mut self.split_rows, &mut self.split_list, snew, touched, false);
         } else if !self.split_rows.is_empty() {
             self.split_rows.clear();
             self.split_list.reset(0);
         }
     }
 
-    fn sync_list(rows: &mut Vec<Row>, list: &mut ListState, new: Vec<Row>, touched: bool) {
+    /// older は、前の記録を読み足した直後か（行が先頭に足されたなら、見ている場所を保つ）
+    fn sync_list(rows: &mut Vec<Row>, list: &mut ListState, new: Vec<Row>, touched: bool, older: bool) {
         let live = |rows: &[Row]| matches!(rows.last(), Some(Row::Group { live: true, .. }));
         if new == *rows {
             let n = new.len();
@@ -918,7 +942,12 @@ impl BotnessApp {
         }
         let old = std::mem::replace(rows, new);
         let keep = old.iter().zip(rows.iter()).take_while(|(a, b)| a == b).count();
-        if keep == 0 {
+        if let Some(added) = older.then(|| prepended(&old, rows)).flatten() {
+            // 前の記録を読み足した。見ていた行を足した分だけ下にずらして、同じところを見せ続ける
+            let top = list.logical_scroll_top();
+            list.reset(rows.len());
+            list.scroll_to(ListOffset { item_ix: top.item_ix + added, offset_in_item: top.offset_in_item });
+        } else if keep == 0 {
             list.reset(rows.len());
         } else if touched {
             // 既存の行の中身も変わった（ツールの結果が届いた）ので全体を測り直す
@@ -993,13 +1022,23 @@ impl BotnessApp {
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
-    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
+    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
     /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
-    /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）
+    /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
-        for step in demo.split(',') {
+        let steps: Vec<&str> = demo.split(',').collect();
+        for (i, step) in steps.iter().enumerate() {
             let (cmd, arg) = step.split_once(':').unwrap_or((step, ""));
             match cmd {
+                "sleep" => {
+                    let (secs, rest) = (arg.parse().unwrap_or(1), steps[i + 1..].join(","));
+                    cx.spawn_in(window, async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(secs)).await;
+                        let _ = this.update_in(cx, |this, window, cx| this.run_demo(&rest, window, cx));
+                    })
+                    .detach();
+                    break;
+                }
                 "bot" => self.select_bot(arg.to_string(), window, cx),
                 "palette" => {
                     self.open_palette(window, cx);
@@ -1093,6 +1132,8 @@ impl BotnessApp {
                 }
                 // 畳んだ行を開く（expanded の鍵。dock-done-open など）
                 "open" => self.toggle(arg.to_string(), cx),
+                // 会話の一番上まで送る（前の記録を読み足すのを確かめる）
+                "top" => self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) }),
                 _ => {}
             }
         }
@@ -2514,7 +2555,15 @@ impl Render for BotnessApp {
                             .min_h_0()
                             .pr(px(avoid))
                             .children(self.render_find(cx))
-                            .child(div().flex_1().min_h_0().relative().child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4()).children(self.render_marks(cx)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .relative()
+                                    .child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4())
+                                    .children(self.render_marks(cx))
+                                    .children(self.render_jump_latest(cx)),
+                            )
                             .children(self.render_activity().map(centered))
                             .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
                             .when(sel.is_some(), |d| {
@@ -2780,6 +2829,23 @@ mod tests {
         assert_eq!(unseen_reply(&events, "b", None, 25), None);
         assert_eq!(unseen_reply(&events, "b", None, 24), Some(25));
         assert_eq!(unseen_reply(&events, "c", None, 0), None);
+    }
+
+    #[test]
+    fn prepending_older_rows_is_told_apart_from_other_changes() {
+        use super::prepended;
+        use crate::model::Row;
+        let g = |s: &[u64]| Row::Group { seqs: s.to_vec(), live: false };
+        let old = vec![g(&[5, 6]), Row::Entry(7), g(&[8])];
+        // 前に 2 行足した
+        assert_eq!(prepended(&old, &[Row::Entry(3), g(&[4]), g(&[5, 6]), Row::Entry(7), g(&[8])]), Some(2));
+        // 前の作業が先頭のまとまりに入った（先頭の行が変わり、行の数は増えないこともある）
+        assert_eq!(prepended(&old, &[g(&[4, 5, 6]), Row::Entry(7), g(&[8])]), Some(0));
+        assert_eq!(prepended(&old, &[Row::Entry(2), g(&[4, 5, 6]), Row::Entry(7), g(&[8])]), Some(1));
+        // 末尾に足した・同じ・初めて読んだときは、足しただけではない
+        assert_eq!(prepended(&old, &[g(&[5, 6]), Row::Entry(7), g(&[8, 9])]), None);
+        assert_eq!(prepended(&old, &old), None);
+        assert_eq!(prepended(&[], &old), None);
     }
 
     #[test]

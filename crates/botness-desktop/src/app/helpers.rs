@@ -410,6 +410,13 @@ pub(super) fn set_text_end(s: &mut InputState, text: impl Into<SharedString>, wi
     s.set_cursor_position(pos, window, cx);
 }
 
+/// 会話の行の先頭に行が足されただけなら、足した数。前の先頭の行は、前に足された作業と 1 つになって変わることがあるので、
+/// 2 行目から後が新しい行の末尾にそろえば足しただけとみる
+pub(super) fn prepended(old: &[Row], new: &[Row]) -> Option<usize> {
+    let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    (!old.is_empty() && old.first() != new.first() && new.len() >= old.len() && tail + 1 >= old.len()).then(|| new.len() - old.len())
+}
+
 /// ↑（up）か ↓ で入力欄に出す、前に送った発言。hist は古い順。入力欄が空なら ↑ で最後の発言、
 /// 入力欄が履歴の発言そのものなら 1 つ前か後（後が無ければ空）。それ以外は None（書きかけの文は替えない）
 pub(super) fn recall(hist: &[String], cur: &str, up: bool) -> Option<String> {

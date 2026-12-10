@@ -34,6 +34,8 @@ impl BotnessApp {
         let _ = self.ctl.send(Control::Switch(Some(env)));
         self.model = Model::new();
         self.activity.clear();
+        self.older_req.clear();
+        self.older_end.clear();
         self.ws = None;
         self.diff_pane = None;
         self.term = None;
