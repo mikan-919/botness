@@ -115,6 +115,8 @@ impl BotnessApp {
         let blocking: usize = bots.iter().map(|b| b.open_blocking_items).sum();
         // 見出しの状態は、いちばん目を引くもの（エラー > 判断待ち > 作業中）。休んでいるだけなら何も出さない
         let status = [BotStatus::Error, BotStatus::WaitingItem, BotStatus::Running].into_iter().find(|s| bots.iter().any(|b| b.status == *s)).unwrap_or(BotStatus::Idle);
+        // 閉じているときは、メンバーのどれかが見た後に返答していれば見出しを未読にする（開いていればメンバーの行に出る）
+        let unread = !open && bots.iter().any(|b| self.bot_unread(&b.bot_id));
         let key = format!("group-{name}");
         let toggle = name.clone();
         // T3 Code のフォルダの見出しと同じく、名前は中太の明るい字にしてメンバーの行と分ける
@@ -128,9 +130,18 @@ impl BotnessApp {
             .cursor_pointer()
             .hover(|s| s.bg(c(pal::HOVER)))
             .child(div().w(px(ROW_ICON)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
-            .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT).opacity(0.9)).child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(if unread { c(pal::TEXT) } else { c(pal::TEXT).opacity(0.9) })
+                    .child(name),
+            )
             .when(blocking > 0, |d| d.child(badge(blocking, true)))
-            .child(status_dot(("group-dot", rix), status))
+            .child(if unread && status == BotStatus::Idle { unread_dot() } else { status_dot(("group-dot", rix), status) })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.collapsed_groups.remove(&toggle) {
                     this.collapsed_groups.insert(toggle.clone());
@@ -171,8 +182,10 @@ impl BotnessApp {
                 Some(n) => format!("#{n}"),
                 None => b.name.clone(),
             };
+            // 見た後に返答した Bot は、名前を太く明るくして印を付ける
+            let unread = self.bot_unread(&b.bot_id);
             // コンテナを止めた Bot は名前を薄くする
-            let name_color = if is_sel {
+            let name_color = if is_sel || unread {
                 c(pal::TEXT)
             } else if b.status == BotStatus::Stopped {
                 c(pal::FAINT)
@@ -180,7 +193,8 @@ impl BotnessApp {
                 c(pal::MUTED)
             };
             // T3 Code の一覧と同じく、選んでいない・動いていない Bot のアバターは薄くして一歩下げる（行に乗せると戻す）
-            let recede = !is_sel && matches!(b.status, BotStatus::Idle | BotStatus::Sleeping | BotStatus::Stopped);
+            let resting = matches!(b.status, BotStatus::Idle | BotStatus::Sleeping | BotStatus::Stopped);
+            let recede = !is_sel && !unread && resting;
             h_flex()
                 .id(("bot", ix))
                 // 横に並べて開くボタンは、行に乗せたときと開いているときだけ出す
@@ -200,7 +214,7 @@ impl BotnessApp {
                             .when(recede, |a| a.opacity(0.5).group_hover("bot-row", |s| s.opacity(1.))),
                     )
                 })
-                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(name_color).child(label))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(name_color).when(unread, |d| d.font_weight(FontWeight::SEMIBOLD)).child(label))
                 .when(!is_sel, |d| {
                     d.child(
                         div()
@@ -219,8 +233,12 @@ impl BotnessApp {
                     )
                 })
                 .when(b.open_blocking_items > 0, |d| d.child(badge(b.open_blocking_items, true)))
-                // 休んでいる・待機中は印を出さない（作業中・判断待ち・エラーだけが目に入るように）
-                .child(status_dot(("dot", ix), if b.status == BotStatus::Sleeping { BotStatus::Idle } else { b.status }))
+                // 休んでいる・待機中は印を出さない（作業中・判断待ち・エラーだけが目に入るように）。見た後に返答していれば未読の印
+                .child(match b.status {
+                    _ if unread && resting => unread_dot(),
+                    BotStatus::Sleeping => status_dot(("dot", ix), BotStatus::Idle),
+                    s => status_dot(("dot", ix), s),
+                })
                 .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
                 .into_any_element()
         };

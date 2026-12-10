@@ -172,6 +172,17 @@ pub(super) fn status_dot(id: impl Into<ElementId>, s: BotStatus) -> AnyElement {
     }
 }
 
+/// Bot の最新の返答の時刻が、見た時刻 seen（無ければ fallback）より新しければ、その時刻。
+/// 時刻は出来事の at（daemon の時計）なので、別のマシンの daemon につないでもずれない
+pub(super) fn unseen_reply(events: &[botness_protocol::ActivityEvent], id: &str, seen: Option<i64>, fallback: i64) -> Option<i64> {
+    events.iter().filter(|e| e.bot_id == id && e.kind == "replied").map(|e| e.at).max().filter(|at| *at > seen.unwrap_or(fallback))
+}
+
+/// 未読の印（見た後に Bot が返答した）。状態の印と同じ幅に、明るい点を 1 つ
+pub(super) fn unread_dot() -> AnyElement {
+    div().w(px(16.)).flex_none().flex().justify_center().child(div().size(px(6.)).rounded_full().bg(c(pal::TEXT))).into_any_element()
+}
+
 pub(super) fn status_word(s: BotStatus) -> &'static str {
     match s {
         BotStatus::Running => t("Working"),

@@ -329,6 +329,9 @@ pub struct BotnessApp {
     activity_page: bool,
     activity: Vec<botness_protocol::ActivityEvent>,
     activity_seen: i64,
+    /// Bot ごとに、見た返答のうち最新のものの時刻（出来事の at）。これより新しい返答があれば、サイドバーで未読にする。
+    /// 無い Bot は activity_seen まで見たことにする
+    bot_seen: HashMap<String, i64>,
     /// コマンドパレット（Ctrl+K）。開いているか、打った語、選んでいる行
     /// 画面全体のフォーカス。何も選んでいないときもキーの割り当てが効くように、一番外の要素に持たせる
     focus: FocusHandle,
@@ -519,6 +522,8 @@ impl BotnessApp {
                     this.request_changes(window, cx);
                 }
             }),
+            // ウィンドウに戻ってきたら描き直す（見ている Bot の返答を既読にする）
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
         ];
         // 起動したら入力欄で打てるようにする（キーの割り当てもここから効く）
         prompt.update(cx, |s, cx| s.focus(window, cx));
@@ -665,6 +670,7 @@ impl BotnessApp {
             activity_page: false,
             activity: vec![],
             activity_seen: botness_client::setting("activity_seen").and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+            bot_seen: saved("bot_seen").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             focus: cx.focus_handle(),
             palette_open: false,
             palette_input,
@@ -2154,6 +2160,31 @@ impl BotnessApp {
         self.activity.iter().filter(|e| e.at > self.activity_seen && (e.kind == "replied" || e.kind.starts_with("item:"))).count()
     }
 
+    /// 見た後に Bot が返答した（Orca の未読の作業場所と同じく、サイドバーで名前を太くして印を付ける）
+    pub(super) fn bot_unread(&self, id: &str) -> bool {
+        unseen_reply(&self.activity, id, self.bot_seen.get(id).copied(), self.activity_seen).is_some()
+    }
+
+    /// 会話を出している Bot（左と、横に並べた右）の返答を既読にする。ウィンドウが前に出ているときだけ
+    fn mark_shown_bots_seen(&mut self, window: &Window) {
+        let conversation = !(self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page || self.settings.is_some() || self.review.is_some());
+        if !window.is_window_active() || !conversation {
+            return;
+        }
+        let mut changed = false;
+        for id in [self.model.selected.clone(), self.split_bot.clone()].into_iter().flatten() {
+            if let Some(at) = unseen_reply(&self.activity, &id, self.bot_seen.get(&id).copied(), self.activity_seen) {
+                self.bot_seen.insert(id, at);
+                changed = true;
+            }
+        }
+        if changed {
+            if let Ok(j) = serde_json::to_string(&self.bot_seen) {
+                let _ = botness_client::save_setting("bot_seen", &j);
+            }
+        }
+    }
+
     /// 使用量のページを開く
     fn open_usage(&mut self, cx: &mut Context<Self>) {
         self.usage_page = true;
@@ -2255,6 +2286,7 @@ impl BotnessApp {
 
 impl Render for BotnessApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mark_shown_bots_seen(window);
         // 自動で選ばれた場合も含め、入力欄の placeholder を選択中の Bot に合わせる
         // 開閉の途中は会話の行の高さが毎フレーム変わる。一覧は行の高さを覚えて描くので、その間は測り直させる
         if self.toggled.values().any(|t| t.elapsed() < MORPH + Duration::from_millis(60)) {
@@ -2734,6 +2766,20 @@ mod tests {
         assert_eq!(recall(&h, "draft", true), None);
         assert_eq!(recall(&h, "", false), None);
         assert_eq!(recall(&[], "", true), None);
+    }
+
+    #[test]
+    fn a_bot_is_unread_after_a_reply_newer_than_what_was_seen() {
+        use super::unseen_reply;
+        let ev = |at: i64, bot: &str, kind: &str| botness_protocol::ActivityEvent { at, bot_id: bot.into(), kind: kind.into(), title: String::new(), text: String::new(), item_id: None, seq: None };
+        let events = vec![ev(30, "a", "woke:schedule"), ev(20, "a", "replied"), ev(10, "a", "replied"), ev(25, "b", "replied")];
+        // 見た後の返答があれば、その時刻（返答以外の出来事は数えない）
+        assert_eq!(unseen_reply(&events, "a", Some(15), 0), Some(20));
+        assert_eq!(unseen_reply(&events, "a", Some(20), 0), None);
+        // 見た記録の無い Bot は fallback（出来事のページを見た時刻）まで見たことにする
+        assert_eq!(unseen_reply(&events, "b", None, 25), None);
+        assert_eq!(unseen_reply(&events, "b", None, 24), Some(25));
+        assert_eq!(unseen_reply(&events, "c", None, 0), None);
     }
 
     #[test]
