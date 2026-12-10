@@ -722,6 +722,20 @@ impl BotnessApp {
                     .into_any_element()
             })
             .collect();
+        // アプリが前に出ていないときの OS の通知（Orca の通知の設定）
+        let notifies = [("all", t("All")), ("items", t("Waiting on you only")), ("off", t("Off"))]
+            .into_iter()
+            .map(|(v, label)| {
+                option(SharedString::from(format!("notify-{v}")), self.notify == v)
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.notify = v;
+                        let _ = botness_client::save_setting("notify", v);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            })
+            .collect();
         let head = v_flex()
             .px_8()
             .pt_8()
@@ -731,6 +745,7 @@ impl BotnessApp {
             .child(option_row(t("Language"), langs))
             .child(option_row(t("Theme"), themes))
             .child(option_row(t("Tool output lines"), lines))
+            .child(option_row(t("Notifications"), notifies))
             .child(
                 h_flex()
                     .mt_4()

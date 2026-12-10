@@ -313,6 +313,10 @@ const JA: &[(&str, &str)] = &[
     // 実行中のコマンドの行の後ろに付ける（「npm test を実行中」）
     ("is running", "を実行中"),
     ("Tool output lines", "ツール出力の行数"),
+    ("Notifications", "通知"),
+    ("All", "すべて"),
+    ("Waiting on you only", "判断待ちだけ"),
+    ("Off", "出さない"),
     ("Reading", "読んでいます"),
     ("Editing", "編集しています"),
     ("Writing", "書いています"),

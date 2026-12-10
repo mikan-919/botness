@@ -281,6 +281,8 @@ pub struct BotnessApp {
     app_tab: u8,
     /// 実行中のツールの行の下に出す、流れている出力の行数（設定。既定 1）
     output_lines: usize,
+    /// アプリが前に出ていないときの OS の通知: "all"（判断待ちと作業の終わり）| "items"（判断待ちだけ）| "off"
+    notify: &'static str,
     /// Bot ごとの下書き（切り替えや再起動でも消えない）
     drafts: HashMap<String, String>,
     /// 退避したプロンプト（Prompt Stash）
@@ -690,6 +692,11 @@ impl BotnessApp {
             global_input,
             app_tab: 0,
             output_lines: saved("tool_output_lines").and_then(|s| s.parse().ok()).filter(|n| OUTPUT_LINE_CHOICES.contains(n)).unwrap_or(1),
+            notify: match saved("notify").as_deref() {
+                Some("items") => "items",
+                Some("off") => "off",
+                _ => "all",
+            },
             drafts,
             prompt_stash,
             stash_open: false,
@@ -985,8 +992,8 @@ impl BotnessApp {
                             self.older_arrived = self.model.selected.as_ref() == Some(bot_id);
                         }
                     }
-                    // アプリが前に出ていないときは、人の判断が要ることと作業が終わったことを OS の通知で知らせる
-                    if !window.is_window_active() {
+                    // アプリが前に出ていないときは、人の判断が要ることと作業が終わったことを OS の通知で知らせる（設定の「通知」で絞る）
+                    if !window.is_window_active() && self.notify != "off" {
                         match &ev {
                             DaemonToTui::ItemCreated { item } => {
                                 let who = self.model.name_of(&item.bot_id);
@@ -994,7 +1001,7 @@ impl BotnessApp {
                                 notify(tf("{who} is waiting on you: {title}", &[("who", &who), ("title", &item.title)]), body);
                             }
                             DaemonToTui::BotStatusChanged { bot_id, status: BotStatus::Idle }
-                                if self.model.bots.iter().any(|b| &b.bot_id == bot_id && b.status == BotStatus::Running) =>
+                                if self.notify == "all" && self.model.bots.iter().any(|b| &b.bot_id == bot_id && b.status == BotStatus::Running) =>
                             {
                                 notify(tf("{who} finished", &[("who", &self.model.name_of(bot_id))]), String::new());
                             }
