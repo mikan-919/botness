@@ -15,7 +15,8 @@ use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, Inpu
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::text::{TextView, TextViewStyle};
-use gpui_component::{Icon, IconName};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::{Icon, IconName, Sizable};
 use crate::assets::Ico;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 use serde_json::Value;
@@ -208,6 +209,15 @@ pub struct WsView {
     pub checkpoints: Vec<botness_protocol::CheckpointSummary>,
 }
 
+/// 人の発言からの巻き戻しの頼み。label は戻す先に選んだチェックポイントの名前（選ぶまでは None）
+pub struct RewindAsk {
+    bot_id: String,
+    seq: u64,
+    text: String,
+    files: bool,
+    label: Option<String>,
+}
+
 pub struct Mention {
     /// 入力欄での `@` のバイト位置
     pub at: usize,
@@ -357,6 +367,9 @@ pub struct BotnessApp {
     older_arrived: bool,
     /// ウィンドウを動かした回数。動きが止まってから場所を覚えるのに使う
     bounds_gen: u64,
+    /// 人の発言から巻き戻す（T3 Code の Edit from here）。確かめの行を出している発言（Bot と seq）と、チェックポイントの一覧を待っている頼み
+    rewind_confirm: Option<(String, u64)>,
+    rewind_ask: Option<RewindAsk>,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -709,6 +722,8 @@ impl BotnessApp {
             older_end: HashSet::new(),
             older_arrived: false,
             bounds_gen: 0,
+            rewind_confirm: None,
+            rewind_ask: None,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -825,16 +840,50 @@ impl BotnessApp {
                     }
                 }
                 DaemonToTui::Checkpoints { bot_id, checkpoints } => {
+                    // 発言から巻き戻すときは、その発言を送る前に刻んだチェックポイント（発言より前の位置のうち最新）へ戻す
+                    if let Some((seq, files)) = self.rewind_ask.as_ref().filter(|a| a.bot_id == bot_id && a.label.is_none()).map(|a| (a.seq, a.files)) {
+                        match checkpoints.iter().filter(|c| c.entry_seq < seq).max_by_key(|c| c.entry_seq) {
+                            Some(cp) => {
+                                if let Some(a) = self.rewind_ask.as_mut() {
+                                    a.label = Some(cp.label.clone());
+                                }
+                                self.send(TuiToDaemon::RewindCheckpoint { bot_id: bot_id.clone(), checkpoint_id: cp.checkpoint_id.clone(), restore_files: files });
+                            }
+                            None => {
+                                self.rewind_ask = None;
+                                self.model.set_status(t("No checkpoint before this message").into());
+                            }
+                        }
+                    }
                     if let Some(ws) = self.ws.as_mut().filter(|w| w.bot_id == bot_id) {
                         ws.checkpoints = checkpoints;
                     }
                 }
-                DaemonToTui::Rewound { bot_id, checkpoint_id, files_restored, .. } => {
+                DaemonToTui::Rewound { bot_id, checkpoint_id, entry_seq, files_restored } => {
+                    // daemon は entry_seq より後の記録を消した。届く BotTimeline は残った分を足すだけなので、手元の記録からも外す
+                    if let Some(tl) = self.model.timelines.get_mut(&bot_id) {
+                        tl.retain(|e| e.seq <= entry_seq);
+                    }
+                    let ask = self.rewind_ask.take_if(|a| a.bot_id == bot_id);
                     // チェックポイントは id ではなく、欄に出している名前で言う
-                    let to = self.ws.as_ref().and_then(|w| w.checkpoints.iter().find(|c| c.checkpoint_id == checkpoint_id)).map_or(checkpoint_id, |c| c.label.clone());
+                    let to = self
+                        .ws
+                        .as_ref()
+                        .and_then(|w| w.checkpoints.iter().find(|c| c.checkpoint_id == checkpoint_id))
+                        .map(|c| c.label.clone())
+                        .or_else(|| ask.as_ref().and_then(|a| a.label.clone()))
+                        .unwrap_or(checkpoint_id);
                     let args: &[(&str, &dyn std::fmt::Display)] = &[("bot", &self.model.name_of(&bot_id)), ("checkpoint", &to)];
                     let msg = if files_restored { tf("Rewound {bot} to {checkpoint} and restored the files", args) } else { tf("Rewound {bot} to {checkpoint}", args) };
                     self.model.set_status(msg);
+                    // 発言から戻したときは、その発言を入力欄に戻して、直して送り直せるようにする
+                    if let Some(a) = ask {
+                        let input = if self.split_bot.as_ref() == Some(&bot_id) { &self.split_prompt } else { &self.prompt };
+                        input.update(cx, |s, cx| {
+                            set_text_end(s, a.text, window, cx);
+                            s.focus(window, cx);
+                        });
+                    }
                     self.send(TuiToDaemon::GetWorkspace { bot_id });
                 }
                 DaemonToTui::SharedTaskDetail { detail } => {
@@ -1039,7 +1088,7 @@ impl BotnessApp {
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
-    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
+    /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / rewindask:<目印の番号>（ここまで戻すの確かめの行） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
     /// sample:<ask|approval|secret|deliverable>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
     /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1155,6 +1204,16 @@ impl BotnessApp {
                 "open" => self.toggle(arg.to_string(), cx),
                 // 会話の一番上まで送る（前の記録を読み足すのを確かめる）
                 "top" => self.list.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) }),
+                // 目印の n 番目の発言で「ここまで戻す」を押し、確かめの行を出す（戻すボタンは押さない）
+                "rewindask" => {
+                    let n = arg.parse().unwrap_or(0);
+                    if let (Some(m), Some(bot)) = (self.marks().get(n).cloned(), self.model.selected.clone()) {
+                        if let Some(Row::Entry(seq)) = self.rows.get(m.row) {
+                            self.rewind_confirm = Some((bot, *seq));
+                        }
+                        self.jump_to_mark(m.row, cx);
+                    }
+                }
                 _ => {}
             }
         }

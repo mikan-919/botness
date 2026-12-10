@@ -161,8 +161,42 @@ impl BotnessApp {
                         )
                     });
                     let who = (source != "user").then(|| div().text_xs().text_color(c(pal::MUTED)).child(source_label(source)));
-                    let copy = (!body.trim().is_empty()).then(|| copy_button(format!("copy-user-{}", e.seq), body.trim().to_string(), "turn"));
-                    return Self::turn_with(Some(e.created_at), who, v_flex().gap_2().children(ctx_row(cx)).children(bubble), copy).into_any_element();
+                    // 行に乗せると、写すボタンと、ここまで戻すボタン（T3 Code の Edit from here。送る前に刻んだチェックポイントへ戻し、発言を入力欄に戻す）
+                    let text = body.trim().to_string();
+                    // 横に並べた右の欄でも、その欄の Bot を戻す（描いている間だけ selected がその Bot になっている）
+                    let bot = self.model.selected.clone().unwrap_or_default();
+                    let mut actions = vec![];
+                    if !text.is_empty() {
+                        actions.push(copy_button(format!("copy-user-{}", e.seq), text.clone(), "turn"));
+                    }
+                    if !text.is_empty() && source == "user" {
+                        let (b, seq) = (bot.clone(), e.seq);
+                        let rewind = Button::new(SharedString::from(format!("rewind-{seq}"))).icon(IconName::Undo2).ghost().xsmall().tooltip(t("Rewind to here")).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.rewind_confirm = Some((b.clone(), seq));
+                                cx.notify();
+                            },
+                        ));
+                        actions.push(div().opacity(0.).group_hover("turn", |s| s.opacity(1.)).child(rewind).into_any_element());
+                    }
+                    // 押したら、会話だけ戻すか、ファイルも戻すかを選ぶ（戻した後の記録は消える）
+                    let confirm = (self.rewind_confirm.as_ref() == Some(&(bot.clone(), e.seq))).then(|| {
+                        let ask = |files: bool| {
+                            let (b, seq, text) = (bot.clone(), e.seq, text.clone());
+                            cx.listener(move |this, _, _, cx| this.rewind_from(b.clone(), seq, text.clone(), files, cx))
+                        };
+                        let id = |s: &str| SharedString::from(format!("{s}-{}", e.seq));
+                        h_flex()
+                            .justify_end()
+                            .gap_1()
+                            .child(button(id("rw-chat"), t("Rewind the conversation"), Kind::Danger).on_click(ask(false)))
+                            .child(button(id("rw-files"), t("Rewind the files too"), Kind::Quiet).on_click(ask(true)))
+                            .child(button(id("rw-cancel"), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                                this.rewind_confirm = None;
+                                cx.notify();
+                            })))
+                    });
+                    return Self::turn_with(Some(e.created_at), who, v_flex().gap_2().children(ctx_row(cx)).children(bubble).children(confirm), actions).into_any_element();
                 }
                 // Bot への依頼や botness の注記は、畳んだ 1 行にする（開くと全文）。依頼の前に付いた更新は件数だけ添える
                 let note = source == "system";
@@ -481,6 +515,14 @@ impl BotnessApp {
                 .children(card)
         }));
         Some(rail.into_any_element())
+    }
+
+    /// 人の発言から巻き戻す。チェックポイントの一覧を頼み、届いたらその発言を送る前の位置へ戻す（app.rs の Checkpoints と Rewound）
+    pub(super) fn rewind_from(&mut self, bot_id: String, seq: u64, text: String, files: bool, cx: &mut Context<Self>) {
+        self.rewind_confirm = None;
+        self.rewind_ask = Some(RewindAsk { bot_id: bot_id.clone(), seq, text, files, label: None });
+        self.send(TuiToDaemon::ListCheckpoints { bot_id });
+        cx.notify();
     }
 
     /// 選んでいる Bot の前の記録を読み足す（頼んでいる間と、最初まで読んだ後は頼まない）

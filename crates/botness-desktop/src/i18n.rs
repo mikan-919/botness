@@ -498,6 +498,10 @@ const JA: &[(&str, &str)] = &[
     ("Theme", "テーマ"),
     ("Theme: {name}", "テーマ: {name}"),
     ("Jump to latest", "最新へ"),
+    ("Rewind to here", "ここまで戻す"),
+    ("Rewind the conversation", "会話を戻す"),
+    ("Rewind the files too", "ファイルも戻す"),
+    ("No checkpoint before this message", "この発言より前のチェックポイントがありません"),
     // 2 つ目の Bot を並べる表示
     ("Open side by side", "横に並べて開く"),
     ("Swap", "入れ替える"),
