@@ -34,8 +34,18 @@ impl BotnessApp {
                 .child(icon.size_4())
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
         };
+        // この PC の daemon なら、作業場所をエディタ（無ければエクスプローラー）で開く
+        let open = ws.and_then(|w| Some((self.editor?, self.editor_distro()?, w.host_root.clone()))).map(|(ed, distro, path)| {
+            let (icon, tip) = match ed {
+                crate::local::Editor::Zed => (Ico::Code, t("Open in Zed")),
+                crate::local::Editor::VsCode => (Ico::Code, t("Open in VS Code")),
+                crate::local::Editor::Explorer => (Ico::FolderOpen, t("Open in Explorer")),
+            };
+            action("ws-open", Icon::from(icon), tip).on_click(cx.listener(move |this, _, _, cx| this.open_in_editor(ed, distro.clone(), path.clone(), cx)))
+        });
         let actions = h_flex()
             .gap_0p5()
+            .children(open)
             .child(action("ws-copy", Icon::new(IconName::Folder), t("Copy path")).on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                 this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));

@@ -35,6 +35,8 @@ own_icons! {
     Wrench = "wrench.svg",
     AtSign = "at-sign.svg",
     Paperclip = "paperclip.svg",
+    Code = "code-xml.svg",
+    FolderOpen = "folder-open.svg",
 }
 
 pub struct Assets;

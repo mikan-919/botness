@@ -13,6 +13,30 @@ impl BotnessApp {
         }
     }
 
+    /// Bot の作業場所をこの PC のエディタで開けるときの WSL のディストリビューション（Some(None) はこの PC のもの）。
+    /// 別のマシンの daemon と BOTNESS_DAEMON の接続先では、パスがこの PC に無いので None
+    pub(super) fn editor_distro(&self) -> Option<Option<String>> {
+        match &self.env_active.as_ref().and_then(|id| self.envs.iter().find(|e| &e.id == id))?.at {
+            At::Local => Some(None),
+            At::Wsl { distro, .. } => Some(Some(distro.clone())),
+            _ => None,
+        }
+    }
+
+    /// 作業場所をエディタで開く（起動に時間がかかることがあるので、裏で開く）
+    pub(super) fn open_in_editor(&mut self, editor: crate::local::Editor, distro: Option<String>, path: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { crate::local::open_in_editor(editor, distro.as_deref(), &path) }).await;
+            if let Err(e) = r {
+                let _ = this.update(cx, |this, cx| {
+                    this.model.set_status(tf("Couldn't open it: {e}", &[("e", &e)]));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// サイドバーの上に出す、つないでいる環境の名前。この PC と BOTNESS_DAEMON の接続先は、つないだ daemon のマシン名
     pub(super) fn active_env_label(&self) -> String {
         match self.env_active.as_ref().and_then(|id| self.envs.iter().find(|e| &e.id == id)) {

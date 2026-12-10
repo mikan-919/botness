@@ -346,6 +346,10 @@ const JA: &[(&str, &str)] = &[
     // ワークスペース
     ("Refresh", "更新"),
     ("Copy path", "場所を写す"),
+    ("Open in Zed", "Zed で開く"),
+    ("Open in VS Code", "VS Code で開く"),
+    ("Open in Explorer", "エクスプローラーで開く"),
+    ("Couldn't open it: {e}", "開けませんでした: {e}"),
     ("Events", "出来事"),
     ("{who}'s workflow is waiting for your approval", "{who} の手順があなたの承認を待っています"),
     ("Approval step", "承認の段"),

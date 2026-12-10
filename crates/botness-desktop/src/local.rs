@@ -166,6 +166,82 @@ fn wsl(distro: Option<&str>, script: &str, stdin: Option<&[u8]>) -> Result<Strin
 }
 
 
+/// Bot の作業場所を開くもの。見つかった順に Zed、VS Code、どちらも無ければエクスプローラー（T3 Code・Orca の「エディタで開く」）
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Editor {
+    Zed,
+    VsCode,
+    Explorer,
+}
+
+#[cfg(windows)]
+fn find_exe(candidates: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+    candidates.iter().filter_map(|(var, rel)| std::env::var_os(var).map(|d| std::path::Path::new(&d).join(rel))).find(|p| p.exists())
+}
+
+#[cfg(windows)]
+fn zed_cli() -> Option<std::path::PathBuf> {
+    find_exe(&[("LOCALAPPDATA", r"Programs\Zed\bin\zed.exe"), ("ProgramFiles", r"Zed\bin\zed.exe")])
+}
+
+#[cfg(windows)]
+fn code_cli() -> Option<std::path::PathBuf> {
+    let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("code.cmd")).find(|p| p.exists()));
+    on_path.or_else(|| find_exe(&[("LOCALAPPDATA", r"Programs\Microsoft VS Code\bin\code.cmd"), ("ProgramFiles", r"Microsoft VS Code\bin\code.cmd")]))
+}
+
+/// この PC で使えるもの。Windows 以外では出さない（None）
+pub fn editor() -> Option<Editor> {
+    #[cfg(windows)]
+    return Some(if zed_cli().is_some() {
+        Editor::Zed
+    } else if code_cli().is_some() {
+        Editor::VsCode
+    } else {
+        Editor::Explorer
+    });
+    #[cfg(not(windows))]
+    None
+}
+
+/// WSL のディストリビューション（None ならこの PC のもの）の中のフォルダ path を開く。Zed と VS Code は WSL の中のフォルダとして開く
+#[cfg(windows)]
+pub fn open_in_editor(editor: Editor, distro: Option<&str>, path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let distro = match distro.map(String::from).or_else(botness_client::wsl_distro) {
+        Some(d) => d,
+        None => distros()?.into_iter().find(|d| d.default).map(|d| d.name).ok_or("no WSL distribution")?,
+    };
+    let mut c = match editor {
+        // Zed の WSL 用の起動スクリプト（bin/zed）と同じく、--wsl <利用者>@<ディストリビューション> と WSL の中のパスを渡す
+        Editor::Zed => {
+            let user = wsl(Some(&distro), "id -un", None)?.trim().to_string();
+            let mut c = Command::new(zed_cli().ok_or("Zed was not found")?);
+            c.args(["--wsl", &format!("{user}@{distro}"), path]);
+            c
+        }
+        // vscode-remote の URI はフォルダとして開く（名前に . があってもファイルと見なさない）
+        Editor::VsCode => {
+            let mut c = Command::new("cmd.exe");
+            c.arg("/c").arg(code_cli().ok_or("VS Code was not found")?).args(["--folder-uri", &format!("vscode-remote://wsl+{distro}{}", path.replace(' ', "%20"))]);
+            c
+        }
+        Editor::Explorer => {
+            let mut c = Command::new("explorer.exe");
+            c.arg(format!(r"\\wsl.localhost\{distro}{}", path.replace('/', "\\")));
+            c
+        }
+    };
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().map(|_| ()).map_err(|e| format!("{e}"))
+}
+
+#[cfg(not(windows))]
+pub fn open_in_editor(_editor: Editor, _distro: Option<&str>, _path: &str) -> Result<(), String> {
+    Err("not supported on this platform".into())
+}
+
 /// 埋め込んだ中身の目印（FNV-1a）
 #[cfg_attr(not(windows), allow(dead_code))]
 fn fingerprint(parts: &[&[u8]]) -> String {

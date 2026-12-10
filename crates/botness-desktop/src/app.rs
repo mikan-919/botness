@@ -283,6 +283,8 @@ pub struct BotnessApp {
     output_lines: usize,
     /// アプリが前に出ていないときの OS の通知: "all"（判断待ちと作業の終わり）| "items"（判断待ちだけ）| "off"
     notify: &'static str,
+    /// Workspace の欄の「エディタで開く」に使うもの（起動したときに探す。Windows 以外は None）
+    editor: Option<crate::local::Editor>,
     /// Bot ごとの下書き（切り替えや再起動でも消えない）
     drafts: HashMap<String, String>,
     /// 退避したプロンプト（Prompt Stash）
@@ -692,6 +694,7 @@ impl BotnessApp {
             global_input,
             app_tab: 0,
             output_lines: saved("tool_output_lines").and_then(|s| s.parse().ok()).filter(|n| OUTPUT_LINE_CHOICES.contains(n)).unwrap_or(1),
+            editor: crate::local::editor(),
             notify: match saved("notify").as_deref() {
                 Some("items") => "items",
                 Some("off") => "off",
