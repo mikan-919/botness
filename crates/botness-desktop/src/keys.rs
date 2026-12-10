@@ -44,6 +44,9 @@ pub enum Cmd {
     Settings,
     ToggleWorkspace,
     ToggleTerminal,
+    NewTerminal,
+    /// 選んでいる Bot の作業場所をエディタで開く
+    OpenEditor,
     Find,
     BotSettings,
     Interrupt,

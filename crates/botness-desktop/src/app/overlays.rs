@@ -37,6 +37,8 @@ impl BotnessApp {
             Cmd::Diagnostics => IconName::Info.into(),
             Cmd::ToggleWorkspace => IconName::PanelRight.into(),
             Cmd::ToggleTerminal => IconName::SquareTerminal.into(),
+            Cmd::NewTerminal => IconName::Plus.into(),
+            Cmd::OpenEditor => Ico::Code.into(),
             Cmd::Find => IconName::Search.into(),
             Cmd::Checkpoint => IconName::Undo2.into(),
             Cmd::Stash => IconName::GalleryVerticalEnd.into(),

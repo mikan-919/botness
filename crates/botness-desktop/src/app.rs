@@ -2266,6 +2266,15 @@ impl BotnessApp {
         if let Some(b) = self.model.selected_bot() {
             v.push((t("Workspace").into(), format!("{m}+B"), Cmd::ToggleWorkspace));
             v.push((t("Terminal").into(), format!("{m}+`"), Cmd::ToggleTerminal));
+            v.push((t("New terminal").into(), format!("{m}+Shift+`"), Cmd::NewTerminal));
+            if let Some(ed) = self.editor.filter(|_| self.ws.as_ref().is_some_and(|w| w.bot_id == b.bot_id) && self.editor_distro().is_some()) {
+                let label = match ed {
+                    crate::local::Editor::Zed => t("Open in Zed"),
+                    crate::local::Editor::VsCode => t("Open in VS Code"),
+                    crate::local::Editor::Explorer => t("Open in Explorer"),
+                };
+                v.push((label.into(), String::new(), Cmd::OpenEditor));
+            }
             v.push((t("Find in conversation").into(), format!("{m}+F"), Cmd::Find));
             v.push((t("Switch model").into(), format!("{m}+Shift+M"), Cmd::Model));
             v.push((t("Change the permission mode").into(), format!("{m}+Shift+A"), Cmd::Mode));
@@ -2355,6 +2364,12 @@ impl BotnessApp {
             Cmd::Settings => self.open_app_settings(None, cx),
             Cmd::ToggleWorkspace => self.toggle_ws(cx),
             Cmd::ToggleTerminal => self.toggle_term(window, cx),
+            Cmd::NewTerminal => self.new_term(window, cx),
+            Cmd::OpenEditor => {
+                if let (Some(ed), Some(distro), Some(path)) = (self.editor, self.editor_distro(), self.ws.as_ref().map(|w| w.host_root.clone())) {
+                    self.open_in_editor(ed, distro, path, cx);
+                }
+            }
             Cmd::Find => self.open_find(window, cx),
             Cmd::BotSettings => self.open_settings(bot, window, cx),
             Cmd::Interrupt => self.send(TuiToDaemon::CancelBot { bot_id: bot }),
