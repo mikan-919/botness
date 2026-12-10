@@ -63,6 +63,8 @@ pub struct Model {
     pub usage: Vec<botness_protocol::UsageRow>,
     /// 承認の段と成果物のカードに添える画像（item_id ごと。頼んで返事を待つ間は空）
     pub item_images: HashMap<String, Vec<botness_protocol::ItemImage>>,
+    /// 人の発言で @パス と示した画像（Bot と seq ごと。頼んで返事を待つ間は空）
+    pub msg_images: HashMap<(String, u64), Vec<botness_protocol::ItemImage>>,
 }
 
 pub const USAGE_DAYS: u32 = 30;
@@ -207,6 +209,7 @@ impl Model {
             last_output: HashMap::new(),
             usage: vec![],
             item_images: HashMap::new(),
+            msg_images: HashMap::new(),
         }
     }
 
@@ -407,6 +410,9 @@ impl Model {
                     self.items.push(item);
                 }
                 out.extend(self.ask_item_images());
+            }
+            DaemonToTui::MessageImages { bot_id, seq, images } => {
+                self.msg_images.insert((bot_id, seq), images);
             }
             DaemonToTui::ItemImages { item_id, images } => {
                 self.item_images.insert(item_id, images);

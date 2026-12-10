@@ -162,6 +162,19 @@ impl BotnessApp {
                             div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx)),
                         )
                     });
+                    // @パス で添えた画像（貼り付けたスクリーンショットなど）は、吹き出しの下に右寄せで小さく並べる（T3 Code の発言の画像）
+                    let shots: Vec<AnyElement> = self
+                        .model
+                        .selected
+                        .clone()
+                        .and_then(|b| self.model.msg_images.get(&(b, e.seq)))
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|im| image_from(&im.mime, &im.data))
+                        // 幅を決めると、高さは画像の縦横比に合う（縦長のスクリーンショットは高さで抑える）
+                        .map(|image| img(image).w(px(240.)).max_h(px(320.)).rounded(px(8.)).into_any_element())
+                        .collect();
+                    let bubble = bubble.map(|b| v_flex().gap_2().child(b).when(!shots.is_empty(), |d| d.child(h_flex().w_full().justify_end().flex_wrap().gap_2().children(shots))));
                     let who = (source != "user").then(|| div().text_xs().text_color(c(pal::MUTED)).child(source_label(source)));
                     // 行に乗せると、写すボタンと、ここまで戻すボタン（T3 Code の Edit from here。送る前に刻んだチェックポイントへ戻し、発言を入力欄に戻す）
                     let text = body.trim().to_string();
@@ -591,6 +604,19 @@ impl BotnessApp {
         Some(h_flex().absolute().left_0().right_0().bottom(px(16.)).justify_center().child(button).into_any_element())
     }
 
+    /// 人の発言が @パス で画像を示していれば、その画像を一度だけ頼む（届いたら吹き出しの下に並べる）
+    pub(super) fn want_images(&mut self, e: &TimelineEntry) {
+        let Some(bot) = self.model.selected.clone() else { return };
+        let text = e.payload["text"].as_str().unwrap_or("");
+        let lower = text.to_ascii_lowercase();
+        let maybe = e.role == "user" && e.payload["source"].as_str().unwrap_or("user") == "user" && text.contains('@') && [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|x| lower.contains(x));
+        let key = (bot, e.seq);
+        if maybe && !self.model.msg_images.contains_key(&key) {
+            self.model.msg_images.insert(key.clone(), vec![]);
+            self.send(TuiToDaemon::GetMessageImages { bot_id: key.0, seq: key.1 });
+        }
+    }
+
     pub(super) fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // 一番上の行を描くのは、上の端が見える（先に描く分の範囲に入った）とき。前の記録を読み足しておく
         if ix == 0 {
@@ -598,7 +624,10 @@ impl BotnessApp {
         }
         let row = match self.rows.get(ix).cloned() {
             Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
-                Some(e) => self.render_entry(&e, window, cx),
+                Some(e) => {
+                    self.want_images(&e);
+                    self.render_entry(&e, window, cx)
+                }
                 None => div().into_any_element(),
             },
             Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, ix + 1 == self.rows.len(), window, cx),

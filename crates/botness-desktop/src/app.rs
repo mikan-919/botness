@@ -1117,7 +1117,7 @@ impl BotnessApp {
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
     /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / rewindask:<目印の番号>（ここまで戻すの確かめの行） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
     /// sample:<ask|approval|secret|deliverable>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
-    /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）/ ctx:<トークン>（文脈の目盛り）
+    /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）/ ctx:<トークン>（文脈の目盛り）/ userimg:<PNG のパス>（画像を添えた人の発言）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
         let steps: Vec<&str> = demo.split(',').collect();
         for (i, step) in steps.iter().enumerate() {
@@ -1139,6 +1139,18 @@ impl BotnessApp {
                 }
                 // パレットの n 番目の行を選ぶ（Enter と同じ）
                 "pick" => self.run_palette(arg.parse().ok(), window, cx),
+                // 選んでいる Bot の手元の記録に、手元の PNG を @ で添えた人の発言を足す（画面にだけ。発言の画像を確かめる）
+                "userimg" => {
+                    use base64::Engine as _;
+                    if let (Some(bot), Ok(bytes)) = (self.model.selected.clone(), std::fs::read(arg)) {
+                        let seq = self.model.timelines.get(&bot).and_then(|t| t.last()).map_or(1, |e| e.seq + 1);
+                        let payload = serde_json::json!({"text": "この画面を見て @.attachments/pasted.png", "source": "user"});
+                        self.model.timelines.entry(bot.clone()).or_default().push(TimelineEntry { seq, turn: 0, role: "user".into(), payload, lifecycle: serde_json::json!("Active"), created_at: 0 });
+                        let image = botness_protocol::ItemImage { caption: "pasted.png".into(), mime: "image/png".into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) };
+                        self.model.msg_images.insert((bot, seq), vec![image]);
+                        self.sync_rows();
+                    }
+                }
                 // 選んでいる Bot の手元の記録に、送った文脈の大きさ（トークン）を持つ返答を足す（画面にだけ。文脈の目盛りを確かめる）
                 "ctx" => {
                     if let Some(tl) = self.model.selected.clone().and_then(|b| self.model.timelines.get_mut(&b)) {

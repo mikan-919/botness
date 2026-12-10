@@ -428,7 +428,10 @@ impl BotnessApp {
         std::mem::swap(&mut self.model.selected, &mut target);
         let row = match self.split_rows.get(ix).cloned() {
             Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
-                Some(e) => self.render_entry(&e, window, cx),
+                Some(e) => {
+                    self.want_images(&e);
+                    self.render_entry(&e, window, cx)
+                }
                 None => div().into_any_element(),
             },
             Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, ix + 1 == self.split_rows.len(), window, cx),

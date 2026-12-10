@@ -322,9 +322,64 @@ pub fn item_images(home: &crate::config::Home, tasks: &[SharedTask], item: &crat
     out
 }
 
+/// 発言の本文で `@パス` と示した画像（人が添付したスクリーンショットなど）を読む。相対パスは Bot の /workspace から。
+/// /workspace と /shared の下だけを読み、大きさは Bot が見られる画像と同じ上限まで、6 枚まで
+pub fn message_images(home: &crate::config::Home, bot: &str, text: &str) -> Vec<botness_protocol::ItemImage> {
+    use base64::Engine as _;
+    let roots = [home.workspace(bot), home.shared()].map(|r| r.canonicalize().unwrap_or(r));
+    let mut out = vec![];
+    let mut seen = vec![];
+    // `@` は語の頭にあるものだけ（a@b.png のようなメールアドレスは除く）。語は空白か記号で切り、文末の句読点は含めない
+    let mut prev: Option<char> = None;
+    for (i, ch) in text.char_indices() {
+        let at_word = ch == '@' && prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_'));
+        prev = Some(ch);
+        if !at_word {
+            continue;
+        }
+        let rest = &text[i + 1..];
+        let end = rest.find(|c: char| c.is_whitespace() || "`\"'()<>[]{},;、。".contains(c)).unwrap_or(rest.len());
+        let p = rest[..end].trim_end_matches(['.', ':', '!', '?']);
+        let Some(mime) = crate::tools::image_mime(p) else { continue };
+        let host = if p.starts_with('/') { home.container_to_host(bot, p) } else { Some(home.workspace(bot).join(p)) };
+        let Some(real) = host.and_then(|h| h.canonicalize().ok()) else { continue };
+        if !roots.iter().any(|r| real.starts_with(r)) || seen.contains(&real) || out.len() >= 6 {
+            continue;
+        }
+        seen.push(real.clone());
+        match std::fs::read(&real) {
+            Ok(bytes) if bytes.len() as u64 <= crate::tools::MAX_IMAGE_BYTES => {
+                let caption = p.rsplit('/').next().unwrap_or(p).to_string();
+                out.push(botness_protocol::ItemImage { caption, mime: mime.into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本文の @パス の画像だけを読み、作業場所の外（../ や /etc）と画像でないファイルは読まない
+    #[test]
+    fn message_images_read_only_mentioned_images_inside_the_workspace() {
+        let dir = std::env::temp_dir().join(format!("bn-msgimg-{}", std::process::id()));
+        let home = crate::config::Home::new(&dir);
+        let ws = home.workspace("a");
+        std::fs::create_dir_all(ws.join(".attachments")).unwrap();
+        std::fs::write(ws.join(".attachments/shot.png"), b"png").unwrap();
+        std::fs::write(ws.join("notes.txt"), b"txt").unwrap();
+        std::fs::write(dir.join("outside.png"), b"png").unwrap();
+        std::fs::create_dir_all(home.shared()).unwrap();
+        std::fs::write(home.shared().join("x.png"), b"png").unwrap();
+        let text = "見て @.attachments/shot.png、@notes.txt @../../outside.png (@/workspace/.attachments/shot.png) mail a@x.png @/shared/x.png.";
+        let got: Vec<String> = message_images(&home, "a", text).into_iter().map(|i| i.caption).collect();
+        // 同じ画像を相対と絶対で 2 回示しても 1 枚。外、画像でないもの、メールアドレスは読まない
+        assert_eq!(got, vec!["shot.png", "x.png"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// 承認の段は前の段をたどれるだけ上流まで近い順に、成果物はその仕事のタスクだけ。画像でないファイルは出さない
     #[test]

@@ -464,6 +464,8 @@ pub enum TuiToDaemon {
     /// 判断待ちの項目に添える画像を ItemImages で返す。人の承認の段は前の段（たどれるだけ上流）の、
     /// 成果物はその仕事のタスクの、受け渡し場所（/artifacts/<task_id>/）にある画像。成果物に Bot が添えた画像（submit_deliverable の images）も
     GetItemImages { item_id: String },
+    /// 会話の記録 seq の本文で `@パス` と示した画像（人が添付したスクリーンショットなど）を MessageImages で返す
+    GetMessageImages { bot_id: String, seq: u64 },
     /// 失敗した shared task を未着手に戻し、最初からやり直させる（失敗の知らせが開いていれば、それも閉じる）
     RetrySharedTask { task_id: String },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
@@ -595,6 +597,8 @@ pub enum DaemonToTui {
     SharedTaskDetail { detail: SharedTaskDetail },
     /// GetItemImages の結果
     ItemImages { item_id: String, images: Vec<ItemImage> },
+    /// GetMessageImages の結果（caption はファイル名）
+    MessageImages { bot_id: String, seq: u64, images: Vec<ItemImage> },
     /// Subscribe への応答で Snapshot の後に送る。daemon の動いているマシンの名前とバージョン
     DaemonInfo {
         host_name: String,

@@ -1450,6 +1450,12 @@ impl Daemon {
                 let images = botness_core::delm::item_images(&self.home, &tasks, &item);
                 let _ = tx.send(DaemonToTui::ItemImages { item_id, images });
             }
+            TuiToDaemon::GetMessageImages { bot_id, seq } => {
+                known(&bot_id)?;
+                let text = self.store.with(|db| db.timeline(&bot_id, Some(seq + 1), 1, true))?.into_iter().find(|e| e.seq == seq).map(|e| e.payload["text"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+                let images = botness_core::delm::message_images(&self.home, &bot_id, &text);
+                let _ = tx.send(DaemonToTui::MessageImages { bot_id, seq, images });
+            }
             TuiToDaemon::GetQueue { bot_id } => {
                 known(&bot_id)?;
                 let _ = tx.send(self.queue(&bot_id)?);
