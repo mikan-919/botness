@@ -188,6 +188,11 @@ function card(i: Item): HTMLElement {
             : undefined;
 
   const c = el("article", { className: "card" }, el("div", { className: "lead" }, `${nameOf(i.bot_id)} · ${lead}`), el("div", { className: "main" }, String(main)));
+  // 成果物のブランチと置き場所（どこを開けばよいか）
+  if (i.kind === "deliverable") {
+    const meta = [p.branch, p.artifact_path].filter((s): s is string => typeof s === "string" && s.trim() !== "");
+    if (meta.length) c.append(el("div", { className: "meta" }, ...meta.map((s) => el("code", {}, s.trim()))));
+  }
   if (detail) c.append(el(i.kind === "approval" ? "pre" : "div", { className: "detail" }, String(detail)));
   if (i.kind === "deliverable" && typeof p.diff === "string" && p.diff.trim()) {
     c.append(renderDiffElement(p.diff));

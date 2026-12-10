@@ -1023,7 +1023,7 @@ impl BotnessApp {
     /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
     /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
-    /// sample:<ask|approval|secret>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
+    /// sample:<ask|approval|secret|deliverable>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
     /// secret:<NAME>=<値>（botsettings の後で、秘密の値の欄に入れて保存する）/ sleep:<秒>（残りの手順を秒数の後に行う）
     fn run_demo(&mut self, demo: &str, window: &mut Window, cx: &mut Context<Self>) {
         let steps: Vec<&str> = demo.split(',').collect();
@@ -1083,9 +1083,13 @@ impl BotnessApp {
                                 "GITHUB_TOKEN",
                                 serde_json::json!({"name": "GITHUB_TOKEN", "reason": "Push the branch and open a pull request", "url": "https://github.com/settings/tokens"}),
                             ),
+                            "deliverable" => (
+                                "Star Keeper",
+                                serde_json::json!({"title": "Star Keeper", "summary": "Built the game and checked it in a browser.", "branch": "feat/star-keeper", "artifact_path": "/shared/arcade/star-keeper/index.html"}),
+                            ),
                             _ => ("Which palette?", serde_json::json!({"question": "Which palette should the title screen use?", "options": ["Amber", "Teal", "Gray"]})),
                         };
-                        let kind = if matches!(arg, "approval" | "secret") { arg } else { "ask" };
+                        let kind = if matches!(arg, "approval" | "secret" | "deliverable") { arg } else { "ask" };
                         self.model.items.push(BotItemSummary {
                             item_id: format!("demo-{kind}"),
                             bot_id,

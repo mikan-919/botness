@@ -749,6 +749,34 @@ impl BotnessApp {
                     .into_any_element()
             })
             .collect();
+        // 成果物のブランチと置き場所（押すと写す）。どこを開けばよいかを、タイムラインを開かずに分かるように
+        let meta: Vec<AnyElement> = if i.kind == "deliverable" {
+            [(Icon::from(Ico::GitBranch), "branch"), (Icon::new(IconName::File), "artifact_path")]
+                .into_iter()
+                .filter_map(|(icon, key)| p[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (icon, key, s.to_string())))
+                .map(|(icon, key, s)| {
+                    let copy = s.clone();
+                    h_flex()
+                        .id(k(key))
+                        .gap_1()
+                        .min_w_0()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_color(c(pal::MUTED))
+                        .hover(|st| st.text_color(c(pal::TEXT)))
+                        .child(icon.size_3p5().text_color(c(pal::FAINT)))
+                        .child(div().min_w_0().truncate().font_family(mono.clone()).child(s))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                            this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         let card = v_flex()
             // 入力欄の中では、入力の上の区切られた段として出す
             .when(in_panel, |d| d.mx_3().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)))
@@ -757,6 +785,7 @@ impl BotnessApp {
             .gap_2()
             .child(div().text_xs().text_color(c(pal::AMBER)).child(lead))
             .child(div().text_color(c(pal::TEXT)).when(main.chars().count() < 120, |d| d.font_weight(FontWeight::MEDIUM)).child(main))
+            .when(!meta.is_empty(), |d| d.child(h_flex().gap_4().min_w_0().text_xs().children(meta)))
             .children(detail)
             .when(long, |d| {
                 let key = more_key.clone();
