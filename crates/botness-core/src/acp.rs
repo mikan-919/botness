@@ -39,6 +39,54 @@ pub struct Conn {
     pub has_tools: bool,
     /// 起動時に渡した秘密（環境変数）。増えたり変わったりしたら起動し直す
     pub env: Vec<(String, String)>,
+    /// 起動したエージェントのコマンド。bot.toml の harness が変わったら起動し直す
+    pub cmd: String,
+    /// エージェントが選ばせるモデル（選べないエージェントは None）
+    pub models: Option<AgentModels>,
+}
+
+/// エージェントが選ばせるモデル。デスクトップアプリのモデルの切り替えに出す
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AgentModels {
+    /// 切り替えに使う configOptions の id。None なら古い形（session/set_model）
+    pub config_id: Option<String>,
+    pub current: String,
+    pub options: Vec<String>,
+}
+
+/// session/new や session/set_config_option の返事から、モデルの選択肢を読む。
+/// configOptions の category = "model"（無ければ id = "model"）か、古い形の models
+pub fn agent_models(r: &Value) -> Option<AgentModels> {
+    let opts = r["configOptions"].as_array();
+    if let Some(o) = opts.and_then(|a| a.iter().find(|o| o["category"] == "model").or_else(|| a.iter().find(|o| o["id"] == "model"))) {
+        // 選択肢は平らな配列か、group ごとに options を持つ配列
+        let options = o["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|x| x["options"].as_array().cloned().unwrap_or_else(|| vec![x.clone()]))
+            .filter_map(|x| x["value"].as_str().map(String::from))
+            .collect();
+        return Some(AgentModels { config_id: o["id"].as_str().map(String::from), current: o["currentValue"].as_str().unwrap_or("").into(), options });
+    }
+    let m = &r["models"];
+    let options = m["availableModels"].as_array()?.iter().filter_map(|x| x["modelId"].as_str().map(String::from)).collect();
+    Some(AgentModels { config_id: None, current: m["currentModelId"].as_str().unwrap_or("").into(), options })
+}
+
+fn models_file(home: &crate::config::Home, bot: &str) -> std::path::PathBuf {
+    home.bot_dir(bot).join("agent-models.json")
+}
+
+/// 前にエージェントが返したモデルの一覧（エージェントを起こさずにモデルの切り替えに出す）
+pub fn cached_models(home: &crate::config::Home, bot: &str) -> Option<AgentModels> {
+    serde_json::from_str(&std::fs::read_to_string(models_file(home, bot)).ok()?).ok()
+}
+
+pub fn save_models(home: &crate::config::Home, bot: &str, m: &AgentModels) {
+    if cached_models(home, bot).as_ref() != Some(m) {
+        let _ = std::fs::write(models_file(home, bot), serde_json::to_string(m).unwrap_or_default());
+    }
 }
 
 impl Conn {
@@ -73,7 +121,8 @@ impl Conn {
                 }
             }
         });
-        let mut conn = Conn { child, stdin, out, stderr, next_id: 0, session: String::new(), read_only, primed: false, has_tools: false, env: env.to_vec() };
+        let mut conn =
+            Conn { child, stdin, out, stderr, next_id: 0, session: String::new(), read_only, primed: false, has_tools: false, env: env.to_vec(), cmd: cmd.into(), models: None };
         let init = conn.call(
             "initialize",
             json!({
@@ -91,7 +140,27 @@ impl Conn {
         conn.has_tools = servers.as_array().is_some_and(|a| !a.is_empty());
         let r = conn.call("session/new", json!({"cwd": cwd, "mcpServers": servers})).await?;
         conn.session = r["sessionId"].as_str().ok_or_else(|| anyhow!("session/new returned no sessionId"))?.to_string();
+        conn.models = agent_models(&r);
         Ok(conn)
+    }
+
+    /// モデルを切り替える（今のモデルと同じなら何もしない）。会話はそのまま続く
+    pub async fn set_model(&mut self, value: &str) -> Result<()> {
+        let Some(m) = self.models.clone() else { bail!("this agent offers no choice of models") };
+        if m.current == value {
+            return Ok(());
+        }
+        let session = self.session.clone();
+        let r = match &m.config_id {
+            // type は新しい版の仕様で要る。古い版のエージェントは知らない項目を読み飛ばす
+            Some(id) => self.call("session/set_config_option", json!({"sessionId": session, "configId": id, "type": "id", "value": value})).await?,
+            None => self.call("session/set_model", json!({"sessionId": session, "modelId": value})).await?,
+        };
+        // 別名（opus など）は実際のモデル名で返ってくることがあるので、今のモデルは頼んだ値で覚える（毎回頼み直さない）
+        let mut n = agent_models(&r).unwrap_or(m);
+        n.current = value.into();
+        self.models = Some(n);
+        Ok(())
     }
 
     pub fn alive(&mut self) -> bool {
@@ -381,6 +450,20 @@ mod tests {
         let newer = json!({"subject": {"type": "tool_call", "toolCall": {"title": "Edit"}}, "options": []});
         assert_eq!(permission_tool_call(&newer)["title"], "Edit");
         assert_eq!(pick_option(&newer, true), None);
+    }
+
+    #[test]
+    fn model_choices_come_from_config_options_or_the_older_models_field() {
+        // claude-agent-acp の形: category = "model" の select。選択肢は group に分かれていることもある
+        let r = json!({"sessionId": "s", "configOptions": [
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "default", "options": [{"value": "default", "name": "Default"}]},
+            {"id": "model", "category": "model", "type": "select", "currentValue": "default", "options": [
+                {"value": "default", "name": "Default"},
+                {"group": "older", "name": "Older", "options": [{"value": "opus", "name": "Opus"}]}]}]});
+        assert_eq!(agent_models(&r), Some(AgentModels { config_id: Some("model".into()), current: "default".into(), options: vec!["default".into(), "opus".into()] }));
+        let old = json!({"models": {"currentModelId": "gpt-5", "availableModels": [{"modelId": "gpt-5", "name": "GPT-5"}, {"modelId": "o3", "name": "o3"}]}});
+        assert_eq!(agent_models(&old), Some(AgentModels { config_id: None, current: "gpt-5".into(), options: vec!["gpt-5".into(), "o3".into()] }));
+        assert_eq!(agent_models(&json!({"sessionId": "s"})), None);
     }
 
     #[test]

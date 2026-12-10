@@ -292,7 +292,11 @@ fn summary(home: &Home, store: &Store, id: &str) -> Option<BotSummary> {
                 bot_id: b.bot_id.clone(),
                 name: b.name,
                 status: b.status,
-                model_id: b.model_id,
+                // ACP の Bot は config.toml のモデルを使わない。選んだモデルか、エージェントが返した今のモデル（知らなければ空）
+                model_id: match &look {
+                    Some(c) if c.harness != "builtin" => c.agent_model.clone().or_else(|| botness_core::acp::cached_models(home, id).map(|m| m.current)).unwrap_or_default(),
+                    _ => b.model_id,
+                },
                 open_blocking_items: db.open_blocking(id).unwrap_or(0),
                 color: look.as_ref().and_then(|c| c.color.clone()),
                 icon: look.as_ref().and_then(|c| c.icon.clone()),
@@ -513,9 +517,13 @@ impl Daemon {
         let mut guard = slot.rt.lock().await;
         if let Some(old) = guard.as_ref() {
             let task = old.shared_task.lock().unwrap().clone();
-            let rt = self.build_rt(cfg, old.runner.clone()).await?;
+            let mut rt = self.build_rt(cfg, old.runner.clone()).await?;
             *rt.shared_task.lock().unwrap() = task;
             *rt.task_summary.lock().unwrap() = old.task_summary.lock().unwrap().clone();
+            // ACP エージェントとの会話は引き継ぐ（モデルや設定を変えても途切れない）。作業中で手放せなければ、次の wake で新しく始まる
+            if let Ok(mut c) = old.acp.try_lock() {
+                *rt.acp.get_mut() = c.take();
+            }
             *guard = Some(Arc::new(rt));
         }
         Ok(())
@@ -1671,8 +1679,26 @@ impl Daemon {
                 });
             }
             TuiToDaemon::ListBotModels { request_id, bot_id } => {
-                known(&bot_id)?;
+                let slot = known(&bot_id)?;
                 let cfg = config::load_bot(&self.home, Some(&bot_id)).map_err(anyhow::Error::msg)?;
+                // ACP の Bot は、エージェントが返したモデル。まだ聞いていなければエージェントを起動して聞く（休んでいれば起こす）
+                if let Some(cmd) = botness_core::acp::harness_agent(&cfg.harness) {
+                    let (me, tx) = (self.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let mut err = None;
+                        if botness_core::acp::cached_models(&me.home, &bot_id).is_none() {
+                            err = match me.ensure_awake(&slot).await {
+                                Ok(Some(rt)) => me.engine.acp_conn(&rt, &cmd, rt.cfg.permission_mode == "plan").await.err().map(|e| format!("{e:#}")),
+                                Ok(None) => Some("the bot is stopped".into()),
+                                Err(e) => Some(format!("{e:#}")),
+                            };
+                        }
+                        let models = botness_core::acp::cached_models(&me.home, &bot_id).map(|m| m.options).unwrap_or_default();
+                        let error = if models.is_empty() { Some(err.unwrap_or_else(|| "the agent offers no choice of models".into())) } else { None };
+                        let _ = tx.send(DaemonToTui::Models { request_id, models, error });
+                    });
+                    return Ok(());
+                }
                 let llm = Llm::from_provider(&cfg.provider, &config::load_env(&self.home));
                 let tx = tx.clone();
                 tokio::spawn(async move {
@@ -1721,10 +1747,17 @@ impl Daemon {
                 let path = self.home.bot_dir(&bot_id).join("bot.toml");
                 let old = std::fs::read_to_string(&path)?;
                 let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
-                if let Some(p) = &provider {
-                    doc["model_provider"] = toml_edit::value(p);
+                // ACP の Bot はエージェントのモデルとして残し、次の wake の前に会話を続けたまま切り替える
+                let acp = config::load_bot(&self.home, Some(&bot_id)).is_ok_and(|c| c.harness != "builtin");
+                if acp {
+                    let spec = provider.map(|p| format!("{p}/{model_id}")).unwrap_or(model_id);
+                    doc["agent_model"] = toml_edit::value(spec);
+                } else {
+                    if let Some(p) = &provider {
+                        doc["model_provider"] = toml_edit::value(p);
+                    }
+                    doc["model_id"] = toml_edit::value(&model_id);
                 }
-                doc["model_id"] = toml_edit::value(&model_id);
                 let toml = doc.to_string();
                 std::fs::write(&path, &toml)?;
                 if let Err(e) = self.reload_with_group(&bot_id).await {

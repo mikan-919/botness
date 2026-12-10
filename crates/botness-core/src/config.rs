@@ -473,6 +473,8 @@ pub struct BotToml {
     pub mounts: Vec<String>,
     /// 省略時 "builtin"。"acp:claude" / "acp:codex" / "acp:gemini" か "acp:<コマンド>" でコンテナ内の ACP エージェントに任せる
     pub harness: Option<String>,
+    /// ACP エージェントのモデル（エージェントが選ばせる値。デスクトップアプリのモデルの切り替えで書く）。省略時はエージェントの既定
+    pub agent_model: Option<String>,
     #[serde(default)]
     pub approval: Approval,
     /// 秘密の値の確かめ方（名前 → コンテナ内で走らせるコマンド）。人が入れた値は、これが 0 で終わったときだけ保存する
@@ -508,6 +510,8 @@ pub struct BotConfig {
     pub mounts: Vec<String>,
     /// Bot を動かす仕組み: "builtin"（botness 自前のループ）か "acp:<agent>"（コンテナ内の ACP エージェント）
     pub harness: String,
+    /// ACP エージェントのモデル（bot.toml の agent_model）。None ならエージェントの既定
+    pub agent_model: Option<String>,
     /// bash の root（apt など）を使えるか。[policy] forbid_root で false
     pub allow_root: bool,
     pub approval: Approval,
@@ -687,6 +691,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         idle_stop_minutes,
         mounts: bot.mounts,
         harness,
+        agent_model: bot.agent_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
         allow_root: !p.forbid_root,
         approval,
         secret_checks: bot.secret_checks,

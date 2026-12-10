@@ -1655,10 +1655,6 @@ impl BotnessApp {
 
     /// T3 Code 風のインライン・モデル切替ピッカーを開閉する
     fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // ACP の Bot はモデルを使わない（エージェントが自分で選ぶ）
-        if self.model.selected_bot().is_some_and(|b| b.harness.starts_with("acp:")) {
-            return;
-        }
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.stash_open = false;
@@ -1691,12 +1687,14 @@ impl BotnessApp {
         };
         self.send(TuiToDaemon::SetBotModel { bot_id: bot_id.clone(), provider, model_id });
         self.model_picker_open = false;
-        // 前に選んだモデルとして覚える（次に開いたとき、今のモデルの下に出す）
-        self.recent_models.retain(|m| *m != spec);
-        self.recent_models.insert(0, spec.clone());
-        self.recent_models.truncate(5);
-        if let Ok(j) = serde_json::to_string(&self.recent_models) {
-            let _ = botness_client::save_setting("recent_models", &j);
+        // 前に選んだモデルとして覚える（次に開いたとき、今のモデルの下に出す）。ACP のエージェントのモデルは、そのエージェントでしか使えないので覚えない
+        if !self.model.selected_bot().is_some_and(|b| b.harness.starts_with("acp:")) {
+            self.recent_models.retain(|m| *m != spec);
+            self.recent_models.insert(0, spec.clone());
+            self.recent_models.truncate(5);
+            if let Ok(j) = serde_json::to_string(&self.recent_models) {
+                let _ = botness_client::save_setting("recent_models", &j);
+            }
         }
         // 切り替えられたかは daemon の返事（BotConfig か Error）で分かるので、ここでは「切り替え中」とだけ出す
         self.model.set_status(tf("Switching {bot} to {model}…", &[("bot", &bot_id), ("model", &spec)]));
@@ -2198,9 +2196,7 @@ impl BotnessApp {
             v.push((t("Workspace").into(), format!("{m}+B"), Cmd::ToggleWorkspace));
             v.push((t("Terminal").into(), format!("{m}+`"), Cmd::ToggleTerminal));
             v.push((t("Find in conversation").into(), format!("{m}+F"), Cmd::Find));
-            if !b.harness.starts_with("acp:") {
-                v.push((t("Switch model").into(), format!("{m}+Shift+M"), Cmd::Model));
-            }
+            v.push((t("Switch model").into(), format!("{m}+Shift+M"), Cmd::Model));
             v.push((t("Change the permission mode").into(), format!("{m}+Shift+A"), Cmd::Mode));
             v.push((t("Save a checkpoint").into(), "/checkpoint".into(), Cmd::Checkpoint));
             v.push((t("Stash the draft").into(), "/stash".into(), Cmd::Stash));

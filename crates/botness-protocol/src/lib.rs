@@ -151,7 +151,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,7 +223,7 @@ pub struct BotSummary {
     /// 使用中のプロバイダ名（config.toml の [providers.<name>]）
     #[serde(default)]
     pub provider_name: String,
-    /// Bot を動かす仕組み（"builtin" か "acp:<agent>"）。ACP の Bot では model_id を使わない
+    /// Bot を動かす仕組み（"builtin" か "acp:<agent>"）。ACP の Bot の model_id はエージェントのモデル（知らなければ空）
     #[serde(default)]
     pub harness: String,
     /// 属しているワーカーグループの名前（groups/<名前>/）。グループに属していなければ空
@@ -232,6 +232,17 @@ pub struct BotSummary {
     /// 文脈の窓の大きさ（トークン）。今どれだけ使っているかは、直近の Bot の返答の記録の input_tokens
     #[serde(default)]
     pub context_window: u64,
+}
+
+impl BotSummary {
+    /// 画面に出すモデル名。ACP の Bot は harness にエージェントのモデルを添える
+    pub fn model_label(&self) -> String {
+        match (self.harness.starts_with("acp:"), self.model_id.is_empty()) {
+            (true, true) => self.harness.clone(),
+            (true, false) => format!("{} · {}", self.harness, self.model_id),
+            _ => self.model_id.clone(),
+        }
+    }
 }
 
 /// `.botness/project.toml` で定義されたプロジェクト共通スクリプト

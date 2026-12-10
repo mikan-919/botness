@@ -41,7 +41,7 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
                 println!("BOTS");
                 for b in bots {
                     let mode = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
-                    println!("  {:<16} {:<12} {:<24} mode={:<4} blocking={}", b.bot_id, b.status.as_str(), b.model_id, mode, b.open_blocking_items);
+                    println!("  {:<16} {:<12} {:<24} mode={:<4} blocking={}", b.bot_id, b.status.as_str(), b.model_label(), mode, b.open_blocking_items);
                 }
                 println!("OPEN ITEMS");
                 for i in open_items {

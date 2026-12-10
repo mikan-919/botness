@@ -253,6 +253,36 @@ impl Engine {
         r
     }
 
+    /// ACP エージェントとの接続を用意する（中身は必ず Some）。bot.toml の agent_model があればそのモデルにし、
+    /// 選べるモデルを bots/<id>/agent-models.json に覚える（モデルの切り替えに出す）
+    pub async fn acp_conn<'a>(&self, bot: &'a BotRt, cmd: &str, read_only: bool) -> Result<tokio::sync::MutexGuard<'a, Option<crate::acp::Conn>>> {
+        let id = bot.cfg.bot_id.as_str();
+        let secrets = self.home.secrets(id);
+        let mut guard = bot.acp.lock().await;
+        // 読取専用かどうかが変わったとき（plan モードの切り替え）や、エージェントが終わっていたとき、harness が変わったときは起動し直す
+        // request_secret で秘密が増えたときも、環境変数に入れるため起動し直す
+        if guard.as_mut().is_some_and(|c| c.read_only != read_only || !c.alive() || c.env != secrets || c.cmd != cmd) {
+            *guard = None;
+        }
+        if guard.is_none() {
+            let container = self.home.container_name(bot.cfg.container.as_deref().unwrap_or(id));
+            let url = self.host.mcp_url(id);
+            *guard = Some(crate::acp::Conn::start(&container, cmd, &self.home.focus(id), read_only, &secrets, url.as_deref()).await?);
+        }
+        let conn = guard.as_mut().unwrap();
+        // 選び直したモデルが通らなくても選択肢は残るように、切り替える前にも覚える
+        if let Some(m) = &conn.models {
+            crate::acp::save_models(&self.home, id, m);
+        }
+        if let Some(want) = &bot.cfg.agent_model {
+            conn.set_model(want).await?;
+            if let Some(m) = &conn.models {
+                crate::acp::save_models(&self.home, id, m);
+            }
+        }
+        Ok(guard)
+    }
+
     /// harness = "acp:..." の wake: まだ答えていない user メッセージをまとめてコンテナ内の ACP エージェントに渡し、
     /// 返答をタイムラインに残す。エージェントの許可要求は承認の項目にして、人が答えるまでここで待つ。
     /// ponytail: エージェントのツール呼び出しはタイムラインに記録せず、流れる出力でだけ見せる。
@@ -268,19 +298,8 @@ impl Engine {
         let unanswered: Vec<&Entry> = entries[after..].iter().filter(|e| e.role == "user").collect();
         let turn = unanswered.last().map_or(0, |e| e.turn);
         let mut prompt = unanswered.iter().filter_map(|e| e.payload["text"].as_str()).collect::<Vec<_>>().join("\n\n");
-        let read_only = mode != Mode::Normal;
         let secrets = self.home.secrets(id);
-        let mut guard = bot.acp.lock().await;
-        // 読取専用かどうかが変わったとき（plan モードの切り替え）や、エージェントが終わっていたときは起動し直す
-        // request_secret で秘密が増えたときも、環境変数に入れるため起動し直す
-        if guard.as_mut().is_some_and(|c| c.read_only != read_only || !c.alive() || c.env != secrets) {
-            *guard = None;
-        }
-        if guard.is_none() {
-            let container = self.home.container_name(bot.cfg.container.as_deref().unwrap_or(id));
-            let url = self.host.mcp_url(id);
-            *guard = Some(crate::acp::Conn::start(&container, cmd, &self.home.focus(id), read_only, &secrets, url.as_deref()).await?);
-        }
+        let mut guard = self.acp_conn(bot, cmd, mode != Mode::Normal).await?;
         let conn = guard.as_mut().unwrap();
         // 新しいセッションの最初には、人の決めた規則・役割・記憶を前置きする（エージェントは botness のシステムプロンプトを持たない）
         if !conn.primed {
@@ -1359,6 +1378,7 @@ mod tests {
             mounts: vec![],
             allow_root: true,
             harness: "builtin".into(),
+            agent_model: None,
             approval: Approval::default(),
             secret_checks: Default::default(),
         };

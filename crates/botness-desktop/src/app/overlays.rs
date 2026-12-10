@@ -240,7 +240,9 @@ impl BotnessApp {
             Some((_, Some(Ok(list)))) => list.as_slice(),
             _ => &[],
         };
-        pick_models(&cur, &self.recent_models, fetched, self.model_picker_input.read(cx).value().trim())
+        // 前に選んだモデルは builtin のもの。ACP の Bot にはエージェントが返したものだけを出す
+        let acp = self.model.selected_bot().is_some_and(|b| b.harness.starts_with("acp:"));
+        pick_models(&cur, if acp { &[] } else { &self.recent_models }, fetched, self.model_picker_input.read(cx).value().trim())
     }
 
     /// T3 Code 式のインライン・モデル切替ポップオーバー。↑↓ で選び、Enter で選んだモデルにする（一覧に無い名前は打ったまま使う）
@@ -529,7 +531,7 @@ impl BotnessApp {
             .items_center()
             .text_xs()
             .text_color(c(pal::FAINT))
-            .child(h_flex().gap_1().items_center().child(Icon::new(Ico::Brain).size_3p5()).child(if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_id.clone() }));
+            .child(h_flex().gap_1().items_center().child(Icon::new(Ico::Brain).size_3p5()).child(b.model_label()));
 
         Some(
             v_flex()

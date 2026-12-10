@@ -447,7 +447,7 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &App) {
             lines.push(Line::from(Span::styled(l.to_string(), Style::default().fg(Color::Green))));
         }
     }
-    let title = app.bots.get(app.sel_bot).map(|b| format!("@{} — {} — {}", b.bot_id, b.status.as_str(), b.model_id)).unwrap_or_else(|| "no bots".into());
+    let title = app.bots.get(app.sel_bot).map(|b| format!("@{} — {} — {}", b.bot_id, b.status.as_str(), b.model_label())).unwrap_or_else(|| "no bots".into());
     let p = Paragraph::new(lines).block(block(&title, false)).wrap(Wrap { trim: false });
     // 折り返し後の行数で末尾に合わせる（枠の上下 2 行を含む）
     let total = p.line_count(area.width) as u16;

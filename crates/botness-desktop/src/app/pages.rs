@@ -576,7 +576,7 @@ impl BotnessApp {
             let id = b.bot_id.clone();
             let open_id = id.clone();
             let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
-            let model = if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_id.clone() };
+            let model = b.model_label();
             let row = h_flex()
                 .id(("settings-bot", ix))
                 .px_4()
@@ -1038,9 +1038,8 @@ impl BotnessApp {
             .when(self.model_picker_open, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
             .when(!self.model_picker_open, |d| d.hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
             .child(Icon::new(Ico::Brain).size_3p5().text_color(if self.model_picker_open { c(pal::TEXT) } else { c(pal::FAINT) }))
-            // ACP の Bot はエージェントがモデルを選ぶので、モデル名の代わりに harness を出し、ピッカーは開かない
-            .child(div().truncate().child(if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_id.clone() }))
-            .when(!b.harness.starts_with("acp:"), |d| d.child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT))))
+            .child(div().truncate().child(b.model_label()))
+            .child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT)))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)));
         // 権限モードはモデル名と同じ薄い字（色や背景で目立たせない）
         let perm_label = match b.permission_mode.as_str() {
