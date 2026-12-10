@@ -474,7 +474,8 @@ impl Model {
             | DaemonToTui::Workspace { .. }
             | DaemonToTui::RepoDiff { .. }
             | DaemonToTui::SharedTaskDetail { .. }
-            | DaemonToTui::Attached { .. } => {}
+            | DaemonToTui::Attached { .. }
+            | DaemonToTui::Found { .. } => {}
             DaemonToTui::Queue { bot_id, messages } => {
                 self.queue.insert(bot_id, messages);
             }

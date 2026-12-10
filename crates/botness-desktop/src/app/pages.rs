@@ -1202,12 +1202,39 @@ impl BotnessApp {
         )
     }
 
-    /// 送信待ち。Bot が作業中で、まだ読んでいないメッセージを入力欄の上に並べる
-    pub(super) fn render_queue(&self, bot: &str) -> Option<AnyElement> {
+    /// 送信待ち。Bot が作業中で、まだ読んでいないメッセージを入力欄の上に並べる。
+    /// 人が送ったものは、行に乗せると書き直す（入力欄に戻す）・取り消すを出す（T3 Code の送信待ち）
+    pub(super) fn render_queue(&self, bot: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
         let q = self.model.queue.get(bot).filter(|q| !q.is_empty())?;
         let rows = q.iter().map(|m| {
             let line = m.content.lines().map(|l| l.trim().trim_start_matches("[botness]").trim()).find(|l| !l.is_empty()).unwrap_or("").to_string();
+            let mine = m.source == "user";
+            let act = |key: &str, label: &'static str, edit: bool| {
+                let (bot, msg_id, text) = (bot.to_string(), m.msg_id, typed_part(&m.content).to_string());
+                div()
+                    .id(SharedString::from(format!("{key}-{msg_id}")))
+                    .px_1p5()
+                    .rounded(px(5.))
+                    .text_xs()
+                    .text_color(c(pal::FAINT))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.send(TuiToDaemon::RemoveQueued { bot_id: bot.clone(), msg_id });
+                        if edit {
+                            // 書きかけの下書きがあれば、その後ろに足す
+                            this.prompt.update(cx, |s, cx| {
+                                let cur = s.value().trim_end().to_string();
+                                set_text_end(s, if cur.is_empty() { text.clone() } else { format!("{cur}\n{text}") }, window, cx);
+                                s.focus(window, cx);
+                            });
+                        }
+                        cx.notify();
+                    }))
+            };
             h_flex()
+                .group("queue-row")
                 .gap_3()
                 .h(px(28.))
                 .px_3()
@@ -1215,6 +1242,9 @@ impl BotnessApp {
                 .text_sm()
                 .child(div().flex_none().text_xs().text_color(c(pal::FAINT)).child(source_label(&m.source)))
                 .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(line))
+                .when(mine, |d| {
+                    d.child(h_flex().flex_none().gap_0p5().opacity(0.).group_hover("queue-row", |s| s.opacity(1.)).child(act("q-edit", t("Edit"), true)).child(act("q-drop", t("Remove"), false)))
+                })
                 .overflow_hidden()
                 .with_animation(("queue", m.msg_id as usize), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| d.opacity(t).h(px(28. * t)))
         });

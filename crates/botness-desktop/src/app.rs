@@ -371,6 +371,11 @@ pub struct BotnessApp {
     /// 人の発言から巻き戻す（T3 Code の Edit from here）。確かめの行を出している発言（Bot と seq）と、チェックポイントの一覧を待っている頼み
     rewind_confirm: Option<(String, u64)>,
     rewind_ask: Option<RewindAsk>,
+    /// コマンドパレットからの会話の検索。頼んだ要求の id と語、届いた当たり。打った回数（打つのが止まってから頼む）
+    palette_search: Option<(String, String, Vec<botness_protocol::SearchHit>)>,
+    palette_typed: u64,
+    /// 検索で選んだ発言（Bot と seq）。その Bot の記録が届いて、その発言の行ができたら送る
+    pending_jump: Option<(String, u64)>,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -516,6 +521,7 @@ impl BotnessApp {
                 InputEvent::Change => {
                     this.palette_sel = 0;
                     this.palette_scroll.scroll_to_item(0);
+                    this.search_conversations(cx);
                     cx.notify();
                 }
                 _ => {}
@@ -725,6 +731,9 @@ impl BotnessApp {
             bounds_gen: 0,
             rewind_confirm: None,
             rewind_ask: None,
+            palette_search: None,
+            palette_typed: 0,
+            pending_jump: None,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -860,6 +869,11 @@ impl BotnessApp {
                         ws.checkpoints = checkpoints;
                     }
                 }
+                DaemonToTui::Found { request_id, hits } => {
+                    if let Some(s) = self.palette_search.as_mut().filter(|s| s.0 == request_id) {
+                        s.2 = hits;
+                    }
+                }
                 DaemonToTui::Rewound { bot_id, checkpoint_id, entry_seq, files_restored } => {
                     // daemon は entry_seq より後の記録を消した。届く BotTimeline は残った分を足すだけなので、手元の記録からも外す
                     if let Some(tl) = self.model.timelines.get_mut(&bot_id) {
@@ -992,6 +1006,7 @@ impl BotnessApp {
             self.split_rows.clear();
             self.split_list.reset(0);
         }
+        self.try_jump();
     }
 
     /// older は、前の記録を読み足した直後か（行が先頭に足されたなら、見ている場所を保つ）
@@ -1087,7 +1102,7 @@ impl BotnessApp {
     }
 
     /// BOTNESS_DEMO（画面の確認用）: 接続して少し後に、キーで呼ぶのと同じ操作を順に行う。
-    /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする）。
+    /// 例 `bot:coder,palette:work,find:hello,events,steer:text`（steer は入力欄に text を入れて Ctrl+Enter と同じ送り方をする。pick:<n> はパレットの n 番目を選ぶ）。
     /// ほかに inbox / usage / settings:<タブ> / botsettings / ws / term / model / type:<入力欄の文> / split:<bot> / task:<番号> /
     /// status:<知らせ> / open:<畳んだ行の鍵> / mark:<会話を遡る目印の番号> / top（会話の一番上へ） / rewindask:<目印の番号>（ここまで戻すの確かめの行） / envadd:<host:port>|<トークン> / env:<環境の id> / wsl:<ディストリビューション> /
     /// sample:<ask|approval|secret|deliverable>（daemon に無い判断待ちを画面にだけ足す。答えても daemon は知らない項目として断る）/
@@ -1111,6 +1126,8 @@ impl BotnessApp {
                     self.open_palette(window, cx);
                     self.palette_input.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
                 }
+                // パレットの n 番目の行を選ぶ（Enter と同じ）
+                "pick" => self.run_palette(arg.parse().ok(), window, cx),
                 "find" => {
                     self.open_find(window, cx);
                     self.find_input.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
@@ -1467,7 +1484,7 @@ impl BotnessApp {
         let Some(tl) = self.model.selected.as_ref().and_then(|b| self.model.timelines.get(b)) else { return vec![] };
         let mut v: Vec<String> = vec![];
         for e in tl.iter().filter(|e| e.role == "user" && e.payload["source"].as_str().unwrap_or("user") == "user" && e.payload.get("after_seq").is_none()) {
-            let body = split_context(e.payload["text"].as_str().unwrap_or(""), e.payload["context_len"].as_u64()).1.trim().to_string();
+            let body = typed_part(&split_context(e.payload["text"].as_str().unwrap_or(""), e.payload["context_len"].as_u64()).1).trim().to_string();
             if !body.is_empty() && v.last() != Some(&body) {
                 v.push(body);
             }
@@ -2151,12 +2168,48 @@ impl BotnessApp {
             v.push((t("Share this bot (guest link)").into(), String::new(), Cmd::Share));
         }
         let q = self.palette_input.read(cx).value().to_string();
-        v.into_iter().filter(|(l, _, _)| crate::keys::matches(l, &q)).collect()
+        let mut v: Vec<(String, String, Cmd)> = v.into_iter().filter(|(l, _, _)| crate::keys::matches(l, &q)).collect();
+        // 会話の検索で当たった発言を、コマンドの後ろに新しい順で（T3 Code のパレットは発言と返答も探す）
+        if let Some((_, _, hits)) = self.palette_search.as_ref().filter(|(_, sq, _)| *sq == q.trim()) {
+            for h in hits {
+                let bot = self.model.name_of(&h.bot_id);
+                // 誰の発言か。人の発言と Bot への依頼（共有タスクなど）は、出どころ → 宛てた Bot
+                let who = if h.role == "user" { format!("{} → {bot}", source_label(&h.source)) } else { bot };
+                v.push((h.snippet.clone(), format!("{who} · {}", ago(h.at)), Cmd::Hit { bot: h.bot_id.clone(), seq: h.seq }));
+            }
+        }
+        v
+    }
+
+    /// コマンドパレットに打った語で、全 Bot の会話を探す（打つのが 0.25 秒止まってから。2 文字から）
+    fn search_conversations(&mut self, cx: &mut Context<Self>) {
+        let q = self.palette_input.read(cx).value().trim().to_string();
+        self.palette_typed += 1;
+        if q.chars().count() < 2 {
+            self.palette_search = None;
+            return;
+        }
+        let n = self.palette_typed;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let _ = this.update(cx, |this, _| {
+                if this.palette_typed != n {
+                    return;
+                }
+                let id = request_id();
+                this.send(TuiToDaemon::SearchConversations { request_id: id.clone(), query: q.clone(), limit: 20 });
+                // 同じ語の当たりは、新しい返事が届くまで出しておく
+                let prev = this.palette_search.take().filter(|(_, pq, _)| *pq == q).map(|(_, _, h)| h).unwrap_or_default();
+                this.palette_search = Some((id, q, prev));
+            });
+        })
+        .detach();
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = true;
         self.palette_sel = 0;
+        self.palette_search = None;
         self.palette_input.update(cx, |s, cx| {
             s.set_value("", window, cx);
             s.focus(window, cx);
@@ -2199,6 +2252,11 @@ impl BotnessApp {
             }
             Cmd::Stash => self.stash_current(window, cx),
             Cmd::Diagnostics => self.open_diagnostics(cx),
+            Cmd::Hit { bot, seq } => {
+                self.select_bot(bot.clone(), window, cx);
+                self.pending_jump = Some((bot, seq));
+                self.try_jump();
+            }
         }
         cx.notify();
     }
@@ -2656,7 +2714,7 @@ impl Render for BotnessApp {
                                     .children(self.render_jump_latest(cx)),
                             )
                             .children(self.render_activity().map(centered))
-                            .children(sel.as_ref().and_then(|b| self.render_queue(b)).map(centered))
+                            .children(sel.as_ref().and_then(|b| self.render_queue(b, cx)).map(centered))
                             .when(sel.is_some(), |d| {
                                 d.child(centered(v_flex().px_6().pb_4().pt_2().gap_1p5().child(div().relative().child(composer).children(popups)).children(self.render_info_row(cx))))
                             }),
@@ -2938,6 +2996,19 @@ mod tests {
         assert_eq!(prepended(&old, &[g(&[5, 6]), Row::Entry(7), g(&[8, 9])]), None);
         assert_eq!(prepended(&old, &old), None);
         assert_eq!(prepended(&[], &old), None);
+    }
+
+    #[test]
+    fn search_hits_land_on_the_row_that_holds_them() {
+        use super::{row_of, typed_part};
+        use crate::model::Row;
+        let rows = vec![Row::Entry(1), Row::Group { seqs: vec![2, 5], live: false }, Row::Entry(9), Row::Group { seqs: vec![], live: true }];
+        // 行に出る記録はその行、ツールの結果（3）などはその前の行
+        assert_eq!((row_of(&rows, 1), row_of(&rows, 5), row_of(&rows, 3), row_of(&rows, 12)), (Some(0), Some(1), Some(1), Some(2)));
+        assert_eq!(row_of(&rows[1..], 1), None);
+        // 添えたファイルの中身は、人が書いた部分に入れない
+        assert_eq!(typed_part("見て @a.rs\n\n<attached_file path=\"/workspace/a.rs\">\nfn a() {}\n</attached_file>"), "見て @a.rs");
+        assert_eq!(typed_part("plain"), "plain");
     }
 
     #[test]

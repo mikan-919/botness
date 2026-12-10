@@ -1453,6 +1453,15 @@ impl Daemon {
                 known(&bot_id)?;
                 let _ = tx.send(self.queue(&bot_id)?);
             }
+            TuiToDaemon::RemoveQueued { bot_id, msg_id } => {
+                known(&bot_id)?;
+                self.store.with(|db| db.remove_pending(&bot_id, msg_id))?;
+                self.emit_queue(&bot_id);
+            }
+            TuiToDaemon::SearchConversations { request_id, query, limit } => {
+                let hits = self.store.with(|db| db.search_messages(&query, limit.min(100)))?;
+                let _ = tx.send(DaemonToTui::Found { request_id, hits });
+            }
             TuiToDaemon::TermOpen { bot_id, term_id, cols, rows } => {
                 use base64::Engine as _;
                 let slot = known(&bot_id)?;

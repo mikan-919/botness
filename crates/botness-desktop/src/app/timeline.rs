@@ -154,6 +154,8 @@ impl BotnessApp {
                     return Self::turn(Some(e.created_at), None::<Div>, v_flex().gap_2().children(ctx_row(cx)).child(col)).into_any_element();
                 }
                 if matches!(source, "user" | "deliverable_changes") {
+                    // 人が書いた部分だけを出す（@path で添えたファイルの中身は Bot に渡すためのもので、本文の @path で分かる）
+                    let body = typed_part(&body).to_string();
                     // 人の発言は右寄せの吹き出し（見出しは付けない）
                     let bubble = (!body.trim().is_empty()).then(|| {
                         h_flex().w_full().justify_end().child(
@@ -523,6 +525,30 @@ impl BotnessApp {
         self.rewind_ask = Some(RewindAsk { bot_id: bot_id.clone(), seq, text, files, label: None });
         self.send(TuiToDaemon::ListCheckpoints { bot_id });
         cx.notify();
+    }
+
+    /// 検索で選んだ発言まで送る。まだ読んでいない古い発言なら、その手前まで前の記録をまとめて読み足してから送る
+    pub(super) fn try_jump(&mut self) {
+        let Some((bot, seq)) = self.pending_jump.clone() else { return };
+        if self.model.selected.as_ref() != Some(&bot) {
+            return;
+        }
+        let Some(first) = self.model.timelines.get(&bot).and_then(|t| t.first()).map(|e| e.seq) else { return };
+        if seq < first {
+            if self.older_end.contains(&bot) {
+                // 巻き戻しなどで消えた発言
+                self.pending_jump = None;
+            } else if !self.older_req.contains_key(&bot) {
+                self.older_req.insert(bot.clone(), first);
+                let limit = ((first - seq) as usize + 20).max(OLDER_PAGE);
+                self.send(TuiToDaemon::GetBotTimeline { bot_id: bot, before_seq: Some(first), limit, include_superseded: true });
+            }
+            return;
+        }
+        if let Some(ix) = row_of(&self.rows, seq) {
+            self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+            self.pending_jump = None;
+        }
     }
 
     /// 選んでいる Bot の前の記録を読み足す（頼んでいる間と、最初まで読んだ後は頼まない）

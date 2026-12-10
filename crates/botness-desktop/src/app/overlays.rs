@@ -46,6 +46,7 @@ impl BotnessApp {
             Cmd::Stop => Ico::Power.into(),
             Cmd::Reload => Ico::Refresh.into(),
             Cmd::Share => IconName::Globe.into(),
+            Cmd::Hit { bot, .. } => return self.bot_avatar(bot, 18.).into_any_element(),
         };
         icon.size_4().text_color(c(pal::MUTED)).into_any_element()
     }

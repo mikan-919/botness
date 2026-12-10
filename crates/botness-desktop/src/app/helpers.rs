@@ -421,6 +421,19 @@ pub(super) fn set_text_end(s: &mut InputState, text: impl Into<SharedString>, wi
     s.set_cursor_position(pos, window, cx);
 }
 
+/// 人の発言のうち、人が書いた部分。daemon は `@path` で示したファイルの中身を `<attached_file>` として後ろに足して Bot に渡す
+pub(super) fn typed_part(text: &str) -> &str {
+    text.split("\n\n<attached_file path=").next().unwrap_or(text)
+}
+
+/// seq の記録を含む会話の行（行に出ない記録、ツールの結果などは、その前の行）
+pub(super) fn row_of(rows: &[Row], seq: u64) -> Option<usize> {
+    rows.iter().rposition(|r| match r {
+        Row::Entry(s) => *s <= seq,
+        Row::Group { seqs, .. } => seqs.first().is_some_and(|s| *s <= seq),
+    })
+}
+
 /// 会話の行の先頭に行が足されただけなら、足した数。前の先頭の行は、前に足された作業と 1 つになって変わることがあるので、
 /// 2 行目から後が新しい行の末尾にそろえば足しただけとみる
 pub(super) fn prepended(old: &[Row], new: &[Row]) -> Option<usize> {

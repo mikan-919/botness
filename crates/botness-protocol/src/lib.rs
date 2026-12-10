@@ -151,7 +151,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -337,6 +337,19 @@ pub struct FileChange {
     pub removed: u64,
 }
 
+/// 会話の検索で当たった発言 1 件。role は user / assistant、source は user の発言の出どころ（user は人、shared_task などは Bot への依頼）、
+/// at は UNIX ミリ秒、snippet は当たった語の前後
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SearchHit {
+    pub bot_id: String,
+    pub seq: u64,
+    pub role: String,
+    pub at: i64,
+    #[serde(default)]
+    pub source: String,
+    pub snippet: String,
+}
+
 /// 送信待ちのメッセージ 1 件。source は user / mention / answer など
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct QueuedMessage {
@@ -460,6 +473,10 @@ pub enum TuiToDaemon {
     TermClose { term_id: String },
     /// Bot がまだ読んでいない送信待ちのメッセージを Queue で返す
     GetQueue { bot_id: String },
+    /// 送信待ちのメッセージを取り消す（Bot がもう読んでいれば何もしない）。結果は Queue で返す
+    RemoveQueued { bot_id: String, msg_id: i64 },
+    /// 全 Bot の会話（人と Bot の発言。botness の注記は除く）から、語をすべて含むものを新しい順に limit 件、Found で返す
+    SearchConversations { request_id: String, query: String, limit: usize },
     /// /focuson と /focusoff。path は /workspace からの場所。None で /workspace に戻す（Bot は focus_on / focus_off ツールで変える）
     SetFocus { bot_id: String, path: Option<String> },
     /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
@@ -605,6 +622,8 @@ pub enum DaemonToTui {
     Checkpoints { bot_id: String, checkpoints: Vec<CheckpointSummary> },
     /// RewindCheckpoint の結果
     Rewound { bot_id: String, checkpoint_id: String, entry_seq: u64, files_restored: bool },
+    /// SearchConversations の結果
+    Found { request_id: String, hits: Vec<SearchHit> },
     /// GetHealth の結果
     Health { version: String, protocol_version: u32, uptime_secs: u64, bots: Vec<BotHealth> },
 }

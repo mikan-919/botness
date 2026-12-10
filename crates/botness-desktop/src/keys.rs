@@ -50,6 +50,8 @@ pub enum Cmd {
     Checkpoint,
     Stash,
     Diagnostics,
+    /// 会話の検索で当たった発言（Bot と seq）を開く
+    Hit { bot: String, seq: u64 },
 }
 
 /// 打った語をすべて（大文字小文字を区別せず）含む項目だけ残す。空なら全部

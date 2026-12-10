@@ -314,6 +314,26 @@ pub struct SharedContextEntry {
     pub artifact_path: Option<String>,
 }
 
+/// 検索で当たった語の前後を 1 行に（前は 30 文字、後ろは 70 文字。改行は空白に）。語が見つからなければ書き出し
+pub fn snippet(text: &str, word: &str) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = flat.chars().collect();
+    let lower: Vec<char> = flat.to_lowercase().chars().collect();
+    let w: Vec<char> = word.to_lowercase().chars().collect();
+    // to_lowercase で文字数が変わる文字（トルコ語の İ など）があれば、位置がずれるので書き出しにする
+    let at = if lower.len() == chars.len() && !w.is_empty() { lower.windows(w.len()).position(|x| x == w.as_slice()).unwrap_or(0) } else { 0 };
+    let start = at.saturating_sub(30);
+    let end = (at + w.len() + 70).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
 /// エントリ本文から FTS 用のテキストを取り出す
 pub fn entry_text(role: &str, payload: &Value) -> String {
     match role {
@@ -633,6 +653,52 @@ impl Db<'_> {
     pub fn delete_pending(&self, msg_id: i64) -> Result<()> {
         self.0.execute("DELETE FROM pending_messages WHERE msg_id = ?1", [msg_id])?;
         Ok(())
+    }
+
+    /// 人が送信待ちのメッセージを取り消す。その Bot のものだけ消す（もう読まれていれば何もしない）
+    pub fn remove_pending(&self, bot_id: &str, msg_id: i64) -> Result<bool> {
+        Ok(self.0.execute("DELETE FROM pending_messages WHERE bot_id = ?1 AND msg_id = ?2", params![bot_id, msg_id])? > 0)
+    }
+
+    /// 全 Bot の会話（人と Bot の発言。botness の注記は除く）から、語をすべて含む発言を新しい順に limit 件。
+    /// 全文検索の表（unicode61）は空白の無い日本語の文の途中の語に当たらないので、本文を LIKE で探す（大文字小文字は ASCII だけ区別しない）
+    pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<botness_protocol::SearchHit>> {
+        let words: Vec<&str> = query.split_whitespace().collect();
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+        // LIKE で先に絞り、依頼の前に付いた共有コンテキストの更新（全員に同じ文が付く）を外した本文に、語がすべてあるものだけを残す
+        let pats: Vec<String> = words.iter().map(|w| format!("%{}%", w.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"))).collect();
+        let like: Vec<String> = (0..pats.len()).map(|i| format!("json_extract(payload_json, '$.text') LIKE ?{} ESCAPE '\\'", i + 2)).collect();
+        let sql = format!(
+            "SELECT bot_id, seq, role, created_at, payload_json FROM context_entries
+             WHERE role IN ('user', 'assistant') AND coalesce(json_extract(payload_json, '$.source'), '') != 'system' AND {}
+             ORDER BY created_at DESC, seq DESC LIMIT ?1",
+            like.join(" AND ")
+        );
+        let mut st = self.0.prepare(&sql)?;
+        let scan = (limit * 5) as i64;
+        let mut args: Vec<&dyn rusqlite::ToSql> = vec![&scan];
+        args.extend(pats.iter().map(|w| w as &dyn rusqlite::ToSql));
+        let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let rows = st.query_map(args.as_slice(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, String>(4)?)))?;
+        let mut hits = vec![];
+        for row in rows {
+            let (bot_id, seq, role, at, payload) = row?;
+            let p: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
+            let full = p["text"].as_str().unwrap_or("");
+            let body = p["context_len"].as_u64().and_then(|n| full.get(n as usize..)).unwrap_or(full);
+            let low = body.to_lowercase();
+            if !lower.iter().all(|w| low.contains(w.as_str())) {
+                continue;
+            }
+            let source = if role == "user" { p["source"].as_str().unwrap_or("user").to_string() } else { String::new() };
+            hits.push(botness_protocol::SearchHit { bot_id, seq: seq as u64, role, at, source, snippet: snippet(body, words[0]) });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        Ok(hits)
     }
 
     // ----- bot_items -----
@@ -1131,6 +1197,44 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn search_finds_words_inside_japanese_text_and_queue_removal_is_per_bot() {
+        let s = Store::open_in_memory().unwrap();
+        s.with(|db| {
+            for b in ["a", "b"] {
+                db.upsert_bot(b, b, "p", "m", 1000)?;
+            }
+            db.insert_entry("a", &NewEntry::new(1, "user", json!({"text": "ランタン・スライドを作って", "source": "user"})))?;
+            db.insert_entry("a", &NewEntry::new(1, "tool_result", json!({"tool_call_id": "c", "content": "スライド in a log"})))?;
+            db.insert_entry("a", &NewEntry::new(1, "user", json!({"text": "[context] スライド note", "source": "system"})))?;
+            db.insert_entry("b", &NewEntry::new(1, "assistant", json!({"text": "Built the SLIDE game.\nAll 100% done"})))?;
+            // 依頼の前に付いた共有コンテキストの更新の中だけにある語には当たらない
+            let ctx = "[shared_context updates]\n#1 @a done: スライド\n\n";
+            db.insert_entry("b", &NewEntry::new(2, "user", json!({"text": format!("{ctx}[shared_task t-1]\nscope: kana"), "source": "shared_task", "context_len": ctx.len()})))?;
+            // 文の途中の語にも当たる。ツールの結果と botness の注記は探さない。新しい順
+            let hits: Vec<(String, String, String)> = db.search_messages("スライド", 10)?.into_iter().map(|h| (h.bot_id, h.role, h.source)).collect();
+            assert_eq!(hits, vec![("a".to_string(), "user".to_string(), "user".to_string())]);
+            assert_eq!(db.search_messages("kana", 10)?[0].source, "shared_task");
+            // 語はすべて含むものだけ（ASCII は大文字小文字を区別しない）。% や _ はそのままの文字として探す
+            assert_eq!(db.search_messages("slide game", 10)?.len(), 1);
+            assert_eq!(db.search_messages("slide nope", 10)?.len(), 0);
+            assert_eq!(db.search_messages("100%", 10)?.len(), 1);
+            assert_eq!(db.search_messages("1_0", 10)?.len(), 0);
+            assert!(db.search_messages("  ", 10)?.is_empty());
+            // 送信待ちは、その Bot のものだけ取り消せる
+            db.push_pending("a", "r1", "user", "x")?;
+            let id = db.pending("a")?[0].msg_id;
+            assert!(!db.remove_pending("b", id)?);
+            assert!(db.remove_pending("a", id)? && db.pending("a")?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        // 前後を切った書き出し
+        let long = format!("{}needle{}", "a".repeat(40), "b".repeat(80));
+        assert_eq!(snippet(&long, "NEEDLE"), format!("…{}needle{}…", "a".repeat(30), "b".repeat(70)));
+        assert_eq!(snippet("short\ntext", "missing"), "short text");
     }
 
     #[test]
