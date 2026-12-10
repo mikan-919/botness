@@ -13,6 +13,17 @@ impl BotnessApp {
         self.select_bot(id, window, cx);
     }
 
+    /// サイドバーに見えている並び（閉じたグループのメンバーは数えない）で n 番目の Bot を開く（Ctrl+1〜9）
+    pub(super) fn jump_bot(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = crate::model::side_rows(&self.model.bots, &self.collapsed_groups).into_iter().filter_map(|r| match r {
+            crate::model::SideRow::Bot { ix, .. } => Some(ix),
+            _ => None,
+        });
+        if let Some(id) = shown.into_iter().nth(n).and_then(|ix| self.model.bots.get(ix)).map(|b| b.bot_id.clone()) {
+            self.select_bot(id, window, cx);
+        }
+    }
+
     /// コマンドパレットの行の頭の印。Bot はアバター、ほかはすることのアイコン
     fn palette_glyph(&self, cmd: &crate::keys::Cmd) -> AnyElement {
         use crate::keys::Cmd;

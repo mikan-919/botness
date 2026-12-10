@@ -355,6 +355,8 @@ pub struct BotnessApp {
     older_end: HashSet<String>,
     /// 選んでいる Bot の前の記録が届いた（次に行を並べ直すとき、見ている場所を保つ）
     older_arrived: bool,
+    /// ウィンドウを動かした回数。動きが止まってから場所を覚えるのに使う
+    bounds_gen: u64,
     confirm_delete: Option<String>,
     creating: Option<String>,
     new_bot_input: Entity<InputState>,
@@ -531,6 +533,20 @@ impl BotnessApp {
             }),
             // ウィンドウに戻ってきたら描き直す（見ている Bot の返答を既読にする）
             cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+            // ウィンドウの場所と大きさは、動かすのが 0.5 秒止まったら覚える（次に開くときに使う。強制終了されても残る）
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.bounds_gen += 1;
+                let (n, wb) = (this.bounds_gen, window.window_bounds());
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    let _ = this.update(cx, |this, _| {
+                        if this.bounds_gen == n {
+                            crate::save_window(wb);
+                        }
+                    });
+                })
+                .detach();
+            }),
         ];
         // 起動したら入力欄で打てるようにする（キーの割り当てもここから効く）
         prompt.update(cx, |s, cx| s.focus(window, cx));
@@ -692,6 +708,7 @@ impl BotnessApp {
             older_req: HashMap::new(),
             older_end: HashSet::new(),
             older_arrived: false,
+            bounds_gen: 0,
             confirm_delete: None,
             creating: None,
             new_bot_input,
@@ -2743,6 +2760,7 @@ impl Render for BotnessApp {
             .on_action(cx.listener(|this, _: &crate::keys::ToggleWorkspace, _, cx| this.toggle_ws(cx)))
             .on_action(cx.listener(|this, _: &crate::keys::NextBot, window, cx| this.step_bot(1, window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::PrevBot, window, cx| this.step_bot(-1, window, cx)))
+            .on_action(cx.listener(|this, a: &crate::keys::JumpToBot, window, cx| this.jump_bot(a.0, window, cx)))
     }
 }
 

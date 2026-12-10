@@ -1,9 +1,14 @@
 //! キーボードの操作。コマンドパレット（Ctrl+K）、会話の中の検索（Ctrl+F）、ページと欄の切り替え、Bot の切り替え。
 //! 端末にキーを渡している間は、端末の操作（Ctrl+B など）と重ならないように効かせない
 
-use gpui::{actions, App, KeyBinding};
+use gpui::{actions, Action, App, KeyBinding};
 
 actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, ToggleWorkspace, NextBot, PrevBot, NewLine]);
+
+/// サイドバーの並びで n 番目（0 から）の Bot を開く（Ctrl+1〜9）
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = botness, no_json)]
+pub struct JumpToBot(pub usize);
 
 /// 割り当て。mac は Ctrl の代わりに Cmd
 pub fn bind(cx: &mut App) {
@@ -21,6 +26,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("alt-down", NextBot, ctx),
         KeyBinding::new("alt-up", PrevBot, ctx),
     ]);
+    cx.bind_keys((1..=9).map(|n| KeyBinding::new(&format!("{m}-{n}"), JumpToBot(n - 1), ctx)));
 }
 
 /// コマンドパレットの 1 項目

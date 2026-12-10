@@ -62,6 +62,30 @@ pub(crate) fn apply_theme(cx: &mut App) {
     col.accent_foreground = c(pal::TEXT);
 }
 
+/// ウィンドウの場所と大きさを "x,y,w,h,max" で覚える（max は最大化か全画面なら 1。そのときの x〜h は元に戻したときの場所と大きさ）
+pub(crate) fn save_window(wb: WindowBounds) {
+    let (b, max) = match wb {
+        WindowBounds::Windowed(b) => (b, 0),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, 1),
+    };
+    let f = |p: Pixels| f32::from(p).round();
+    let _ = botness_client::save_setting("window", &format!("{},{},{},{},{max}", f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height)));
+}
+
+fn parse_window(s: &str) -> Option<WindowBounds> {
+    let v: Vec<f32> = s.trim().split(',').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let [x, y, w, h, max] = v[..] else { return None };
+    let b = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+    Some(if max > 0. { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) })
+}
+
+/// 前に開いていたときの場所と大きさ。真ん中がどの画面にも入らなければ（その画面を外したなど）使わない
+fn saved_window(cx: &App) -> Option<WindowBounds> {
+    let wb = parse_window(&botness_client::setting("window")?)?;
+    let (WindowBounds::Windowed(b) | WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b)) = wb;
+    cx.displays().iter().any(|d| d.bounds().contains(&b.center())).then_some(wb)
+}
+
 /// botness:// のリンクで、このアプリが開くようにする（HKCU なので管理者の権限は要らない）。
 /// 起動のたびに書き直すので、exe を動かしても追従する
 #[cfg(windows)]
@@ -105,9 +129,9 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1240.), px(820.)), cx);
+        let bounds = saved_window(cx).unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1240.), px(820.)), cx)));
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
             // Windows では OS のタイトルバーを隠し、アプリの上端の行をタイトルバーにする（app.rs の OWN_TITLEBAR）。題はタスクバーに出る
             titlebar: Some(TitlebarOptions { title: Some("botness".into()), appears_transparent: cfg!(windows), ..Default::default() }),
             app_id: Some("botness-desktop".into()),
@@ -122,4 +146,18 @@ fn main() {
         .expect("open window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{point, px, size, Bounds, WindowBounds};
+
+    #[test]
+    fn window_place_reads_back_and_ignores_junk() {
+        let b = Bounds::new(point(px(-1200.), px(40.)), size(px(1000.), px(700.)));
+        assert_eq!(super::parse_window("-1200,40,1000,700,0"), Some(WindowBounds::Windowed(b)));
+        assert_eq!(super::parse_window("-1200,40,1000,700,1\n"), Some(WindowBounds::Maximized(b)));
+        assert_eq!(super::parse_window("1,2,3"), None);
+        assert_eq!(super::parse_window("a,b,c,d,e"), None);
+    }
 }
