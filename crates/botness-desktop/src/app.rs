@@ -11,7 +11,7 @@ use botness_protocol::{BotItemSummary, BotStatus, DaemonToTui, DiffLineComment, 
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, RopeExt};
+use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, RopeExt};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_component::text::{TextView, TextViewStyle};
@@ -413,7 +413,8 @@ impl BotnessApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let prompt = cx.new(|cx| InputState::new(window, cx).placeholder(t("Message a bot")));
+        // 複数行（Enter で送り、Shift+Enter で改行。貼った文の改行も残す）
+        let prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 10).placeholder(t("Message a bot")));
         let action_input = cx.new(|cx| InputState::new(window, cx));
         let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("What should change overall? (optional)")));
         let settings_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
@@ -446,11 +447,12 @@ impl BotnessApp {
         let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Model id (Enter to switch)")));
         let split_prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder(t("Message a bot")));
         let subs = vec![
-            cx.subscribe_in(&split_prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { secondary } => this.send_split_prompt(*secondary, window, cx),
+            // Enter は入力欄を包む行が先に受け取って送る（入力欄に改行を入れさせない）
+            cx.subscribe_in(&split_prompt, window, |_, _, ev: &InputEvent, _, cx| {
                 // 送信のボタンの濃さを、書いたかどうかに合わせる
-                InputEvent::Change => cx.notify(),
-                _ => {}
+                if let InputEvent::Change = ev {
+                    cx.notify();
+                }
             }),
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -473,10 +475,10 @@ impl BotnessApp {
             // API キーや URL を打ち終えたら、モデルの一覧を取りに行く
             cx.subscribe_in(&setup.key, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&setup.url, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
-            cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { secondary } => this.submit_prompt(*secondary, window, cx),
-                InputEvent::Change => this.update_mention(cx),
-                _ => {}
+            cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    this.update_mention(cx);
+                }
             }),
             cx.subscribe_in(&action_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
@@ -575,7 +577,7 @@ impl BotnessApp {
         let init_bot = saved("selected_bot");
         if let Some(d) = init_bot.as_deref().and_then(|id| drafts.get(id)).filter(|s| !s.is_empty()) {
             let d = d.clone();
-            prompt.update(cx, |s, cx| s.set_value(d, window, cx));
+            prompt.update(cx, |s, cx| set_text_end(s, d, window, cx));
         }
         // 前に開いていた Bot（一覧に残っていれば、接続したときにそのまま選ぶ）
         let mut model = Model { selected: init_bot, ..Model::new() };
@@ -959,7 +961,7 @@ impl BotnessApp {
                 self.send(m);
             }
             let next_draft = self.drafts.get(&id).cloned().unwrap_or_default();
-            self.prompt.update(cx, |s, cx| s.set_value(next_draft, window, cx));
+            self.prompt.update(cx, |s, cx| set_text_end(s, next_draft, window, cx));
             self.mention = None;
             self.slash.clear();
             self.review = None;
@@ -1016,7 +1018,8 @@ impl BotnessApp {
                 "term" => self.toggle_term(window, cx),
                 "model" => self.toggle_model_picker(window, cx),
                 "type" => {
-                    self.prompt.update(cx, |s, cx| s.set_value(arg.to_string(), window, cx));
+                    // \n は改行にする（複数行の入力欄の見た目を確かめる）
+                    self.prompt.update(cx, |s, cx| set_text_end(s, arg.replace("\\n", "\n"), window, cx));
                     self.update_mention(cx);
                 }
                 "split" => self.toggle_split_bot(arg.to_string(), cx),
@@ -1331,10 +1334,70 @@ impl BotnessApp {
         cx.notify();
     }
 
-    /// 手元のファイルを daemon に送り、Bot のワークスペースの .attachments/ に置かせる
-    fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    /// 選んでいる Bot に人が送った発言（古い順。続けて同じものは 1 つ）。入力欄の ↑↓ で呼び出す
+    fn sent_history(&self) -> Vec<String> {
+        let Some(tl) = self.model.selected.as_ref().and_then(|b| self.model.timelines.get(b)) else { return vec![] };
+        let mut v: Vec<String> = vec![];
+        for e in tl.iter().filter(|e| e.role == "user" && e.payload["source"].as_str().unwrap_or("user") == "user" && e.payload.get("after_seq").is_none()) {
+            let body = split_context(e.payload["text"].as_str().unwrap_or(""), e.payload["context_len"].as_u64()).1.trim().to_string();
+            if !body.is_empty() && v.last() != Some(&body) {
+                v.push(body);
+            }
+        }
+        v
+    }
+
+    /// 入力欄の ↑（up）か ↓ で、前に送った発言を出す。カーソルが最初の行（↓ なら最後の行）に無いときと、
+    /// 書きかけの文があるときは false（カーソルを動かすのに任せる）
+    fn recall_sent(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let s = self.prompt.read(cx);
+        let text = s.value().to_string();
+        let cursor = s.cursor().min(text.len());
+        let edge = if up { !text[..cursor].contains('\n') } else { !text[cursor..].contains('\n') };
+        let Some(next) = edge.then(|| recall(&self.sent_history(), &text, up)).flatten() else { return false };
+        self.prompt.update(cx, |s, cx| set_text_end(s, next, window, cx));
+        true
+    }
+
+    /// クリップボードの画像（スクリーンショットなど）を添付する。画像が無ければ false（文の貼り付けに任せる）
+    fn paste_image(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(image) = cx.read_from_clipboard().and_then(|c| {
+            c.into_entries().find_map(|e| match e {
+                ClipboardEntry::Image(i) => Some(i),
+                _ => None,
+            })
+        }) else {
+            return false;
+        };
+        let ext = match image.format {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Gif => "gif",
+            ImageFormat::Webp => "webp",
+            ImageFormat::Svg => "svg",
+            ImageFormat::Bmp => "bmp",
+            ImageFormat::Tiff => "tiff",
+        };
+        let name = format!("pasted-{}.{ext}", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+        self.attach_bytes(name, &image.bytes);
+        cx.notify();
+        true
+    }
+
+    /// 添付の中身を daemon に送り、Bot のワークスペースの .attachments/ に置かせる（置いた場所は Attached で届く）
+    fn attach_bytes(&mut self, name: String, data: &[u8]) {
         use base64::Engine as _;
         let Some(bot) = self.model.selected.clone() else { return };
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(data);
+        self.send(TuiToDaemon::AttachFile { bot_id: bot, request_id: request_id(), name: name.clone(), data_base64 });
+        self.model.set_status(tf("Attaching {name}…", &[("name", &name)]));
+    }
+
+    /// 手元のファイルを添付する
+    fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        if self.model.selected.is_none() {
+            return;
+        }
         for p in paths {
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             match std::fs::metadata(&p) {
@@ -1346,11 +1409,7 @@ impl BotnessApp {
                 _ => continue,
             }
             match std::fs::read(&p) {
-                Ok(data) => {
-                    let data_base64 = base64::engine::general_purpose::STANDARD.encode(data);
-                    self.send(TuiToDaemon::AttachFile { bot_id: bot.clone(), request_id: request_id(), name: name.clone(), data_base64 });
-                    self.model.set_status(tf("Attaching {name}…", &[("name", &name)]));
-                }
+                Ok(data) => self.attach_bytes(name, &data),
                 Err(e) => self.model.set_status(tf("Could not read {name}: {e}", &[("name", &name), ("e", &e)])),
             }
         }
@@ -1402,7 +1461,7 @@ impl BotnessApp {
         self.slash.clear();
         if cmd.takes_arg {
             self.prompt.update(cx, |s, cx| {
-                s.set_value(format!("{} ", cmd.name), window, cx);
+                set_text_end(s, format!("{} ", cmd.name), window, cx);
                 s.focus(window, cx);
             });
             cx.notify();
@@ -1520,7 +1579,7 @@ impl BotnessApp {
         self.persist_stash();
         self.stash_open = false;
         self.prompt.update(cx, |s, cx| {
-            s.set_value(text, window, cx);
+            set_text_end(s, text, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
@@ -2272,30 +2331,43 @@ impl Render for BotnessApp {
                             cx.stop_propagation();
                         }
                     }))
-                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                    // Enter は送信（Ctrl+Enter は割り込んで送る）。入力欄には渡さず、改行は Shift+Enter（NewLine）で入れる
+                    .capture_action(cx.listener(|this, a: &Enter, window, cx| {
                         if this.mention.is_some() {
                             this.accept_mention(None, window, cx);
-                            cx.stop_propagation();
                         } else if !this.slash.is_empty() {
                             this.accept_slash(None, window, cx);
+                        } else {
+                            this.submit_prompt(a.secondary, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .on_action(cx.listener(|this, _: &crate::keys::NewLine, window, cx| this.prompt.update(cx, |s, cx| s.replace("\n", window, cx))))
+                    // 画像を貼り付けたら添付する（文はそのまま入力欄へ）
+                    .capture_action(cx.listener(|this, _: &Paste, _, cx| {
+                        if this.paste_image(cx) {
                             cx.stop_propagation();
                         }
                     }))
-                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                         if this.mention.is_some() {
                             this.move_mention(-1, cx);
                             cx.stop_propagation();
                         } else if !this.slash.is_empty() {
                             this.move_slash(-1, cx);
                             cx.stop_propagation();
+                        } else if this.recall_sent(true, window, cx) {
+                            cx.stop_propagation();
                         }
                     }))
-                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
                         if this.mention.is_some() {
                             this.move_mention(1, cx);
                             cx.stop_propagation();
                         } else if !this.slash.is_empty() {
                             this.move_slash(1, cx);
+                            cx.stop_propagation();
+                        } else if this.recall_sent(false, window, cx) {
                             cx.stop_propagation();
                         }
                     }))
@@ -2320,7 +2392,8 @@ impl Render for BotnessApp {
                     .px_3p5()
                     .py_2p5()
                     .gap_2()
-                    .items_center()
+                    // 何行も書いたら、ボタンは下の端にそろえる
+                    .items_end()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.prompt).appearance(false)))
                     // ファイルを入力欄に落としても添付できる
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
@@ -2644,6 +2717,23 @@ mod tests {
         assert_eq!(gist(&"あ".repeat(60), 105), format!("{}…", "あ".repeat(52)));
         assert_eq!(gist(&"a".repeat(60), 105), "a".repeat(60));
         assert_eq!(gist(&format!("{}あい", "a".repeat(102)), 105), format!("{}あ…", "a".repeat(102)));
+    }
+
+    #[test]
+    fn arrows_walk_through_sent_messages_without_eating_a_draft() {
+        use super::recall;
+        let h = ["a".to_string(), "b".into(), "c".into()];
+        // 空なら ↑ で最後、そこから ↑ で前へ。最初より前は無い
+        assert_eq!(recall(&h, "", true).as_deref(), Some("c"));
+        assert_eq!(recall(&h, "c", true).as_deref(), Some("b"));
+        assert_eq!(recall(&h, "a", true), None);
+        // ↓ で後へ。最後の次は空に戻る
+        assert_eq!(recall(&h, "b", false).as_deref(), Some("c"));
+        assert_eq!(recall(&h, "c", false).as_deref(), Some(""));
+        // 書きかけの文と、空の ↓ はそのまま
+        assert_eq!(recall(&h, "draft", true), None);
+        assert_eq!(recall(&h, "", false), None);
+        assert_eq!(recall(&[], "", true), None);
     }
 
     #[test]

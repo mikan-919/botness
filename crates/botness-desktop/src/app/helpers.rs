@@ -390,6 +390,26 @@ pub(super) fn note_summary(text: &str) -> String {
     .to_string()
 }
 
+/// 入力欄に文を入れ、カーソルを末尾に置く（複数行の入力欄の set_value はカーソルを先頭に置く）
+pub(super) fn set_text_end(s: &mut InputState, text: impl Into<SharedString>, window: &mut Window, cx: &mut Context<InputState>) {
+    let text: SharedString = text.into();
+    let end = text.len();
+    s.set_value(text, window, cx);
+    let pos = s.text().offset_to_position(end);
+    s.set_cursor_position(pos, window, cx);
+}
+
+/// ↑（up）か ↓ で入力欄に出す、前に送った発言。hist は古い順。入力欄が空なら ↑ で最後の発言、
+/// 入力欄が履歴の発言そのものなら 1 つ前か後（後が無ければ空）。それ以外は None（書きかけの文は替えない）
+pub(super) fn recall(hist: &[String], cur: &str, up: bool) -> Option<String> {
+    match (cur.is_empty(), hist.iter().rposition(|h| h == cur), up) {
+        (true, _, true) => hist.last().cloned(),
+        (false, Some(i), true) => i.checked_sub(1).map(|i| hist[i].clone()),
+        (false, Some(i), false) => Some(hist.get(i + 1).cloned().unwrap_or_default()),
+        _ => None,
+    }
+}
+
 /// 経過時間（45s、3m 05s、2h 10m）
 pub(super) fn fmt_secs(s: u64) -> String {
     match s {

@@ -431,6 +431,12 @@ impl BotnessApp {
         let stop_id = bot_id.clone();
         let is_running = matches!(b.status, BotStatus::Running);
         let input_row = h_flex()
+            // 左の入力欄と同じく、Enter で送り（Ctrl+Enter は割り込み）、Shift+Enter で改行する
+            .capture_action(cx.listener(|this, a: &Enter, window, cx| {
+                this.send_split_prompt(a.secondary, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &crate::keys::NewLine, window, cx| this.split_prompt.update(cx, |s, cx| s.replace("\n", window, cx))))
             .px_3p5()
             .py_2p5()
             .gap_2()

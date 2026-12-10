@@ -3,13 +3,15 @@
 
 use gpui::{actions, App, KeyBinding};
 
-actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, ToggleWorkspace, NextBot, PrevBot]);
+actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, ToggleWorkspace, NextBot, PrevBot, NewLine]);
 
 /// 割り当て。mac は Ctrl の代わりに Cmd
 pub fn bind(cx: &mut App) {
     let m = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
     let ctx = Some("BotnessApp && !Terminal");
     cx.bind_keys([
+        // 入力欄の改行（Enter は送信）。gpui-component の入力欄の文脈 Input で、入力欄を包む行が受け取る
+        KeyBinding::new("shift-enter", NewLine, Some("Input")),
         KeyBinding::new(&format!("{m}-k"), CommandPalette, ctx),
         KeyBinding::new(&format!("{m}-f"), FindInConversation, ctx),
         KeyBinding::new(&format!("{m}-shift-e"), OpenEvents, ctx),
