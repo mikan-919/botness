@@ -421,6 +421,25 @@ pub(super) fn set_text_end(s: &mut InputState, text: impl Into<SharedString>, wi
     s.set_cursor_position(pos, window, cx);
 }
 
+/// モデルの切り替えで並べる順（今のモデル、前に選んだもの、プロバイダの一覧）。重なりを除き、打った文字（大文字小文字を区別しない）で絞り、
+/// 打った文字と同じものがあれば先頭に置く
+pub(super) fn pick_models(cur: &str, recent: &[String], fetched: &[String], typed: &str) -> Vec<String> {
+    let typed = typed.to_lowercase();
+    let mut seen = HashSet::new();
+    let mut v: Vec<String> = std::iter::once(cur)
+        .chain(recent.iter().map(String::as_str))
+        .chain(fetched.iter().map(String::as_str))
+        .filter(|m| !m.is_empty() && seen.insert(*m) && m.to_lowercase().contains(&typed))
+        .take(200)
+        .map(String::from)
+        .collect();
+    if let Some(i) = v.iter().position(|m| m.to_lowercase() == typed) {
+        let exact = v.remove(i);
+        v.insert(0, exact);
+    }
+    v
+}
+
 /// 人の発言のうち、人が書いた部分。daemon は `@path` で示したファイルの中身を `<attached_file>` として後ろに足して Bot に渡す
 pub(super) fn typed_part(text: &str) -> &str {
     text.split("\n\n<attached_file path=").next().unwrap_or(text)

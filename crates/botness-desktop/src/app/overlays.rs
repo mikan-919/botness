@@ -230,20 +230,27 @@ impl BotnessApp {
         )
     }
 
-    /// T3 Code 式のインライン・モデル切替ポップオーバー
+    /// モデルを切り替えるポップオーバーに並べるモデル。今のモデル、前に選んだモデル（新しい順）、その Bot のプロバイダが返した一覧の順で、
+    /// 打った文字で絞り込む。打った文字と同じものがあれば先頭に置く（Enter でそれを選ぶ）
+    pub(super) fn picker_list(&self, cx: &App) -> Vec<String> {
+        let cur = self.model.selected_bot().map(|b| b.model_id.clone()).unwrap_or_default();
+        let fetched = match &self.picker_models {
+            Some((_, Some(Ok(list)))) => list.as_slice(),
+            _ => &[],
+        };
+        pick_models(&cur, &self.recent_models, fetched, self.model_picker_input.read(cx).value().trim())
+    }
+
+    /// T3 Code 式のインライン・モデル切替ポップオーバー。↑↓ で選び、Enter で選んだモデルにする（一覧に無い名前は打ったまま使う）
     pub(super) fn render_model_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.model_picker_open {
             return None;
         }
         let cur = self.model.selected_bot().map(|b| b.model_id.clone()).unwrap_or_default();
-        // その Bot のプロバイダが返したモデル一覧を、打った文字で絞り込む。今のモデルを先頭に置く
-        let typed = self.model_picker_input.read(cx).value().trim().to_lowercase();
         let fetched = self.picker_models.as_ref().and_then(|(_, r)| r.as_ref());
-        let mut models: Vec<String> = vec![cur.clone()];
-        if let Some(Ok(list)) = fetched {
-            models.extend(list.iter().filter(|m| **m != cur).cloned());
-        }
-        let models: Vec<String> = models.into_iter().filter(|m| !m.is_empty() && (typed.is_empty() || m.to_lowercase().contains(&typed))).take(200).collect();
+        let models = self.picker_list(cx);
+        let sel = self.picker_sel.min(models.len().saturating_sub(1));
+        let n = models.len();
         let note = match fetched {
             None => Some(t("Loading models…").to_string()),
             Some(Err(e)) => Some(tf("Couldn't list models ({e}). Type the model id.", &[("e", e)])),
@@ -261,8 +268,8 @@ impl BotnessApp {
                 .items_center()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .when(active, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                .when(!active, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                .when(i == sel, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                .when(i != sel, |d| d.text_color(if active { c(pal::TEXT) } else { c(pal::MUTED) }).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
                 .child(Icon::new(Ico::Brain).size_3p5().text_color(if active { c(pal::TEXT) } else { c(pal::FAINT) }))
                 .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_xs().child(m))
                 .when(active, |d| d.child(Icon::new(IconName::Check).size_3p5().text_color(c(pal::GREEN))))
@@ -274,6 +281,23 @@ impl BotnessApp {
         Some(
             div()
                 .occlude()
+                .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                    this.picker_sel = this.picker_sel.min(n.saturating_sub(1)).checked_sub(1).unwrap_or(n.saturating_sub(1));
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                    this.picker_sel = if this.picker_sel + 1 >= n { 0 } else { this.picker_sel + 1 };
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                // 絞り込みの欄で Esc を押したら閉じて、入力欄に戻る
+                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                    this.model_picker_open = false;
+                    this.prompt.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
                 .absolute()
                 .bottom(px(56.))
                 .left_0()

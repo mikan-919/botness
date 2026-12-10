@@ -308,6 +308,9 @@ pub struct BotnessApp {
     model_picker_input: Entity<InputState>,
     /// ピッカーを開いたときに取りに行った、その Bot のプロバイダのモデル一覧（要求 id と、届いた結果。None なら取得中）
     picker_models: Option<(String, Option<ModelList>)>,
+    /// ピッカーの一覧で選んでいる行と、前に選んだモデル（新しい順に 5 つ。次に開いたとき今のモデルの下に出す）
+    picker_sel: usize,
+    recent_models: Vec<String>,
     /// Orca 風の 2 Bot 同時表示スプリットペイン
     split_bot: Option<String>,
     split_list: ListState,
@@ -492,14 +495,20 @@ impl BotnessApp {
             }),
             cx.subscribe_in(&model_picker_input, window, |this, _, ev: &InputEvent, window, cx| {
                 match ev {
+                    // 一覧で選んでいるモデルにする。打った文字に当たるモデルが無ければ、打ったまま使う（provider/model も書ける）
                     InputEvent::PressEnter { .. } => {
-                        let m = this.model_picker_input.read(cx).value().trim().to_string();
+                        let list = this.picker_list(cx);
+                        let typed = this.model_picker_input.read(cx).value().trim().to_string();
+                        let m = list.get(this.picker_sel.min(list.len().saturating_sub(1))).cloned().unwrap_or(typed);
                         if !m.is_empty() {
                             this.apply_inline_model(m, window, cx);
                         }
                     }
-                    // 打った文字で一覧を絞り込む
-                    InputEvent::Change => cx.notify(),
+                    // 打った文字で一覧を絞り込み、先頭を選ぶ
+                    InputEvent::Change => {
+                        this.picker_sel = 0;
+                        cx.notify();
+                    }
                     _ => {}
                 }
             }),
@@ -691,6 +700,8 @@ impl BotnessApp {
             model_picker_open: false,
             model_picker_input,
             picker_models: None,
+            picker_sel: 0,
+            recent_models: saved("recent_models").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             split_bot: None,
             split_list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
             split_rows: vec![],
@@ -1632,6 +1643,7 @@ impl BotnessApp {
         self.model_picker_open = !self.model_picker_open;
         if self.model_picker_open {
             self.stash_open = false;
+            self.picker_sel = 0;
             if let Some(b) = self.model.selected_bot() {
                 let bot_id = b.bot_id.clone();
                 // 入力欄は空にして、一覧の全体が見えるようにする（打つと絞り込む）
@@ -1660,6 +1672,13 @@ impl BotnessApp {
         };
         self.send(TuiToDaemon::SetBotModel { bot_id: bot_id.clone(), provider, model_id });
         self.model_picker_open = false;
+        // 前に選んだモデルとして覚える（次に開いたとき、今のモデルの下に出す）
+        self.recent_models.retain(|m| *m != spec);
+        self.recent_models.insert(0, spec.clone());
+        self.recent_models.truncate(5);
+        if let Ok(j) = serde_json::to_string(&self.recent_models) {
+            let _ = botness_client::save_setting("recent_models", &j);
+        }
         // 切り替えられたかは daemon の返事（BotConfig か Error）で分かるので、ここでは「切り替え中」とだけ出す
         self.model.set_status(tf("Switching {bot} to {model}…", &[("bot", &bot_id), ("model", &spec)]));
         self.prompt.update(cx, |s, cx| s.focus(window, cx));
@@ -3016,6 +3035,18 @@ mod tests {
         // 添えたファイルの中身は、人が書いた部分に入れない
         assert_eq!(typed_part("見て @a.rs\n\n<attached_file path=\"/workspace/a.rs\">\nfn a() {}\n</attached_file>"), "見て @a.rs");
         assert_eq!(typed_part("plain"), "plain");
+    }
+
+    #[test]
+    fn model_picker_keeps_the_current_and_recent_models_first() {
+        use super::pick_models;
+        let recent = vec!["or/claude".to_string(), "m2".into()];
+        let fetched = vec!["m1".to_string(), "m2".into(), "m2-flash".into()];
+        assert_eq!(pick_models("m1", &recent, &fetched, ""), vec!["m1", "or/claude", "m2", "m2-flash"]);
+        // 絞り込みは大文字小文字を区別しない。打った名前そのものが先頭（Enter でそれを選ぶ）
+        assert_eq!(pick_models("m1", &recent, &fetched, "FLASH"), vec!["m2-flash"]);
+        assert_eq!(pick_models("m2-flash", &recent, &fetched, "m2"), vec!["m2", "m2-flash"]);
+        assert!(pick_models("", &[], &[], "x").is_empty());
     }
 
     #[test]
