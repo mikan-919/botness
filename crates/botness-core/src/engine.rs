@@ -894,8 +894,9 @@ impl Engine {
                 return Err(e);
             }
         };
-        // finish_reason は表示には使わない。Bot がなぜそこで止まったかを後から調べるために残す
-        let mut payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls, "finish_reason": r.finish_reason, "truncated": r.truncated});
+        // finish_reason は表示には使わない。Bot がなぜそこで止まったかを後から調べるために残す。
+        // input_tokens はこの呼び出しで送った文脈の大きさ（画面の入力欄の下に、文脈の窓のどれだけを使っているかを出す）
+        let mut payload = json!({"text": r.text, "thinking": r.thinking, "tool_calls": r.calls, "finish_reason": r.finish_reason, "truncated": r.truncated, "input_tokens": r.usage.input_tokens});
         if !r.signature.is_empty() {
             payload["thinking_signature"] = json!(r.signature);
         }
@@ -1533,6 +1534,9 @@ mod tests {
         let entries = engine.store.with(|db| db.entries("alice")).unwrap();
         let read_entry = entries.iter().find(|e| e.role == "tool_result" && e.payload["tool_call_id"] == "c1").unwrap();
         assert!(matches!(read_entry.lifecycle, EntryLifecycle::Superseded { reason: SupersedeReason::Mutated, .. }));
+        // 返答の記録には、その呼び出しで送った文脈の大きさが残る（画面の文脈の窓の目盛りに使う）
+        let last = entries.iter().rev().find(|e| e.role == "assistant").unwrap();
+        assert_eq!(last.payload["input_tokens"], 100);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

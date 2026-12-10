@@ -1083,7 +1083,29 @@ impl BotnessApp {
         // テーマは設定のページと /theme で変える（入力欄の下には毎日使うものだけを置く）
         let stash_useful = self.stash_open || !self.prompt_stash.is_empty() || !self.prompt.read(cx).value().trim().is_empty();
         row = row.child(div().flex_1()).when(stash_useful, |d| d.child(stash_btn));
+        // 文脈の窓のどれだけを使っているか（T3 Code の入力欄の Context window）。直近の呼び出しで送った大きさ。
+        // 自動で要約する 75% を越えたら明るくする
+        let used = self.context_used(&b.bot_id);
+        if used > 0 && b.context_window > 0 {
+            let frac = (used as f32 / b.context_window as f32).min(1.);
+            let tip = tf("Context {used} of {window} tokens", &[("used", &fmt_tokens(used)), ("window", &fmt_tokens(b.context_window))]);
+            let color = if frac >= 0.75 { c(pal::TEXT) } else { c(pal::MUTED) };
+            row = row.child(
+                h_flex()
+                    .id("context-meter")
+                    .gap_1p5()
+                    .items_center()
+                    .child(div().w(px(28.)).h(px(4.)).rounded_full().bg(c(pal::LINE)).child(div().h_full().w(relative(frac)).rounded_full().bg(color)))
+                    .child(format!("{}%", (frac * 100.).round()))
+                    .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)),
+            );
+        }
         Some(row.into_any_element())
+    }
+
+    /// Bot が直近の呼び出しで送った文脈の大きさ（トークン。Bot の返答の記録の input_tokens）。分からなければ 0（ACP の Bot など）
+    pub(super) fn context_used(&self, bot: &str) -> u64 {
+        self.model.timelines.get(bot).and_then(|tl| tl.iter().rev().find_map(|e| (e.role == "assistant").then(|| e.payload["input_tokens"].as_u64()).flatten())).unwrap_or(0)
     }
 
     /// 人が使う端末。会話の列の一番下に出す。押すとキー入力を受け取り、ホイールで過去の行を遡る

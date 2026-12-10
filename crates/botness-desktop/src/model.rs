@@ -620,7 +620,7 @@ mod tests {
     use serde_json::json;
 
     fn bot(id: &str) -> BotSummary {
-        BotSummary { bot_id: id.into(), name: id.into(), status: BotStatus::Idle, model_id: "m".into(), open_blocking_items: 0, color: None, icon: None, permission_mode: "ask".into(), provider_name: String::new(), harness: String::new(), group: String::new() }
+        BotSummary { bot_id: id.into(), name: id.into(), status: BotStatus::Idle, model_id: "m".into(), open_blocking_items: 0, color: None, icon: None, permission_mode: "ask".into(), provider_name: String::new(), harness: String::new(), group: String::new(), context_window: 0 }
     }
     fn entry(seq: u64, role: &str, payload: serde_json::Value) -> TimelineEntry {
         TimelineEntry { seq, turn: 1, role: role.into(), payload, lifecycle: json!("Active"), created_at: 0 }

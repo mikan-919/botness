@@ -300,6 +300,7 @@ fn summary(home: &Home, store: &Store, id: &str) -> Option<BotSummary> {
                 provider_name: look.as_ref().map(|c| c.provider_name.clone()).unwrap_or_default(),
                 harness: look.as_ref().map(|c| c.harness.clone()).unwrap_or_default(),
                 group: home.group_of(id).map(|(g, _, _)| g).unwrap_or_default(),
+                context_window: b.context_window,
             }))
         })
         .ok()

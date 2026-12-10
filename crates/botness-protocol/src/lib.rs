@@ -229,6 +229,9 @@ pub struct BotSummary {
     /// 属しているワーカーグループの名前（groups/<名前>/）。グループに属していなければ空
     #[serde(default)]
     pub group: String,
+    /// 文脈の窓の大きさ（トークン）。今どれだけ使っているかは、直近の Bot の返答の記録の input_tokens
+    #[serde(default)]
+    pub context_window: u64,
 }
 
 /// `.botness/project.toml` で定義されたプロジェクト共通スクリプト
