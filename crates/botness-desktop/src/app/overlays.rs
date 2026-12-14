@@ -38,6 +38,18 @@ impl BotnessApp {
             Cmd::ToggleWorkspace => IconName::PanelRight.into(),
             Cmd::ToggleTerminal => IconName::SquareTerminal.into(),
             Cmd::NewTerminal => IconName::Plus.into(),
+            Cmd::SplitRight => Ico::Columns2.into(),
+            Cmd::SplitDown => Ico::Rows2.into(),
+            Cmd::ClosePane => IconName::Close.into(),
+            Cmd::NextPane => IconName::PanelRight.into(),
+            Cmd::OpenDiffPane => Ico::FileDiff.into(),
+            Cmd::OpenFilesPane => Ico::FileText.into(),
+            Cmd::OpenTerminalPane => IconName::SquareTerminal.into(),
+            Cmd::ConnectRepo => Ico::FolderOpen.into(),
+            Cmd::ParallelRace => Ico::Columns2.into(),
+            Cmd::NewBot => IconName::Plus.into(),
+            Cmd::BotSoul => Ico::Brain.into(),
+            Cmd::BotMemory => Ico::FileText.into(),
             Cmd::OpenEditor => Ico::Code.into(),
             Cmd::Find => IconName::Search.into(),
             Cmd::Checkpoint => IconName::Undo2.into(),
@@ -80,57 +92,47 @@ impl BotnessApp {
         });
         let n = entries.len();
         deferred(
-            div()
-                .absolute()
-                .size_full()
-                .top_0()
-                .left_0()
-                .flex()
-                .justify_center()
-                .items_start()
-                .pt(px(96.))
-                .bg(gpui::black().opacity(0.35))
-                .child(
-                    v_flex()
-                        .id("palette")
-                        .occlude()
-                        .w(px(580.))
-                        .rounded(px(16.))
-                        .bg(c(pal::SIDEBAR))
-                        .border_1()
-                        .border_color(gpui::white().opacity(0.10))
-                        .shadow_lg()
-                        .overflow_hidden()
-                        .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
-                            this.palette_sel = this.palette_sel.checked_sub(1).unwrap_or(n.saturating_sub(1));
-                            this.palette_scroll.scroll_to_item(this.palette_sel);
-                            cx.notify();
-                            cx.stop_propagation();
-                        }))
-                        .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
-                            this.palette_sel = if this.palette_sel + 1 >= n { 0 } else { this.palette_sel + 1 };
-                            this.palette_scroll.scroll_to_item(this.palette_sel);
-                            cx.notify();
-                            cx.stop_propagation();
-                        }))
-                        .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                            this.close_palette(window, cx);
-                            cx.stop_propagation();
-                        }))
-                        .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
-                        .child(
-                            h_flex()
-                                .px_4()
-                                .py_2p5()
-                                .gap_2p5()
-                                .items_center()
-                                .border_b_1()
-                                .border_color(c(pal::LINE))
-                                .child(Icon::new(IconName::Search).size_4().text_color(c(pal::FAINT)))
-                                .child(div().flex_1().child(Input::new(&self.palette_input).appearance(false))),
-                        )
-                        .child(v_flex().id("palette-list").max_h(px(408.)).p_1p5().overflow_y_scroll().track_scroll(&self.palette_scroll).children(rows)),
-                ),
+            div().absolute().size_full().top_0().left_0().flex().justify_center().items_start().pt(px(96.)).bg(gpui::black().opacity(0.35)).child(
+                v_flex()
+                    .id("palette")
+                    .occlude()
+                    .w(px(580.))
+                    .rounded(px(16.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(gpui::white().opacity(0.10))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                        this.palette_sel = this.palette_sel.checked_sub(1).unwrap_or(n.saturating_sub(1));
+                        this.palette_scroll.scroll_to_item(this.palette_sel);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                        this.palette_sel = if this.palette_sel + 1 >= n { 0 } else { this.palette_sel + 1 };
+                        this.palette_scroll.scroll_to_item(this.palette_sel);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                        this.close_palette(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_palette(window, cx)))
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .py_2p5()
+                            .gap_2p5()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(c(pal::LINE))
+                            .child(Icon::new(IconName::Search).size_4().text_color(c(pal::FAINT)))
+                            .child(div().flex_1().child(Input::new(&self.palette_input).appearance(false))),
+                    )
+                    .child(v_flex().id("palette-list").max_h(px(408.)).p_1p5().overflow_y_scroll().track_scroll(&self.palette_scroll).children(rows)),
+            ),
         )
         .with_priority(3)
         .into_any_element()
@@ -204,12 +206,25 @@ impl BotnessApp {
                 .cursor_pointer()
                 .when(on, |d| d.bg(c(pal::SURFACE)))
                 .when(!on, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .child(div().w(px(176.)).flex_none().whitespace_nowrap().font_family(mono.clone()).text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(cmd.usage))
+                .child(
+                    div()
+                        .w(px(176.))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(pal::TEXT))
+                        .child(cmd.usage),
+                )
                 .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(t(cmd.desc)))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    this.accept_slash(Some(i), window, cx);
-                    cx.stop_propagation();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.accept_slash(Some(i), window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
         });
         // 全部並べると会話を覆うので、8 行ほどの高さで中を送る
         Some(
@@ -279,10 +294,13 @@ impl BotnessApp {
                 .child(Icon::new(Ico::Brain).size_3p5().text_color(if active { c(pal::TEXT) } else { c(pal::FAINT) }))
                 .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_xs().child(m))
                 .when(active, |d| d.child(Icon::new(IconName::Check).size_3p5().text_color(c(pal::GREEN))))
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    this.apply_inline_model(pick.clone(), window, cx);
-                    cx.stop_propagation();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.apply_inline_model(pick.clone(), window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
         });
         Some(
             div()
@@ -331,11 +349,14 @@ impl BotnessApp {
                                         .text_color(c(pal::FAINT))
                                         .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
                                         .child(Icon::new(IconName::Close).size_3p5())
-                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                            this.model_picker_open = false;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        })),
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.model_picker_open = false;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
                                 ),
                         )
                         .child(Input::new(&self.model_picker_input).text_xs())
@@ -371,15 +392,21 @@ impl BotnessApp {
                         .text_color(c(pal::FAINT))
                         .hover(|s| s.bg(c(pal::SURFACE)).text_color(c(pal::ROSE)))
                         .child(Icon::new(IconName::Close).size_3())
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                            this.remove_stash(i, cx);
-                            cx.stop_propagation();
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.remove_stash(i, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
                 )
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| {
-                    this.pop_stash(i, window, cx);
-                    cx.stop_propagation();
-                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.pop_stash(i, window, cx);
+                        cx.stop_propagation();
+                    }),
+                )
         });
         Some(
             div()
@@ -411,184 +438,19 @@ impl BotnessApp {
                                         .text_color(c(pal::FAINT))
                                         .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
                                         .child(Icon::new(IconName::Close).size_3p5())
-                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                                            this.stash_open = false;
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        })),
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.stash_open = false;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        ),
                                 ),
                         )
                         .when(self.prompt_stash.is_empty(), |d| d.child(div().px_2().py_1().text_xs().text_color(c(pal::FAINT)).child(t("No stashed drafts"))))
                         .child(div().max_h(px(220.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar()),
                 )
-                .into_any_element(),
-        )
-    }
-
-    /// 右側スプリットペインの 1 行を描画する（左ペインと全く同じ render_entry / render_group を再利用）
-    pub(super) fn render_split_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(split_id) = self.split_bot.clone() else {
-            return div().into_any_element();
-        };
-        let mut target = Some(split_id);
-        std::mem::swap(&mut self.model.selected, &mut target);
-        let row = match self.split_rows.get(ix).cloned() {
-            Some(Row::Entry(seq)) => match self.model.entry(seq).cloned() {
-                Some(e) => {
-                    self.want_images(&e);
-                    self.render_entry(&e, window, cx)
-                }
-                None => div().into_any_element(),
-            },
-            Some(Row::Group { seqs, live }) => self.render_group(&seqs, live, ix + 1 == self.split_rows.len(), window, cx),
-            None => div().into_any_element(),
-        };
-        std::mem::swap(&mut self.model.selected, &mut target);
-        centered(row).into_any_element()
-    }
-
-    /// Orca 式の 2 Bot 同時操作スプリットペイン（左と同じタイムライン＋判断待ち＋専用入力欄）。
-    /// caption_room なら、見出しの右端をウィンドウのボタン（OWN_TITLEBAR）の分だけ空ける
-    pub(super) fn render_split_pane(&mut self, caption_room: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let bot_id = self.split_bot.clone()?;
-        if self.model.selected.as_deref() == Some(bot_id.as_str()) {
-            return None;
-        }
-        let b = self.model.bots.iter().find(|b| b.bot_id == bot_id)?.clone();
-        if self.split_placeholder_for.as_deref() != Some(bot_id.as_str()) {
-            self.split_placeholder_for = Some(bot_id.clone());
-            let name = b.name.clone();
-            self.split_prompt.update(cx, |s, cx| s.set_placeholder(tf("Message {who}…", &[("who", &name)]), window, cx));
-        }
-        // 右ペインの Bot の判断待ち項目があれば入力欄の上に重ねる
-        let waiting: Vec<(usize, BotItemSummary)> = self
-            .model
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.bot_id == bot_id)
-            .map(|(ix, i)| (ix, i.clone()))
-            .collect();
-        let more = waiting.len().saturating_sub(1);
-        let decision = waiting.first().map(|(ix, i)| self.render_decision(*ix, i, false, window, cx));
-
-        let focus_id = bot_id.clone();
-        let stop_id = bot_id.clone();
-        let is_running = matches!(b.status, BotStatus::Running);
-        let input_row = h_flex()
-            // 左の入力欄と同じく、Enter で送り（Ctrl+Enter は割り込み）、Shift+Enter で改行する
-            .capture_action(cx.listener(|this, a: &Enter, window, cx| {
-                this.send_split_prompt(a.secondary, window, cx);
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(|this, _: &crate::keys::NewLine, window, cx| this.split_prompt.update(cx, |s, cx| s.replace("\n", window, cx))))
-            .px_3p5()
-            .py_2p5()
-            .gap_2()
-            .items_center()
-            .child(div().flex_1().min_w_0().child(Input::new(&self.split_prompt).appearance(false)))
-            // 左の入力欄と同じアイコンのボタン。作業中は中断のボタンも出す
-            .when(is_running, |d| {
-                d.child(composer_button("split-stop", Ico::Stop, t("Interrupt"), false).on_click(cx.listener(move |this, _, _, cx| {
-                    this.send(TuiToDaemon::CancelBot { bot_id: stop_id.clone() });
-                    cx.notify();
-                })))
-            })
-            .child(composer_button("split-send", IconName::ArrowUp, t("Send"), true).when(self.split_prompt.read(cx).value().trim().is_empty(), |d| d.opacity(0.35)).on_click(
-                cx.listener(|this, _, window, cx| {
-                    this.send_split_prompt(false, window, cx);
-                }),
-            ));
-
-        let composer = v_flex()
-            // T3 Code の入力欄: 角丸 16、地より少し明るい面、白 7% の縁、影なし（判断待ちのときは縁を琥珀にする）
-            .rounded(px(16.))
-            .bg(c(pal::SURFACE).opacity(0.5))
-            .border_1()
-            .border_color(if decision.is_some() { c(pal::AMBER) } else { gpui::white().opacity(0.07) })
-            .overflow_hidden()
-            .children(decision)
-            .when(more > 0, |d| {
-                d.child(
-                    div()
-                        .id("split-composer-more")
-                        .px_4()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(c(pal::LINE))
-                        .text_xs()
-                        .text_color(c(pal::AMBER))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c(pal::HOVER)))
-                        .child(tf("{n} more waiting", &[("n", &more)]))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))),
-                )
-            })
-            .child(input_row);
-
-        let info_row = h_flex()
-            .px_1()
-            .pt_0p5()
-            .gap_3()
-            .items_center()
-            .text_xs()
-            .text_color(c(pal::FAINT))
-            .child(h_flex().gap_1().items_center().child(Icon::new(Ico::Brain).size_3p5()).child(b.model_label()));
-
-        Some(
-            v_flex()
-                .size_full()
-                .bg(c(pal::BG))
-                .child(
-                    h_flex()
-                        .h(px(SIDE_TOP))
-                        .flex_none()
-                        .px_5()
-                        .when(caption_room, |d| d.pr(px(20. + 3. * CAPTION_W)))
-                        .gap_2p5()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(c(pal::LINE))
-                        .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 22.))
-                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(b.name.clone()))
-                        // 状態は左の見出しと同じ印と語。モデルは下の行に出す
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .gap_1()
-                                .items_center()
-                                .text_xs()
-                                .text_color(if b.status == BotStatus::WaitingItem { c(pal::AMBER) } else { c(pal::MUTED) })
-                                .when(!matches!(b.status, BotStatus::Idle | BotStatus::Stopped), |d| d.child(status_dot("split-dot", b.status)))
-                                .child(status_word(b.status)),
-                        )
-                        // 見出しはウィンドウをつかむ場所の上にあるので、ボタンは occlude で押せるようにする
-                        .child(button("split-focus", t("Swap"), Kind::Quiet).occlude().on_click(cx.listener(move |this, _, window, cx| {
-                            let prev = this.model.selected.clone();
-                            this.select_bot(focus_id.clone(), window, cx);
-                            this.split_bot = prev;
-                            this.sync_rows();
-                            cx.notify();
-                        })))
-                        .child(
-                            div()
-                                .id("split-close")
-                                .occlude()
-                                .p_1()
-                                .rounded(px(6.))
-                                .cursor_pointer()
-                                .text_color(c(pal::MUTED))
-                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                .child(Icon::new(IconName::Close).size_4())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.split_bot = None;
-                                    this.sync_rows();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().child(list(self.split_list.clone(), cx.processor(Self::render_split_row)).size_full().pb_4()))
-                .child(centered(v_flex().px_6().pb_4().pt_2().gap_1p5().child(composer).child(info_row)))
                 .into_any_element(),
         )
     }

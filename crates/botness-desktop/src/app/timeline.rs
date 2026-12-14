@@ -98,7 +98,9 @@ impl BotnessApp {
         };
         // view_image の結果は、人にも画像をそのまま見せる（Bot が描いた図など）
         match self.model.result_for(&id).and_then(|r| r.payload.get("image").cloned()).and_then(|i| decode_image(&i)) {
-            Some(image) => v_flex().gap_1().child(row).child(div().pl(px(26.)).child(img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)))).into_any_element(),
+            Some(image) => {
+                v_flex().gap_1().child(row).child(div().pl(px(26.)).child(img(image).max_w(px(560.)).max_h(px(420.)).rounded(px(8.)))).into_any_element()
+            }
             None => row,
         }
     }
@@ -113,6 +115,8 @@ impl BotnessApp {
                     let key = format!("summary-{}", e.seq);
                     let open = self.expanded.contains(&key);
                     return v_flex()
+                        .w_full()
+                        .min_w_0()
                         .px(px(LANE_PAD))
                         .py_3()
                         .child(
@@ -135,10 +139,14 @@ impl BotnessApp {
                 let source = e.payload["source"].as_str().unwrap_or("user");
                 // 前に付いた共有コンテキストの更新（何件か数える）
                 let (ctx, body) = split_context(&text, e.payload["context_len"].as_u64());
-                let ctx = ctx.map(|c| (c.lines().filter(|l| l.strip_prefix('#').is_some_and(|r| r.starts_with(|ch: char| ch.is_ascii_digit()) && r.contains(" @"))).count(), c));
+                let ctx = ctx.map(|c| {
+                    (c.lines().filter(|l| l.strip_prefix('#').is_some_and(|r| r.starts_with(|ch: char| ch.is_ascii_digit()) && r.contains(" @"))).count(), c)
+                });
                 // 人の発言や答えの前に付いた更新は、発言と分けて畳んだ 1 行にする
                 let ctx_row = |cx: &mut Context<Self>| {
-                    ctx.clone().map(|(n, c)| self.system_row(format!("ctx-{}", e.seq), t("Shared context"), &tf("{n} update(s) from other bots", &[("n", &n)]), &c, false, None, cx))
+                    ctx.clone().map(|(n, c)| {
+                        self.system_row(format!("ctx-{}", e.seq), t("Shared context"), &tf("{n} update(s) from other bots", &[("n", &n)]), &c, false, None, cx)
+                    })
                 };
                 if source == "answer" {
                     // async の質問への答え: 問いを小さく、答えを吹き出しで
@@ -150,16 +158,39 @@ impl BotnessApp {
                         .items_end()
                         .gap_1()
                         .child(div().max_w(relative(0.8)).truncate().text_xs().text_color(c(pal::FAINT)).child(head))
-                        .child(div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-ans-{}", e.seq), a, window, cx)));
-                    return Self::turn(Some(e.created_at), None::<Div>, v_flex().gap_2().children(ctx_row(cx)).child(col)).into_any_element();
+                        .child(
+                            div()
+                                .max_w(relative(0.8))
+                                .min_w_0()
+                                .px_4()
+                                .py_2p5()
+                                .rounded(px(16.))
+                                .bg(c(pal::SURFACE))
+                                .border_1()
+                                .border_color(c(pal::LINE))
+                                .text_color(c(pal::TEXT))
+                                .child(md_bubble(format!("md-ans-{}", e.seq), a, window, cx)),
+                        );
+                    return Self::turn(Some(e.created_at), None::<Div>, v_flex().w_full().min_w_0().gap_2().children(ctx_row(cx)).child(col))
+                        .into_any_element();
                 }
                 if matches!(source, "user" | "deliverable_changes") {
                     // 人が書いた部分だけを出す（@path で添えたファイルの中身は Bot に渡すためのもので、本文の @path で分かる）
                     let body = typed_part(&body).to_string();
                     // 人の発言は右寄せの吹き出し（見出しは付けない）
                     let bubble = (!body.trim().is_empty()).then(|| {
-                        h_flex().w_full().justify_end().child(
-                            div().max_w(relative(0.8)).px_4().py_2p5().rounded(px(16.)).bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).child(md(format!("md-user-{}", e.seq), &body, window, cx)),
+                        h_flex().w_full().min_w_0().justify_end().child(
+                            div()
+                                .max_w(relative(0.8))
+                                .min_w_0()
+                                .px_4()
+                                .py_2p5()
+                                .rounded(px(16.))
+                                .bg(c(pal::SURFACE))
+                                .border_1()
+                                .border_color(c(pal::LINE))
+                                .text_color(c(pal::TEXT))
+                                .child(md_bubble(format!("md-user-{}", e.seq), &body, window, cx)),
                         )
                     });
                     // @パス で添えた画像（貼り付けたスクリーンショットなど）は、吹き出しの下に右寄せで小さく並べる（T3 Code の発言の画像）
@@ -174,7 +205,9 @@ impl BotnessApp {
                         // 幅を決めると、高さは画像の縦横比に合う（縦長のスクリーンショットは高さで抑える）
                         .map(|image| img(image).w(px(240.)).max_h(px(320.)).rounded(px(8.)).into_any_element())
                         .collect();
-                    let bubble = bubble.map(|b| v_flex().gap_2().child(b).when(!shots.is_empty(), |d| d.child(h_flex().w_full().justify_end().flex_wrap().gap_2().children(shots))));
+                    let bubble = bubble.map(|b| {
+                        v_flex().gap_2().child(b).when(!shots.is_empty(), |d| d.child(h_flex().w_full().justify_end().flex_wrap().gap_2().children(shots)))
+                    });
                     let who = (source != "user").then(|| div().text_xs().text_color(c(pal::MUTED)).child(source_label(source)));
                     // 行に乗せると、写すボタンと、ここまで戻すボタン（T3 Code の Edit from here。送る前に刻んだチェックポイントへ戻し、発言を入力欄に戻す）
                     let text = body.trim().to_string();
@@ -186,12 +219,15 @@ impl BotnessApp {
                     }
                     if !text.is_empty() && source == "user" {
                         let (b, seq) = (bot.clone(), e.seq);
-                        let rewind = Button::new(SharedString::from(format!("rewind-{seq}"))).icon(IconName::Undo2).ghost().xsmall().tooltip(t("Rewind to here")).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                        let rewind = Button::new(SharedString::from(format!("rewind-{seq}")))
+                            .icon(IconName::Undo2)
+                            .ghost()
+                            .xsmall()
+                            .tooltip(t("Rewind to here"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 this.rewind_confirm = Some((b.clone(), seq));
                                 cx.notify();
-                            },
-                        ));
+                            }));
                         actions.push(div().opacity(0.).group_hover("turn", |s| s.opacity(1.)).child(rewind).into_any_element());
                     }
                     // 押したら、会話だけ戻すか、ファイルも戻すかを選ぶ（戻した後の記録は消える）
@@ -211,7 +247,8 @@ impl BotnessApp {
                                 cx.notify();
                             })))
                     });
-                    return Self::turn_with(Some(e.created_at), who, v_flex().gap_2().children(ctx_row(cx)).children(bubble).children(confirm), actions).into_any_element();
+                    return Self::turn_with(Some(e.created_at), who, v_flex().gap_2().children(ctx_row(cx)).children(bubble).children(confirm), actions)
+                        .into_any_element();
                 }
                 // Bot への依頼や botness の注記は、畳んだ 1 行にする（開くと全文）。依頼の前に付いた更新は件数だけ添える
                 let note = source == "system";
@@ -229,6 +266,8 @@ impl BotnessApp {
     pub(super) fn compact(at: Option<i64>, body: impl IntoElement) -> Div {
         h_flex()
             .group("compact")
+            .w_full()
+            .min_w_0()
             .items_start()
             .px(px(LANE_PAD))
             .pt_4()
@@ -241,7 +280,16 @@ impl BotnessApp {
     /// Bot や人ではない文（Bot への依頼、botness の注記、共有コンテキスト）を畳んだ 1 行。開くと全文。
     /// prompt は Bot への依頼で、作業の始まりなので注記より大きく濃く出す。ctx は依頼の前に付いた共有コンテキストの更新（件数と中身）
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn system_row(&self, key: String, kind: &str, preview: &str, full: &str, prompt: bool, ctx: Option<(usize, String)>, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn system_row(
+        &self,
+        key: String,
+        kind: &str,
+        preview: &str,
+        full: &str,
+        prompt: bool,
+        ctx: Option<(usize, String)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let icon = ico(IconName::Info, c(pal::FAINT)).into_any_element();
         // 種類は薄く、中身は行の色（乗せると明るくなる）。注記は小さい字
         let part = |d: Div| if prompt { d } else { d.text_xs() };
@@ -304,38 +352,108 @@ impl BotnessApp {
         self.fold_row(key, Some(icon), parts, c(pal::MUTED), pending && !waiting, Some(body), cx)
     }
 
-    /// 作業で書き込んだファイルの行。畳んだときはファイル名、開くとパスを 1 行ずつ（2 回以上書いたものは回数を添える）
+    /// 作業で書き込んだファイルのまとめカード（T3 Code の Changed files カード）。
+    /// 見出し行にファイル名プレビューと「差分を見る」ピルを置き、開くと各ファイル行から `Files` タイルへ直接飛べる
     fn edited_files_row(&self, key: u64, files: Vec<(String, usize)>, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
+        let bot_opt = self.model.selected.clone();
+        let focus_prefix =
+            bot_opt.as_deref().and_then(|b| self.bot_ws(b)).map(|w| w.focus.trim_end_matches('/').to_string()).unwrap_or_else(|| "/workspace".into());
+        let to_rel = |p: &str| -> String { p.strip_prefix(&format!("{focus_prefix}/")).or_else(|| p.strip_prefix("/workspace/")).unwrap_or(p).to_string() };
         let names = files.iter().map(|(p, _)| p.rsplit('/').next().unwrap_or(p)).collect::<Vec<_>>().join(", ");
-        let parts = vec![
-            div().flex_none().child(tf("{n} files edited", &[("n", &files.len())])).into_any_element(),
-            div().min_w_0().truncate().text_color(c(pal::FAINT)).font_family(mono.clone()).text_size(px(13.)).child(names).into_any_element(),
-        ];
         let fkey = format!("files-{key}");
-        let body = self.expanded.contains(&fkey).then(|| {
-            v_flex()
-                .children(files.into_iter().enumerate().map(|(i, (path, n))| {
-                    let copy = path.clone();
-                    h_flex()
-                        .id(SharedString::from(format!("file-{key}-{i}")))
-                        .gap_2()
-                        .min_w_0()
-                        .text_size(px(13.))
-                        .cursor_pointer()
-                        .text_color(c(pal::MUTED))
-                        .hover(|s| s.text_color(c(pal::TEXT)))
-                        .child(div().min_w_0().truncate().font_family(mono.clone()).child(path))
-                        .when(n > 1, |d| d.child(div().flex_none().text_color(c(pal::FAINT)).child(format!("×{n}"))))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                            this.model.set_status(tf("Copied {copy}", &[("copy", &copy)]));
-                            cx.notify();
-                        }))
+        let open = self.expanded.contains(&fkey);
+        let toggle_key = fkey.clone();
+        let bot_diff = bot_opt.clone();
+        let diff_btn = bot_diff.map(|b_id| {
+            h_flex()
+                .id(("turn-diff", key))
+                .flex_none()
+                .h(px(22.))
+                .px_2()
+                .gap_1()
+                .items_center()
+                .rounded(px(6.))
+                .bg(c(pal::SURFACE))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(c(pal::TEXT))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::LINE)))
+                .child(Icon::from(Ico::FileDiff).size_3().text_color(c(pal::MUTED)))
+                .child(t("View diff"))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    let spec = this
+                        .bot_ws(&b_id)
+                        .and_then(|w| {
+                            let cp = w.checkpoints.iter().filter(|c| c.entry_seq < key).max_by_key(|c| c.entry_seq)?;
+                            let repo = cp.repos.first().cloned().or_else(|| w.repos.first().map(|r| r.path.clone())).unwrap_or_else(|| ".".into());
+                            Some(AdeToolSpec::Diff { repo, scope: DiffScope::Checkpoint(cp.checkpoint_id.clone()) })
+                        })
+                        .unwrap_or_else(|| this.default_diff_spec(&b_id, None));
+                    let from = this.pane_of_bot(&b_id);
+                    this.open_or_focus_tool_pane(from, b_id.clone(), spec, SplitAxis::Horizontal, window, cx);
                 }))
                 .into_any_element()
         });
-        self.fold_row(fkey, Some(ico(Ico::FilePen, c(pal::FAINT)).into_any_element()), parts, c(pal::MUTED), false, body, cx)
+
+        let header = h_flex()
+            .id(SharedString::from(fkey.clone()))
+            .h(px(34.))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(c(pal::HOVER)))
+            .child(div().w(px(14.)).flex_none().flex().justify_center().child(self.chevron(&fkey, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
+            .child(div().flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(tf("{n} files edited", &[("n", &files.len())])))
+            .child(div().flex_1().min_w_0().truncate().text_color(c(pal::FAINT)).font_family(mono.clone()).text_xs().child(names))
+            .children(diff_btn)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(toggle_key.clone(), cx)));
+
+        let body = open.then(|| {
+            let list = v_flex().children(files.into_iter().enumerate().map(|(i, (path, n))| {
+                let rel = to_rel(&path);
+                let b_open = bot_opt.clone();
+                h_flex()
+                    .id(SharedString::from(format!("file-{key}-{i}")))
+                    .h(px(28.))
+                    .px_3()
+                    .gap_2()
+                    .min_w_0()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(c(pal::LINE))
+                    .text_xs()
+                    .cursor_pointer()
+                    .text_color(c(pal::MUTED))
+                    .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                    .child(Icon::from(Ico::FileText).size_3().text_color(c(pal::FAINT)))
+                    .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).child(rel.clone()))
+                    .when(n > 1, |d| d.child(div().flex_none().font_family(mono.clone()).text_color(c(pal::FAINT)).child(format!("×{n}"))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(ref b_id) = b_open {
+                            let from = this.pane_of_bot(b_id);
+                            this.open_or_focus_tool_pane(from, b_id.clone(), AdeToolSpec::Files { path: Some(rel.clone()) }, SplitAxis::Horizontal, window, cx);
+                        }
+                    }))
+            }));
+            self.appear(&fkey, list)
+        });
+
+        v_flex()
+            .mt_1p5()
+            .rounded(px(10.))
+            .bg(c(pal::SIDEBAR))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .overflow_hidden()
+            .child(header)
+            .children(body)
+            .into_any_element()
     }
 
     /// 続けて動いた Bot の応答 1 まとまり。途中の発言はそのまま並べ、続けて呼んだツールは 1 行にまとめる。
@@ -407,7 +525,8 @@ impl BotnessApp {
                 let recent = segs.split_off(cut);
                 let earlier_key = format!("earlier-{key}");
                 let hidden: usize = segs.iter().map(|s| if let Seg::Calls(v) = s { v.len() } else { 1 }).sum();
-                let body = self.expanded.contains(&earlier_key).then(|| v_flex().gap_1().children(segs.into_iter().map(|s| render_seg(s, cx))).into_any_element());
+                let body =
+                    self.expanded.contains(&earlier_key).then(|| v_flex().gap_1().children(segs.into_iter().map(|s| render_seg(s, cx))).into_any_element());
                 let parts = vec![div().min_w_0().truncate().child(tf("{n} earlier steps", &[("n", &hidden)])).into_any_element()];
                 items.push(self.fold_row(earlier_key, None, parts, c(pal::FAINT), false, body, cx));
                 items.extend(recent.into_iter().map(|s| render_seg(s, cx)));
@@ -429,13 +548,13 @@ impl BotnessApp {
                 (false, true) => tf("Work log ({n} tool calls)", &[("n", &n_calls)]),
                 (false, false) => t("Work log").to_string(),
             };
-            let parts = vec![div().min_w_0().truncate().child(label).into_any_element()];
-            let log = self.fold_row(log_key, None, parts, c(pal::MUTED), false, body, cx);
-            // 返答が続くときは、作業と返答の間に細い線を引く
-            items.push(if answer.is_some() { div().pb_2().mb_1().border_b_1().border_color(c(pal::LINE)).child(log).into_any_element() } else { log });
+            let parts = vec![div().min_w_0().truncate().text_xs().child(label).into_any_element()];
+            let log = self.fold_row(log_key, None, parts, c(pal::FAINT), false, body, cx);
+            items.push(log);
         }
         // 流れている思考は、最新の 1 行だけを幅で切って出す（記録された思考と同じく、全文は確定後に開いて読む）
-        let thought = live.then(|| self.model.live_thinking.get(&bot)).flatten().and_then(|t| t.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);
+        let thought =
+            live.then(|| self.model.live_thinking.get(&bot)).flatten().and_then(|t| t.lines().rev().map(str::trim).find(|l| !l.is_empty())).map(String::from);
         if let Some(line) = thought {
             items.push(
                 h_flex()
@@ -463,7 +582,9 @@ impl BotnessApp {
             );
         }
         if let Some(a) = answer {
-            items.push(div().pt_1().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &a, window, cx)).into_any_element());
+            items.push(
+                div().w_full().min_w_0().pt_2().pb_0p5().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &a, window, cx)).into_any_element(),
+            );
             // 返答を丸ごと写すボタン（行に乗せたときだけ、返答の下の左に）
             items.push(h_flex().child(copy_button(format!("copy-answer-{key}"), a, "turn")).into_any_element());
         }
@@ -487,7 +608,7 @@ impl BotnessApp {
         }
         // 時刻は直前の依頼（作業の始まり）に出ているので、まとまりには出さない
         // 作業は直前の依頼や発言に寄せ、次の依頼との間を空ける
-        Self::turn(None, None::<Div>, v_flex().gap_1().children(items)).pt_1().pb_1().into_any_element()
+        Self::turn(None, None::<Div>, v_flex().w_full().min_w_0().gap_1p5().children(items)).pt_1p5().pb_2().into_any_element()
     }
 
     /// 選択中の Bot の会話を遡る目印
@@ -507,68 +628,73 @@ impl BotnessApp {
     /// 乗るとその発言と Bot の返答の書き出しを左に出し、押すとその発言まで送る。一番上に出ている行のやり取りの目印は明るく長くする
     pub(super) fn render_marks(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let marks = self.marks();
+        // 短い会話で右端に目盛りが並ぶと煩雑に見えるので、やり取りが増えてから（または目印操作中だけ）控えめに出す
+        if marks.len() < 4 && self.mark_hover.is_none() {
+            return None;
+        }
         if marks.is_empty() {
             return None;
         }
         // いちばん下まで送っている間は行の数が返るので、最後の発言の目印になる
         let top = self.list.logical_scroll_top().item_ix;
         let cur = marks.iter().rposition(|m| m.row <= top);
-        let rail = v_flex().absolute().top_0().bottom_0().right_0().w(px(MARK_W)).py_8().justify_center().children(marks.into_iter().enumerate().map(|(i, m)| {
-            let (hover, on) = (self.mark_hover == Some(i), cur == Some(i));
-            let row = m.row;
-            // 発言は本文の色、返答は薄く
-            let card = hover.then(|| {
-                deferred(
-                    v_flex()
-                        .absolute()
-                        .right(px(MARK_W))
-                        .top(px(-12.))
-                        .w(px(MARK_CARD_W))
-                        .px_3()
-                        .py_2p5()
-                        .gap_1p5()
-                        .rounded(px(10.))
-                        .bg(c(pal::SIDEBAR))
-                        .border_1()
-                        .border_color(gpui::white().opacity(0.10))
-                        .shadow_lg()
-                        .child(div().text_sm().text_color(c(pal::TEXT)).child(m.said))
-                        .when(!m.reply.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::MUTED)).child(m.reply))),
-                )
-                .with_priority(1)
-            });
-            h_flex()
-                .id(("mark", i))
-                .relative()
-                .flex_1()
-                .max_h(px(MARK_PITCH))
-                .w_full()
-                .pr_2()
-                .justify_end()
-                .items_center()
-                .cursor_pointer()
-                .child(div().h(px(2.)).w(px(if hover || on { 14. } else { 8. })).rounded_full().bg(c(if hover {
-                    pal::TEXT
-                } else if on {
-                    pal::MUTED
-                } else {
-                    pal::FAINT
-                })))
-                .on_hover(cx.listener(move |this, on: &bool, _, cx| {
-                    if *on {
-                        this.mark_hover = Some(i);
-                    } else if this.mark_hover == Some(i) {
-                        this.mark_hover = None;
-                    }
-                    cx.notify();
-                }))
-                // 下の会話の行（畳んだ行など）に押したことを渡さない
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.jump_to_mark(row, cx);
-                }))
-                .children(card)
-        }));
+        let rail =
+            v_flex().absolute().top_0().bottom_0().right_0().w(px(MARK_W)).py_8().justify_center().children(marks.into_iter().enumerate().map(|(i, m)| {
+                let (hover, on) = (self.mark_hover == Some(i), cur == Some(i));
+                let row = m.row;
+                // 発言は本文の色、返答は薄く
+                let card = hover.then(|| {
+                    deferred(
+                        v_flex()
+                            .absolute()
+                            .right(px(MARK_W))
+                            .top(px(-12.))
+                            .w(px(MARK_CARD_W))
+                            .px_3()
+                            .py_2p5()
+                            .gap_1p5()
+                            .rounded(px(10.))
+                            .bg(c(pal::SIDEBAR))
+                            .border_1()
+                            .border_color(gpui::white().opacity(0.10))
+                            .shadow_lg()
+                            .child(div().text_sm().text_color(c(pal::TEXT)).child(m.said))
+                            .when(!m.reply.is_empty(), |d| d.child(div().text_xs().text_color(c(pal::MUTED)).child(m.reply))),
+                    )
+                    .with_priority(1)
+                });
+                h_flex()
+                    .id(("mark", i))
+                    .relative()
+                    .flex_1()
+                    .max_h(px(MARK_PITCH))
+                    .w_full()
+                    .pr_2()
+                    .justify_end()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(div().h(px(2.)).w(px(if hover || on { 12. } else { 6. })).rounded_full().bg(if hover {
+                        c(pal::TEXT)
+                    } else if on {
+                        c(pal::MUTED).opacity(0.6)
+                    } else {
+                        c(pal::FAINT).opacity(0.35)
+                    }))
+                    .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                        if *on {
+                            this.mark_hover = Some(i);
+                        } else if this.mark_hover == Some(i) {
+                            this.mark_hover = None;
+                        }
+                        cx.notify();
+                    }))
+                    // 下の会話の行（畳んだ行など）に押したことを渡さない
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.jump_to_mark(row, cx);
+                    }))
+                    .children(card)
+            }));
         Some(rail.into_any_element())
     }
 
@@ -615,41 +741,15 @@ impl BotnessApp {
         self.send(TuiToDaemon::GetBotTimeline { bot_id: bot, before_seq: Some(first), limit: OLDER_PAGE, include_superseded: true });
     }
 
-    /// 上に戻って読んでいる間だけ出す、いちばん下（最新）へ戻るボタン（T3 Code の会話の下の矢印）
-    pub(super) fn render_jump_latest(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.list.logical_scroll_top().item_ix >= self.rows.len() {
-            return None;
-        }
-        let button = div()
-            .id("jump-latest")
-            .occlude()
-            .size(px(32.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(c(pal::SURFACE))
-            .border_1()
-            .border_color(c(pal::LINE))
-            .shadow_lg()
-            .cursor_pointer()
-            .text_color(c(pal::MUTED))
-            .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
-            .child(Icon::new(IconName::ArrowDown).size_4())
-            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Jump to latest")).build(window, cx))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.list.scroll_to(ListOffset { item_ix: this.rows.len(), offset_in_item: px(0.) });
-                cx.notify();
-            }));
-        Some(h_flex().absolute().left_0().right_0().bottom(px(16.)).justify_center().child(button).into_any_element())
-    }
-
     /// 人の発言が @パス で画像を示していれば、その画像を一度だけ頼む（届いたら吹き出しの下に並べる）
     pub(super) fn want_images(&mut self, e: &TimelineEntry) {
         let Some(bot) = self.model.selected.clone() else { return };
         let text = e.payload["text"].as_str().unwrap_or("");
         let lower = text.to_ascii_lowercase();
-        let maybe = e.role == "user" && e.payload["source"].as_str().unwrap_or("user") == "user" && text.contains('@') && [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|x| lower.contains(x));
+        let maybe = e.role == "user"
+            && e.payload["source"].as_str().unwrap_or("user") == "user"
+            && text.contains('@')
+            && [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|x| lower.contains(x));
         let key = (bot, e.seq);
         if maybe && !self.model.msg_images.contains_key(&key) {
             self.model.msg_images.insert(key.clone(), vec![]);
@@ -675,7 +775,7 @@ impl BotnessApp {
         };
         // 検索で今見ている当たりの行は、背景を少し上げる
         let hit = self.find_open && self.find_hits.get(self.find_cur) == Some(&ix);
-        centered(div().when(hit, |d| d.rounded(px(12.)).bg(c(pal::HOVER))).child(row)).into_any_element()
+        centered(div().w_full().min_w_0().when(hit, |d| d.rounded(px(12.)).bg(c(pal::HOVER))).child(row)).into_any_element()
     }
 
     /// 判断待ちの帯（選択中の Bot の項目だけ、入力欄の直上に出す）
@@ -700,7 +800,10 @@ impl BotnessApp {
             "deliverable" => (tf("{who} submitted work for review", &[("who", &who)]), i.title.clone()),
             "gate" => (tf("{who}'s workflow is waiting for your approval", &[("who", &who)]), p["question"].as_str().unwrap_or(&i.title).to_string()),
             "secret" => (tf("{who} asks for a secret", &[("who", &who)]), i.title.clone()),
-            "guest" => (tf("Guest {guest} wants to send this to {who}", &[("guest", &p["guest"].as_str().unwrap_or("")), ("who", &who)]), p["text"].as_str().unwrap_or("").to_string()),
+            "guest" => (
+                tf("Guest {guest} wants to send this to {who}", &[("guest", &p["guest"].as_str().unwrap_or("")), ("who", &who)]),
+                p["text"].as_str().unwrap_or("").to_string(),
+            ),
             _ => (tf("{who} suggests", &[("who", &who)]), i.title.clone()),
         };
         let detail: Option<String> = match i.kind.as_str() {
@@ -1053,7 +1156,8 @@ impl BotnessApp {
         }
         let cur = self.setup.model.read(cx).value().to_string();
         let ix = models.iter().position(|m| *m == cur);
-        let sel = cx.new(|cx| SelectState::new(SearchableVec::new(models), ix.map(|i| gpui_component::IndexPath::default().row(i)), window, cx).searchable(true));
+        let sel =
+            cx.new(|cx| SelectState::new(SearchableVec::new(models), ix.map(|i| gpui_component::IndexPath::default().row(i)), window, cx).searchable(true));
         self.setup.models_sub = Some(cx.subscribe_in(&sel, window, |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
             let SelectEvent::Confirm(Some(v)) = ev else { return };
             this.setup.model.update(cx, |m, cx| m.set_value(v.clone(), window, cx));
@@ -1080,7 +1184,9 @@ impl BotnessApp {
         ] {
             input.update(cx, |s, cx| s.set_placeholder(text, window, cx));
         }
-        self.split_placeholder_for = None;
+        for p in self.extra_panes.values_mut() {
+            p.placeholder_for = None;
+        }
         for (f, input) in settings::fields().zip(&self.form_inputs) {
             input.update(cx, |s, cx| s.set_placeholder(t(f.hint), window, cx));
         }
@@ -1093,16 +1199,23 @@ impl BotnessApp {
         self.adding_bot = false;
         self.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
         if !id.is_empty() {
-            self.send(TuiToDaemon::CreateBot { bot_id: id.clone() });
+            self.send(TuiToDaemon::CreateBot { bot_id: id.clone(), name: None, template: None });
             self.creating = Some(id);
         }
         cx.notify();
     }
 
     pub(super) fn open_settings(&mut self, bot: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_tab(bot, 0, window, cx);
+    }
+
+    pub(super) fn open_settings_tab(&mut self, bot: String, tab: u8, window: &mut Window, cx: &mut Context<Self>) {
         self.fill_settings(String::new(), window, cx);
+        self.bot_files = (String::new(), String::new(), String::new());
+        self.bot_file_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
         self.send(TuiToDaemon::ListSecrets { bot_id: bot.clone() });
+        self.send(TuiToDaemon::GetBotFiles { bot_id: bot.clone() });
         self.settings_scroll.set_offset(point(px(0.), px(0.)));
         self.secret_names.clear();
         self.secret_saving = None;
@@ -1110,10 +1223,65 @@ impl BotnessApp {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.settings = Some(bot);
+        self.settings_tab = tab;
+        self.bot_file_preview = true;
         self.settings_raw = false;
         self.saving = false;
         self.review = None;
         self.action = None;
+        cx.notify();
+    }
+
+    pub(super) fn bot_file_name_for_tab(tab: u8) -> &'static str {
+        match tab {
+            1 => "SOUL.md",
+            2 => "MEMORY.md",
+            3 => "AGENTS.md",
+            _ => "bot.toml",
+        }
+    }
+
+    pub(super) fn bot_file_content_for_tab(&self, tab: u8) -> &str {
+        match tab {
+            1 => &self.bot_files.0,
+            2 => &self.bot_files.1,
+            3 => &self.bot_files.2,
+            _ => "",
+        }
+    }
+
+    pub(super) fn switch_settings_tab(&mut self, tab: u8, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_tab = tab;
+        if tab > 0 {
+            let txt = self.bot_file_content_for_tab(tab).to_string();
+            let is_empty = txt.trim().is_empty();
+            self.bot_file_preview = !is_empty;
+            let inp = self.bot_file_input.clone();
+            inp.update(cx, |s, cx| {
+                set_text_end(s, txt, window, cx);
+                if is_empty {
+                    s.focus(window, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_current_bot_file(&mut self, cx: &mut Context<Self>) {
+        let Some(bot_id) = self.settings.clone() else { return };
+        if self.settings_tab == 0 {
+            return;
+        }
+        let file = Self::bot_file_name_for_tab(self.settings_tab).to_string();
+        let content = self.bot_file_input.read(cx).value().to_string();
+        match self.settings_tab {
+            1 => self.bot_files.0 = content.clone(),
+            2 => self.bot_files.1 = content.clone(),
+            3 => self.bot_files.2 = content.clone(),
+            _ => {}
+        }
+        self.bot_file_preview = !content.trim().is_empty();
+        self.send(TuiToDaemon::SaveBotFile { bot_id, file, content });
         cx.notify();
     }
 
@@ -1235,9 +1403,7 @@ impl BotnessApp {
                                 .flex_none()
                                 .gap_0p5()
                                 .child(div().text_sm().child(t(f.label)))
-                                .when(matches!(f.kind, settings::Kind::Choice(_)), |d| {
-                                    d.child(div().text_xs().text_color(c(pal::FAINT)).child(t(f.hint)))
-                                }),
+                                .when(matches!(f.kind, settings::Kind::Choice(_)), |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(t(f.hint)))),
                         )
                         .child(div().flex_1().min_w_0().child(control)),
                 );
@@ -1245,7 +1411,12 @@ impl BotnessApp {
             col = col.child(sec);
         }
         col = col.child(self.render_secrets(cx));
-        col.child(div().text_xs().text_color(c(pal::FAINT)).child(t("Anything not shown here: use Edit as TOML. Scheduled routines are files in routines/ next to bot.toml.")))
+        col.child(
+            div()
+                .text_xs()
+                .text_color(c(pal::FAINT))
+                .child(t("Anything not shown here: use Edit as TOML. Scheduled routines are files in routines/ next to bot.toml.")),
+        )
     }
 
     /// 秘密の値は bot.toml ではなく secrets.env に入れ、画面には名前だけを出す。名前を押すと、その名前で入れ直せる
@@ -1283,13 +1454,152 @@ impl BotnessApp {
             .child(row(t("Value"), h_flex().gap_2().child(div().flex_1().child(Input::new(&self.secret_value_input))).child(save).into_any_element()))
     }
 
-    /// bot.toml をフォームか TOML のまま編集する。保存すると daemon が読み直し、読めなければ元に戻す
-    pub(super) fn render_settings(&self, bot: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    /// bot.toml（フォーム / TOML）および SOUL.md / MEMORY.md / AGENTS.md（リッチプレビュー / インライン編集）を扱う設定スタジオ
+    pub(super) fn render_settings(&self, bot: &str, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
-        let body: AnyElement = if self.settings_raw {
+        let tab = self.settings_tab;
+        let file_name = Self::bot_file_name_for_tab(tab);
+        let subtitle = if tab == 0 {
+            tf("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", &[("bot", &bot)])
+        } else {
+            tf("~/.botness/bots/{bot}/{file}. Changes take effect on the bot's next turn.", &[("bot", &bot), ("file", &file_name)])
+        };
+
+        let tab_pill = |id: &'static str, label: &'static str, ix: u8| {
+            let on = tab == ix;
+            div()
+                .id(id)
+                .h(px(28.))
+                .px_3()
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_xs()
+                .cursor_pointer()
+                .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).font_weight(FontWeight::SEMIBOLD))
+                .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
+                .child(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.switch_settings_tab(ix, window, cx)))
+        };
+
+        let tabs_row = h_flex()
+            .px_8()
+            .pb_3()
+            .items_center()
+            .gap_3()
+            .child(
+                h_flex()
+                    .p_0p5()
+                    .gap_0p5()
+                    .rounded(px(8.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .child(tab_pill("st-tab-toml", t("Config (bot.toml)"), 0))
+                    .child(tab_pill("st-tab-soul", t("SOUL.md (Role)"), 1))
+                    .child(tab_pill("st-tab-mem", t("MEMORY.md (Memory)"), 2))
+                    .child(tab_pill("st-tab-agents", t("AGENTS.md (Rules)"), 3)),
+            )
+            .child(div().flex_1())
+            .when(tab > 0, |d| {
+                let preview = self.bot_file_preview;
+                d.child(
+                    h_flex()
+                        .p_0p5()
+                        .gap_0p5()
+                        .rounded(px(7.))
+                        .bg(c(pal::SIDEBAR))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .child(
+                            div()
+                                .id("bf-mode-preview")
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(5.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .when(preview, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .when(!preview, |el| el.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
+                                .child(t("Preview"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bot_file_preview = true;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("bf-mode-edit")
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(5.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .when(!preview, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .when(preview, |el| el.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
+                                .child(t("Edit"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.bot_file_preview = false;
+                                    let inp = this.bot_file_input.clone();
+                                    inp.update(cx, |s, cx| s.focus(window, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            });
+
+        let body: AnyElement = if tab > 0 {
+            if self.bot_file_preview {
+                let current_md = self.bot_file_input.read(cx).value().to_string();
+                let view = if current_md.trim().is_empty() {
+                    div()
+                        .p_5()
+                        .text_sm()
+                        .text_color(c(pal::FAINT))
+                        .child(tf("(Empty — click Edit to write {file})", &[("file", &file_name)]))
+                        .into_any_element()
+                } else {
+                    div()
+                        .px_6()
+                        .py_5()
+                        .w_full()
+                        .min_w_0()
+                        .text_color(c(pal::TEXT))
+                        .child(md(format!("bot-file-md-{bot}-{tab}"), &current_md, window, cx))
+                        .into_any_element()
+                };
+                div()
+                    .id("bot-file-preview-scroll")
+                    .size_full()
+                    .rounded(px(10.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .child(view)
+                    .overflow_y_scrollbar()
+                    .into_any_element()
+            } else {
+                div()
+                    .id("bot-file-editor-wrap")
+                    .size_full()
+                    .p_2()
+                    .rounded(px(10.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        let k = &ev.keystroke;
+                        if (k.modifiers.control || k.modifiers.platform) && k.key.eq_ignore_ascii_case("s") {
+                            this.save_current_bot_file(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(Input::new(&self.bot_file_input).font_family(mono).text_sm().h_full().appearance(false))
+                    .into_any_element()
+            }
+        } else if self.settings_raw {
             div().size_full().child(Input::new(&self.settings_input).font_family(mono).text_sm().h_full()).into_any_element()
         } else {
-            // overflow_y_scrollbar と同じ作りで、スクロール位置を外から動かせるようにする
             div()
                 .size_full()
                 .relative()
@@ -1306,21 +1616,55 @@ impl BotnessApp {
                 .vertical_scrollbar(&self.settings_scroll)
                 .into_any_element()
         };
+
+        let footer = if tab == 0 {
+            h_flex()
+                .px_8()
+                .py_4()
+                .gap_3()
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .child(
+                    button("settings-mode", if self.settings_raw { t("Back to the form") } else { t("Edit as TOML") }, Kind::Quiet)
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_settings_raw(window, cx))),
+                )
+                .child(div().flex_1())
+                .child(
+                    button("save-settings", if self.saving { t("Saving…") } else { t("Save and reload") }, Kind::Primary)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
+                )
+        } else {
+            h_flex()
+                .px_8()
+                .py_4()
+                .gap_3()
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .child(div().flex_1())
+                .child(button("save-bot-file", t("Save"), Kind::Primary).on_click(cx.listener(|this, _, _, cx| this.save_current_bot_file(cx))))
+        };
+
         v_flex()
             .size_full()
             .child(
                 h_flex()
                     .px_8()
                     .pt(px(SIDE_TOP))
-                    .pb_4()
+                    .pb_3()
                     .gap_4()
                     .items_end()
                     .child(
                         v_flex()
                             .flex_1()
                             .gap_1()
-                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(tf("{name} settings", &[("name", &self.model.name_of(bot))])))
-                            .child(div().text_sm().text_color(c(pal::MUTED)).child(tf("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", &[("bot", &bot)]))),
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(rems(1.9))
+                                    .child(tf("{name} settings", &[("name", &self.model.name_of(bot))])),
+                            )
+                            .child(div().text_sm().text_color(c(pal::MUTED)).child(subtitle)),
                     )
                     .child(button("close-settings", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
                         this.settings = None;
@@ -1328,24 +1672,9 @@ impl BotnessApp {
                         cx.notify();
                     }))),
             )
+            .child(tabs_row)
             .child(div().flex_1().min_h_0().px_8().pb_4().child(body))
-            .child(
-                h_flex()
-                    .px_8()
-                    .py_4()
-                    .gap_3()
-                    .border_t_1()
-                    .border_color(c(pal::LINE))
-                    .child(
-                        button("settings-mode", if self.settings_raw { t("Back to the form") } else { t("Edit as TOML") }, Kind::Quiet)
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_settings_raw(window, cx))),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        button("save-settings", if self.saving { t("Saving…") } else { t("Save and reload") }, Kind::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
-                    ),
-            )
+            .child(footer)
     }
 
     pub(super) fn render_review(&self, r: &Review, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1354,47 +1683,46 @@ impl BotnessApp {
             Some(Action::Comment { path, line }) => Some((path.clone(), *line)),
             _ => None,
         };
-        let lines =
-            r.lines.iter().enumerate().map(|(ix, l)| {
-                let add = l.text.starts_with('+') && !l.text.starts_with("+++");
-                let del = l.text.starts_with('-') && !l.text.starts_with("---");
-                let meta = l.text.starts_with("@@") || l.text.starts_with("+++") || l.text.starts_with("---") || l.text.starts_with("diff ");
-                let target = l.target.clone();
-                let note = target.as_ref().and_then(|(p, n)| r.comments.iter().find(|c| &c.path == p && c.line == *n)).map(|c| c.comment.clone());
-                let editing_here = target.is_some() && target == current;
-                let gutter = match &target {
-                    Some((_, n)) if !meta && !del => n.to_string(),
-                    _ => String::new(),
-                };
-                v_flex()
-                    .child(
-                        h_flex()
-                            .id(("diff", ix))
-                            .font_family(mono.clone())
-                            .text_xs()
-                            .line_height(relative(1.8))
-                            .when(add, |d| d.bg(c(pal::ADD_BG)))
-                            .when(del, |d| d.bg(c(pal::DEL_BG)))
-                            .when(meta, |d| d.text_color(c(pal::FAINT)))
-                            .when(!meta, |d| d.text_color(c(pal::TEXT)))
-                            .child(div().w(px(44.)).flex_none().pr_3().text_right().text_color(c(pal::FAINT)).child(gutter))
-                            .child(div().flex_1().min_w_0().pr_3().child(l.text.clone()))
-                            .when_some(target.clone(), |d, (path, line)| {
-                                let prefill = note.clone().unwrap_or_default();
-                                d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_action(Action::Comment { path: path.clone(), line }, prefill.clone(), window, cx)
-                                }))
-                            }),
-                    )
-                    .when_some(note.filter(|_| !editing_here), |d, n| {
-                        d.child(div().ml(px(44.)).my_1().px_3().py_1p5().border_l_2().border_color(c(pal::AMBER)).bg(c(pal::AMBER_BG)).text_sm().child(n))
-                    })
-                    .when(editing_here, |d| {
-                        d.child(h_flex().ml(px(44.)).my_1p5().mr_3().gap_2().child(div().flex_1().child(Input::new(&self.action_input))).child(
-                            button("comment-save", t("Save comment"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))),
-                        ))
-                    })
-            });
+        let lines = r.lines.iter().enumerate().map(|(ix, l)| {
+            let add = l.text.starts_with('+') && !l.text.starts_with("+++");
+            let del = l.text.starts_with('-') && !l.text.starts_with("---");
+            let meta = l.text.starts_with("@@") || l.text.starts_with("+++") || l.text.starts_with("---") || l.text.starts_with("diff ");
+            let target = l.target.clone();
+            let note = target.as_ref().and_then(|(p, n)| r.comments.iter().find(|c| &c.path == p && c.line == *n)).map(|c| c.comment.clone());
+            let editing_here = target.is_some() && target == current;
+            let gutter = match &target {
+                Some((_, n)) if !meta && !del => n.to_string(),
+                _ => String::new(),
+            };
+            v_flex()
+                .child(
+                    h_flex()
+                        .id(("diff", ix))
+                        .font_family(mono.clone())
+                        .text_xs()
+                        .line_height(relative(1.8))
+                        .when(add, |d| d.bg(c(pal::ADD_BG)))
+                        .when(del, |d| d.bg(c(pal::DEL_BG)))
+                        .when(meta, |d| d.text_color(c(pal::FAINT)))
+                        .when(!meta, |d| d.text_color(c(pal::TEXT)))
+                        .child(div().w(px(44.)).flex_none().pr_3().text_right().text_color(c(pal::FAINT)).child(gutter))
+                        .child(div().flex_1().min_w_0().pr_3().child(l.text.clone()))
+                        .when_some(target.clone(), |d, (path, line)| {
+                            let prefill = note.clone().unwrap_or_default();
+                            d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))).on_click(cx.listener(move |this, _, window, cx| {
+                                this.start_action(Action::Comment { path: path.clone(), line }, prefill.clone(), window, cx)
+                            }))
+                        }),
+                )
+                .when_some(note.filter(|_| !editing_here), |d, n| {
+                    d.child(div().ml(px(44.)).my_1().px_3().py_1p5().border_l_2().border_color(c(pal::AMBER)).bg(c(pal::AMBER_BG)).text_sm().child(n))
+                })
+                .when(editing_here, |d| {
+                    d.child(h_flex().ml(px(44.)).my_1p5().mr_3().gap_2().child(div().flex_1().child(Input::new(&self.action_input))).child(
+                        button("comment-save", t("Save comment"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))),
+                    ))
+                })
+        });
         v_flex()
             .size_full()
             .child(
@@ -1420,9 +1748,15 @@ impl BotnessApp {
                         cx.notify();
                     }))),
             )
-            .child(div().flex_1().min_h_0().child(
-                v_flex().px_8().pb_4().child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).py_2().children(lines)).overflow_y_scrollbar(),
-            ))
+            .child(
+                div().flex_1().min_h_0().child(
+                    v_flex()
+                        .px_8()
+                        .pb_4()
+                        .child(v_flex().rounded(px(12.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).py_2().children(lines))
+                        .overflow_y_scrollbar(),
+                ),
+            )
             .child(h_flex().px_8().py_4().gap_3().border_t_1().border_color(c(pal::LINE)).child(div().flex_1().child(Input::new(&self.summary_input))).child(
                 button("request-changes", t("Request changes"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| this.request_changes(window, cx))),
             ))

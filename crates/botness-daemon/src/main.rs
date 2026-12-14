@@ -1,6 +1,7 @@
 //! botnessd: Bot 管理、Docker 制御、ホスト側 MCP、DeLM 基板、TUI IPC（仕様 2・7・8・9 章）。
 
 mod attach;
+mod ports;
 mod push;
 mod relay;
 mod setup;
@@ -108,6 +109,8 @@ struct Daemon {
     relay: Option<Arc<relay::Relay>>,
     /// 人が開いた端末（term_id ごと）
     terms: Arc<term::Terms>,
+    /// コンテナ内待ち受けポートの自動転送
+    ports: ports::PortForwarder,
     /// Web Push（relay_url を指定したときだけ）
     push: Option<Arc<push::Push>>,
     /// daemon 起動時刻（Health の稼働時間用）
@@ -174,6 +177,7 @@ async fn run() -> Result<()> {
         routines_seen: Mutex::default(),
         relay: relay.clone(),
         terms: Arc::default(),
+        ports: ports::PortForwarder::default(),
         push: push.clone(),
         started_at: std::time::Instant::now(),
         scaled_at: Mutex::default(),
@@ -294,7 +298,9 @@ fn summary(home: &Home, store: &Store, id: &str) -> Option<BotSummary> {
                 status: b.status,
                 // ACP の Bot は config.toml のモデルを使わない。選んだモデルか、エージェントが返した今のモデル（知らなければ空）
                 model_id: match &look {
-                    Some(c) if c.harness != "builtin" => c.agent_model.clone().or_else(|| botness_core::acp::cached_models(home, id).map(|m| m.current)).unwrap_or_default(),
+                    Some(c) if c.harness != "builtin" => {
+                        c.agent_model.clone().or_else(|| botness_core::acp::cached_models(home, id).map(|m| m.current)).unwrap_or_default()
+                    }
                     _ => b.model_id,
                 },
                 open_blocking_items: db.open_blocking(id).unwrap_or(0),
@@ -482,6 +488,9 @@ impl Daemon {
 
     async fn stop(&self, slot: &Arc<Slot>) -> Result<()> {
         slot.cancel.lock().unwrap().cancel();
+        self.terms.close_for_bot(&slot.id);
+        self.ports.close_for_bot(&slot.id);
+        self.emit(DaemonToTui::TermSessions { terms: self.terms.summaries() });
         let rt = slot.rt.lock().await.take();
         // 共有しているコンテナは、持ち主の Bot を止めたときだけ止める
         if let Some(rt) = rt.filter(|rt| rt.cfg.container.is_none()) {
@@ -1073,12 +1082,18 @@ impl Daemon {
         // 0 以外の終了コードも失敗として数える
         let failed = match &r {
             Ok(r) if r.exit_code == Some(0) => None,
-            Ok(r) => Some(format!("`{cmd}` exited with {}: {}", r.exit_code.map_or("none".into(), |c| c.to_string()), botness_core::tools::clip(&r.stderr, 1024, 256))),
+            Ok(r) => Some(format!(
+                "`{cmd}` exited with {}: {}",
+                r.exit_code.map_or("none".into(), |c| c.to_string()),
+                botness_core::tools::clip(&r.stderr, 1024, 256)
+            )),
             Err(e) => Some(format!("`{cmd}` could not run: {e:#}")),
         };
         self.routine_result(&s.bot_id, &name, failed);
         let out = match r {
-            Ok(r) => botness_core::tools::redact(&format!("exit_code={}\n{}{}", r.exit_code.map_or("none".into(), |c| c.to_string()), r.stdout, r.stderr), &secrets),
+            Ok(r) => {
+                botness_core::tools::redact(&format!("exit_code={}\n{}{}", r.exit_code.map_or("none".into(), |c| c.to_string()), r.stdout, r.stderr), &secrets)
+            }
             Err(e) => return eprintln!("botnessd: watch {} failed: {e:#}", s.schedule_id),
         };
         let file = self.home.run_dir(&s.bot_id).join(format!("watch-{name}"));
@@ -1164,7 +1179,10 @@ impl Daemon {
         }
         // ゲストの端末なら、見てよい Bot と端末の名前
         let guest = device.and_then(|d| self.relay.as_ref().and_then(|r| r.guest_of(&d)));
-        let guest_name = device.and_then(|d| self.relay.as_ref().and_then(|r| r.devices().into_iter().find(|x| x.public_key == botness_relay::b64(&d)))).map(|d| d.name).unwrap_or_default();
+        let guest_name = device
+            .and_then(|d| self.relay.as_ref().and_then(|r| r.devices().into_iter().find(|x| x.public_key == botness_relay::b64(&d))))
+            .map(|d| d.name)
+            .unwrap_or_default();
         let mut forward: Option<tokio::task::JoinHandle<()>> = None;
         while let Ok(Some(line)) = lines.next_line().await {
             let msg: TuiToDaemon = match serde_json::from_str(&line) {
@@ -1209,8 +1227,11 @@ impl Daemon {
                 }
             }
             if let TuiToDaemon::Subscribe { bot_id } = &msg {
-                // ゲストには、その Bot のことだけを見せる（ほかの Bot、判断待ち、共有タスクは出さない）
+                // ゲストには、その Bot のことだけを見せる（ほかの Bot、判断待ち、共有タスク、ターミナルは出さない）
                 let bot_id = if guest.is_some() { guest.clone() } else { bot_id.clone() };
+                if guest.is_none() {
+                    let _ = tx.send(DaemonToTui::TermSessions { terms: self.terms.summaries() });
+                }
                 let snap = match (&guest, self.snapshot()) {
                     (Some(g), DaemonToTui::Snapshot { bots, .. }) => {
                         DaemonToTui::Snapshot { bots: bots.into_iter().filter(|b| &b.bot_id == g).collect(), open_items: vec![], shared_tasks: vec![] }
@@ -1401,11 +1422,7 @@ impl Daemon {
                 let t = self.store.with(|db| db.shared_task(&task_id))?.ok_or_else(|| anyhow::anyhow!("unknown shared task `{task_id}`"))?;
                 anyhow::ensure!(matches!(t.status.as_str(), "failed" | "done"), "only a failed or finished task can be retried (this one is {})", t.status);
                 // 失敗の知らせが開いていれば、その「やり直す」と同じ扱いにして閉じる（受信箱に残さない）
-                let notice = self
-                    .store
-                    .with(|db| db.open_items(None))?
-                    .into_iter()
-                    .find(|i| i.payload["failed_task"].as_str() == Some(task_id.as_str()));
+                let notice = self.store.with(|db| db.open_items(None))?.into_iter().find(|i| i.payload["failed_task"].as_str() == Some(task_id.as_str()));
                 match notice {
                     Some(i) => {
                         self.engine.resolve_item(&i.item_id, botness_protocol::ItemDecision::Approve)?;
@@ -1424,7 +1441,8 @@ impl Daemon {
                 let depends_on = t.depends_on.iter().filter_map(|d| all.iter().find(|x| &x.task_id == d)).map(|x| x.summary()).collect();
                 let dependents = all.iter().filter(|x| x.depends_on.contains(&task_id)).map(|x| x.summary()).collect();
                 let dir = self.home.artifacts().join(&task_id);
-                let mut artifacts: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                let mut artifacts: Vec<String> =
+                    std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
                 artifacts.sort();
                 // 画面が重くならないように先頭だけ
                 let summary = std::fs::read_to_string(dir.join("SUMMARY.md")).ok().map(|s| match s.char_indices().nth(8000) {
@@ -1460,7 +1478,13 @@ impl Daemon {
             }
             TuiToDaemon::GetMessageImages { bot_id, seq } => {
                 known(&bot_id)?;
-                let text = self.store.with(|db| db.timeline(&bot_id, Some(seq + 1), 1, true))?.into_iter().find(|e| e.seq == seq).map(|e| e.payload["text"].as_str().unwrap_or("").to_string()).unwrap_or_default();
+                let text = self
+                    .store
+                    .with(|db| db.timeline(&bot_id, Some(seq + 1), 1, true))?
+                    .into_iter()
+                    .find(|e| e.seq == seq)
+                    .map(|e| e.payload["text"].as_str().unwrap_or("").to_string())
+                    .unwrap_or_default();
                 let images = botness_core::delm::message_images(&self.home, &bot_id, &text);
                 let _ = tx.send(DaemonToTui::MessageImages { bot_id, seq, images });
             }
@@ -1478,50 +1502,56 @@ impl Daemon {
                 let _ = tx.send(DaemonToTui::Found { request_id, hits });
             }
             TuiToDaemon::TermOpen { bot_id, term_id, cols, rows } => {
-                use base64::Engine as _;
                 let slot = known(&bot_id)?;
                 let _ = self.ensure_awake(&slot).await?;
-                let (out, done, id) = (tx.clone(), tx.clone(), term_id.clone());
-                // ponytail: 端末は開いた接続の出力が送れなくなるまで残る。切れたまま出力の無い端末は TermClose まで残る
-                self.terms.open(
-                    term_id.clone(),
-                    bot_id.clone(),
-                    &self.home.container_name(&bot_id),
-                    &self.home.focus(&bot_id),
-                    cols,
-                    rows,
-                    move |b| out.send(DaemonToTui::TermOutput { term_id: id.clone(), data: base64::engine::general_purpose::STANDARD.encode(b) }).is_ok(),
-                    move || {
-                        let _ = done.send(DaemonToTui::TermExit { term_id });
-                    },
-                )?;
+                let created =
+                    self.terms.open(term_id, bot_id.clone(), &self.home.container_name(&bot_id), &self.home.focus(&bot_id), cols, rows, self.events.clone())?;
+                if !created {
+                    let _ = tx.send(DaemonToTui::TermSessions { terms: self.terms.summaries() });
+                }
             }
             TuiToDaemon::TermInput { term_id, data } => {
                 use base64::Engine as _;
                 self.terms.write(&term_id, &base64::engine::general_purpose::STANDARD.decode(data.as_bytes())?)?;
             }
             TuiToDaemon::TermResize { term_id, cols, rows } => self.terms.resize(&term_id, cols, rows)?,
-            TuiToDaemon::TermClose { term_id } => self.terms.close(&term_id),
+            TuiToDaemon::TermClose { term_id } => {
+                self.terms.close(&term_id);
+                self.emit(DaemonToTui::TermSessions { terms: self.terms.summaries() });
+            }
             TuiToDaemon::GetWorkspace { bot_id } => {
-                known(&bot_id)?;
+                let slot = known(&bot_id)?;
+                let container_running = slot.rt.lock().await.is_some();
                 let root = self.home.focus_host(&bot_id);
+                let ws_root = self.home.workspace(&bot_id);
+                let links = workspace::load_repo_links(&self.home, &bot_id);
                 let host_root = root.display().to_string();
                 let (repos, project_scripts) = tokio::task::spawn_blocking(move || {
                     let found = workspace::find_repos(&root);
-                    let repos: Vec<_> = found.iter().map(|r| workspace::status(&root, r)).collect();
+                    let repos: Vec<_> = found.iter().map(|r| workspace::status_with_links(&ws_root, &root, r, &links)).collect();
                     let scripts = workspace::project_scripts(&root, &found);
                     (repos, scripts)
                 })
                 .await?;
+                let ports = self.ports.sync_bot(&bot_id, &self.home.container_name(&bot_id), container_running).await;
                 // この Bot が受けた shared task の受け渡し場所（新しい順）
                 let art = self.home.artifacts();
-                let mut tasks: Vec<_> = self.store.with(|db| db.shared_tasks(None))?.into_iter().filter(|t| t.target_bot == bot_id || t.claimed_by.as_deref() == Some(bot_id.as_str())).collect();
+                let mut tasks: Vec<_> = self
+                    .store
+                    .with(|db| db.shared_tasks(None))?
+                    .into_iter()
+                    .filter(|t| t.target_bot == bot_id || t.claimed_by.as_deref() == Some(bot_id.as_str()))
+                    .collect();
                 tasks.reverse();
                 let artifacts = tasks
                     .into_iter()
                     .map(|t| {
-                        let mut files: Vec<String> =
-                            std::fs::read_dir(art.join(&t.task_id)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                        let mut files: Vec<String> = std::fs::read_dir(art.join(&t.task_id))
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                            .collect();
                         files.sort();
                         botness_protocol::ArtifactDir { task_id: t.task_id, scope: t.scope, status: t.status, files }
                     })
@@ -1564,6 +1594,7 @@ impl Daemon {
                     subagents,
                     project_scripts,
                     checkpoints,
+                    ports,
                 });
             }
             TuiToDaemon::CreateGuestLink { bot_id } => {
@@ -1590,21 +1621,171 @@ impl Daemon {
                 anyhow::ensure!(r.remove(&public_key)?, "no device with key `{public_key}`");
                 let _ = tx.send(DaemonToTui::Devices { devices: r.devices() });
             }
-            TuiToDaemon::GetRepoDiff { bot_id, repo } => {
+            TuiToDaemon::GetRepoDiff { bot_id, repo, scope } => {
                 known(&bot_id)?;
                 let root = self.home.focus_host(&bot_id);
                 // 見つけたリポジトリ以外（.. など）は読まない
                 anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
                 let r = repo.clone();
-                let diff = tokio::task::spawn_blocking(move || workspace::diff(&root, &r)).await?;
-                let _ = tx.send(DaemonToTui::RepoDiff { bot_id, repo, diff });
+                let sc = scope.clone().unwrap_or_else(|| "working".into());
+                let diff = if let Some(cp_id) = sc.strip_prefix("checkpoint:") {
+                    let rows = self.store.with(|db| db.list_checkpoints(&bot_id, 50))?;
+                    let rev_of = |json: &str, want_repo: &str| -> Option<String> {
+                        let snaps = workspace::snapshots_from_json(json);
+                        let found = snaps.iter().find(|s| s.repo == want_repo).or_else(|| (snaps.len() == 1).then(|| &snaps[0]))?;
+                        Some(found.stash.clone().unwrap_or_else(|| found.head.clone()))
+                    };
+                    if let Some((ix, target)) = rows.iter().enumerate().find(|(_, c)| c.checkpoint_id == cp_id) {
+                        if let Some(from_rev) = rev_of(&target.repo_snapshots_json, &r) {
+                            let to_rev = (ix > 0).then(|| rows.get(ix - 1)).flatten().and_then(|next| rev_of(&next.repo_snapshots_json, &r));
+                            tokio::task::spawn_blocking(move || workspace::diff_between_revs(&root, &r, &from_rev, to_rev.as_deref())).await?
+                        } else {
+                            String::new()
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    let sc_run = sc.clone();
+                    tokio::task::spawn_blocking(move || workspace::diff_scoped(&root, &r, Some(&sc_run))).await?
+                };
+                let _ = tx.send(DaemonToTui::RepoDiff { bot_id, repo, scope: sc, diff });
+            }
+            TuiToDaemon::ReadWorkspaceFile { bot_id, request_id, path } => {
+                known(&bot_id)?;
+                let root = self.home.focus_host(&bot_id);
+                let p = path.clone();
+                let (content, total_lines, binary) = tokio::task::spawn_blocking(move || workspace::read_workspace_file(&root, &p)).await??;
+                let _ = tx.send(DaemonToTui::WorkspaceFile { bot_id, request_id, path, content, total_lines, binary });
+            }
+            TuiToDaemon::WriteWorkspaceFile { bot_id, path, content } => {
+                known(&bot_id)?;
+                let root = self.home.focus_host(&bot_id);
+                let (p, c) = (path.clone(), content.clone());
+                let total_lines = tokio::task::spawn_blocking(move || workspace::write_workspace_file(&root, &p, &c)).await??;
+                let _ = tx.send(DaemonToTui::WorkspaceFile {
+                    bot_id: bot_id.clone(),
+                    request_id: "saved".into(),
+                    path: path.clone(),
+                    content,
+                    total_lines,
+                    binary: false,
+                });
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo: ".".into(), summary: format!("Saved {path}") });
+            }
+            TuiToDaemon::ListHostRepos => {
+                let repos = tokio::task::spawn_blocking(workspace::discover_host_repos).await?;
+                let _ = tx.send(DaemonToTui::HostRepos { repos });
+            }
+            TuiToDaemon::ImportHostRepo { bot_id, host_path, branch, dest_name } => {
+                known(&bot_id)?;
+                let home = self.home.clone();
+                let bid = bot_id.clone();
+                let hp = PathBuf::from(&host_path);
+                let (dest_rel, task_branch, base_branch) =
+                    tokio::task::spawn_blocking(move || workspace::import_host_repo(&home, &bid, &hp, branch.as_deref(), dest_name.as_deref())).await??;
+                let focus = self.home.set_focus(&bot_id, Some(&dest_rel))?;
+                let note = format!(
+                    "[botness] Connected isolated repository `{dest_rel}` (branch `{task_branch}` branched from `{base_branch}`). Working directory is now {focus}."
+                );
+                self.store.with(|db| db.push_pending(&bot_id, &format!("repo:{}", now_ms()), "system", &note))?;
+                let ws_root = self.home.workspace(&bot_id);
+                let paths = tokio::task::spawn_blocking(move || attach::list_files(&ws_root)).await?;
+                let _ = tx.send(DaemonToTui::WorkspaceFiles { bot_id: bot_id.clone(), paths });
+                let _ = tx.send(DaemonToTui::GitActionDone {
+                    bot_id,
+                    repo: ".".into(),
+                    summary: format!("Connected `{dest_rel}` on branch `{task_branch}` (base `{base_branch}`)"),
+                });
+            }
+            TuiToDaemon::SyncToHostRepo { bot_id, repo, merge_into_base } => {
+                known(&bot_id)?;
+                let home = self.home.clone();
+                let root = self.home.focus_host(&bot_id);
+                anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
+                let (bid, r) = (bot_id.clone(), repo.clone());
+                let summary = tokio::task::spawn_blocking(move || workspace::sync_to_host_repo(&home, &bid, &root, &r, merge_into_base)).await??;
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo, summary });
+            }
+            TuiToDaemon::FanoutPrompt { bots, host_repo, prompt } => {
+                let text = prompt.trim().to_string();
+                anyhow::ensure!(!text.is_empty(), "prompt is empty");
+                let mut targets: Vec<String> = Vec::new();
+                for b in bots {
+                    if !targets.contains(&b) {
+                        known(&b)?;
+                        targets.push(b);
+                    }
+                }
+                anyhow::ensure!(!targets.is_empty(), "select at least one bot for fan-out");
+                let stamp = chrono::Local::now().format("%H%M%S").to_string();
+                for bid in &targets {
+                    if let Some(ref hp) = host_repo.as_ref().filter(|s| !s.trim().is_empty()) {
+                        let home = self.home.clone();
+                        let b_cl = bid.clone();
+                        let path = PathBuf::from(hp);
+                        let br = format!("race/{bid}-{stamp}");
+                        let (dest_rel, task_branch, base_branch) =
+                            tokio::task::spawn_blocking(move || workspace::import_host_repo(&home, &b_cl, &path, Some(&br), None)).await??;
+                        let focus = self.home.set_focus(bid, Some(&dest_rel))?;
+                        let sys = format!(
+                            "[botness] Parallel race workspace `{dest_rel}` ready on branch `{task_branch}` (base `{base_branch}`). Working directory is {focus}."
+                        );
+                        self.store.with(|db| db.push_pending(bid, &format!("race-focus:{}:{bid}", now_ms()), "system", &sys))?;
+                    }
+                    let _ = self.auto_checkpoint(bid, &text).await;
+                    let expanded = attach::expand(&self.home.workspace(bid), &self.home.list_bots(), &text);
+                    self.store.with(|db| db.push_pending(bid, &format!("race:{}:{bid}", now_ms()), "user", &expanded))?;
+                    if self.slot(bid).is_some_and(|s| s.worker.lock().unwrap().running) {
+                        self.emit_queue(bid);
+                    }
+                    self.kick(bid);
+                }
+                let summary = format!("Fanned out prompt to {} bots ({})", targets.len(), targets.join(", "));
+                let _ = tx.send(DaemonToTui::FanoutStarted { bots: targets, summary });
+            }
+            TuiToDaemon::GitDiscardFile { bot_id, repo, path } => {
+                known(&bot_id)?;
+                let root = self.home.focus_host(&bot_id);
+                anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
+                let (r, p) = (repo.clone(), path.clone());
+                let diff = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                    workspace::discard_file(&root, &r, &p)?;
+                    Ok(workspace::diff(&root, &r))
+                })
+                .await??;
+                let _ = tx.send(DaemonToTui::RepoDiff { bot_id: bot_id.clone(), repo: repo.clone(), scope: "working".into(), diff });
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo, summary: format!("Discarded {path}") });
+            }
+            TuiToDaemon::GitCommit { bot_id, repo, message, push } => {
+                known(&bot_id)?;
+                let root = self.home.focus_host(&bot_id);
+                anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
+                let r = repo.clone();
+                let (summary, diff) = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+                    let summary = workspace::commit_all(&root, &r, &message, push)?;
+                    let diff = workspace::diff(&root, &r);
+                    Ok((summary, diff))
+                })
+                .await??;
+                let _ = tx.send(DaemonToTui::RepoDiff { bot_id: bot_id.clone(), repo: repo.clone(), scope: "working".into(), diff });
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo, summary });
+            }
+            TuiToDaemon::CreatePullRequest { bot_id, repo, title, body, draft } => {
+                known(&bot_id)?;
+                let home = self.home.clone();
+                let root = self.home.focus_host(&bot_id);
+                let (bid, r) = (bot_id.clone(), repo.clone());
+                let (url, created_via_cli, summary) =
+                    tokio::task::spawn_blocking(move || workspace::create_pull_request(&home, &bid, &root, &r, title.as_deref(), body.as_deref(), draft))
+                        .await??;
+                let _ = tx.send(DaemonToTui::PullRequestReady { bot_id, repo, url, created_via_cli, summary });
             }
             TuiToDaemon::SetFocus { bot_id, path } => {
                 known(&bot_id)?;
                 let focus = self.home.set_focus(&bot_id, path.as_deref())?;
-                let msg = format!(
-                    "[botness] The human set your working directory to {focus}. bash runs there by default and relative paths resolve from there."
-                );
+                let msg =
+                    format!("[botness] The human set your working directory to {focus}. bash runs there by default and relative paths resolve from there.");
                 self.store.with(|db| db.push_pending(&bot_id, &format!("focus:{}", chrono::Local::now().timestamp_millis()), "system", &msg))?;
                 self.kick(&bot_id);
             }
@@ -1650,11 +1831,38 @@ impl Daemon {
                 eprintln!("botnessd: {bot_id} deleted (files moved to {})", trash.display());
                 self.emit(self.snapshot());
             }
-            TuiToDaemon::CreateBot { bot_id } => {
-                let toml = self.create_bot(&bot_id, &bot_id, false).await?;
+            TuiToDaemon::CreateBot { bot_id, name, template } => {
+                let display = name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&bot_id);
+                let toml = self.create_bot(&bot_id, display, template.as_deref(), false).await?;
                 // 要求元には Bot 一覧を BotConfig より先に届ける（broadcast 経由だと順序が保証されない）
                 let _ = tx.send(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::GetBotFiles { bot_id } => {
+                known(&bot_id)?;
+                let dir = self.home.bot_dir(&bot_id);
+                let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+                let _ = tx.send(DaemonToTui::BotFiles { bot_id, soul: read("SOUL.md"), memory: read("MEMORY.md"), agents: read("AGENTS.md") });
+            }
+            TuiToDaemon::SaveBotFile { bot_id, file, content } => {
+                known(&bot_id)?;
+                anyhow::ensure!(matches!(file.as_str(), "SOUL.md" | "MEMORY.md" | "AGENTS.md"), "unsupported bot file `{file}`");
+                let dir = self.home.bot_dir(&bot_id);
+                std::fs::create_dir_all(&dir)?;
+                let target = dir.join(&file);
+                if file == "MEMORY.md" {
+                    if let Ok(prev) = std::fs::read_to_string(&target) {
+                        if !prev.trim().is_empty() && prev != content {
+                            let snap_dir = dir.join("memory_snapshots");
+                            let _ = std::fs::create_dir_all(&snap_dir);
+                            let _ = std::fs::write(snap_dir.join(format!("{}.md", now_ms())), prev);
+                        }
+                    }
+                }
+                std::fs::write(&target, &content)?;
+                let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+                let _ = tx.send(DaemonToTui::BotFiles { bot_id: bot_id.clone(), soul: read("SOUL.md"), memory: read("MEMORY.md"), agents: read("AGENTS.md") });
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo: ".".into(), summary: format!("Saved {file}") });
             }
             TuiToDaemon::ListModels { request_id, provider, base_url, api_key } => {
                 let (_, kind, key_env) = setup::provider(&provider)?;
@@ -1729,7 +1937,7 @@ impl Daemon {
                     self.reload(&id).await?;
                 }
                 let name = name.trim();
-                self.create_bot(&bot_id, if name.is_empty() { &bot_id } else { name }, true).await?;
+                self.create_bot(&bot_id, if name.is_empty() { &bot_id } else { name }, None, true).await?;
                 let _ = tx.send(self.snapshot());
             }
             TuiToDaemon::SetBotModel { bot_id, provider, model_id } => {
@@ -1806,10 +2014,7 @@ impl Daemon {
             }
             TuiToDaemon::RewindCheckpoint { bot_id, checkpoint_id, restore_files } => {
                 let slot = known(&bot_id)?;
-                let cp = self
-                    .store
-                    .with(|db| db.checkpoint(&bot_id, &checkpoint_id))?
-                    .with_context(|| format!("unknown checkpoint `{checkpoint_id}`"))?;
+                let cp = self.store.with(|db| db.checkpoint(&bot_id, &checkpoint_id))?.with_context(|| format!("unknown checkpoint `{checkpoint_id}`"))?;
                 // 実行中なら止めてから巻き戻す
                 slot.cancel.lock().unwrap().cancel();
                 for _ in 0..100 {
@@ -1909,14 +2114,15 @@ impl Daemon {
         Ok(())
     }
 
-    /// bots/<bot_id>/bot.toml（name だけ）を作って登録し、その中身を返す
-    async fn create_bot(self: &Arc<Self>, bot_id: &str, name: &str, autostart: bool) -> Result<String> {
+    /// bots/<bot_id>/bot.toml（および任意の役割テンプレートの SOUL.md / routines）を作って登録し、その中身を返す
+    async fn create_bot(self: &Arc<Self>, bot_id: &str, name: &str, template: Option<&str>, autostart: bool) -> Result<String> {
         anyhow::ensure!(config::valid_bot_id(bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");
         let dir = self.home.bot_dir(bot_id);
         anyhow::ensure!(!dir.exists(), "bot `{bot_id}` already exists");
         std::fs::create_dir_all(&dir)?;
         let mut doc = toml_edit::DocumentMut::new();
         doc["name"] = toml_edit::value(name);
+        apply_bot_template(&dir, &mut doc, template.unwrap_or("blank"))?;
         let toml = doc.to_string();
         std::fs::write(dir.join("bot.toml"), &toml)?;
         if let Err(e) = self.register(bot_id, autostart).await {
@@ -1926,6 +2132,106 @@ impl Daemon {
         self.emit(self.snapshot());
         Ok(toml)
     }
+}
+
+/// Orca Bots 流の役割テンプレートを初期化する（定期ルーチンは確認後に有効化できるよう `enabled: false` で配置）
+fn apply_bot_template(dir: &std::path::Path, doc: &mut toml_edit::DocumentMut, template: &str) -> Result<()> {
+    match template.trim().to_ascii_lowercase().as_str() {
+        "" | "blank" => {}
+        "builder" => {
+            doc["color"] = toml_edit::value("#5E9EFF");
+            std::fs::write(
+                dir.join("SOUL.md"),
+                "# Feature Builder
+
+You are a pragmatic, high-craft software engineer.
+- Read relevant code, tests, and conventions before changing anything.
+- Prefer minimal, well-structured changes over speculative abstractions.
+- Always run builds, linters, and targeted tests to verify your changes before concluding.
+- Summarize concrete trade-offs and touched files clearly.
+",
+            )?;
+        }
+        "reviewer" => {
+            doc["color"] = toml_edit::value("#E2A54A");
+            doc["permission_mode"] = toml_edit::value("plan");
+            std::fs::write(
+                dir.join("SOUL.md"),
+                "# Code & PR Reviewer
+
+You are an uncompromising, constructive code reviewer running in read-only plan mode.
+- Inspect diffs, call sites, invariants, concurrency hazards, error paths, and security boundaries.
+- Prioritize real bugs, regressions, and missing tests over stylistic nitpicks.
+- Cite exact file paths and line numbers for every finding.
+",
+            )?;
+        }
+        "hunter" => {
+            doc["color"] = toml_edit::value("#EB6F7D");
+            std::fs::write(
+                dir.join("SOUL.md"),
+                "# Bug & Test Hunter
+
+You specialize in reproducing failures, eliminating flaky tests, and hardening edge cases.
+- Write or run a failing reproduction first whenever possible.
+- Fix the root cause rather than masking symptoms, then re-run the test suite to prove stability.
+- Record recurring failure patterns in MEMORY.md.
+",
+            )?;
+            let rdir = dir.join("routines");
+            std::fs::create_dir_all(&rdir)?;
+            std::fs::write(
+                rdir.join("nightly-test-sweep.md"),
+                r#"---
+cron: "0 3 * * *"
+mode: full
+enabled: false
+---
+Run the workspace test suite and linters. If anything fails or flakes, isolate the root cause and prepare a clean fix on a dedicated branch.
+"#,
+            )?;
+        }
+        "orchestrator" => {
+            doc["color"] = toml_edit::value("#A985FF");
+            std::fs::write(
+                dir.join("SOUL.md"),
+                "# Lead Orchestrator
+
+You coordinate multi-step engineering goals across specialist bots and worker groups.
+- Decompose ambiguous or multi-part objectives into clear, independent work scopes.
+- Delegate implementation or review subtasks with `create_shared_task` or `@mention`, passing clear acceptance criteria.
+- Inspect returned deliverables, verify integration, and escalate key decisions to the human.
+",
+            )?;
+        }
+        "briefing" => {
+            doc["color"] = toml_edit::value("#7EE09B");
+            std::fs::write(
+                dir.join("SOUL.md"),
+                "# Daily Briefing & Triage
+
+You keep the engineering workspace organized and surface what matters.
+- Summarize repository status, recent commits, open tasks, and documentation drift concisely.
+- Propose actionable next steps without making unrequested destructive edits.
+- Keep MEMORY.md tidy with enduring project context.
+",
+            )?;
+            let rdir = dir.join("routines");
+            std::fs::create_dir_all(&rdir)?;
+            std::fs::write(
+                rdir.join("morning-brief.md"),
+                r#"---
+cron: "0 9 * * 1-5"
+mode: look_around
+enabled: false
+---
+Check repository status, recent commits, and open tasks, then post a concise morning briefing highlighting priorities and blockers.
+"#,
+            )?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// daemon.token が無ければ作る（0600、32 バイトの乱数を 16 進で）
@@ -1948,14 +2254,18 @@ fn ensure_token(home: &Home) -> Result<String> {
 
 /// このマシンの名前（クライアントの画面に出す）
 fn host_name() -> String {
-    std::fs::read_to_string("/etc/hostname").ok().or_else(|| std::env::var("HOSTNAME").ok()).map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "botnessd".into())
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "botnessd".into())
 }
 
 /// 比較にかかる時間が一致位置で変わらない比較
 fn constant_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
-
 
 /// 32 バイトの乱数の 16 進表記
 fn random_hex() -> Result<String> {
@@ -2016,7 +2326,11 @@ impl Daemon {
             anyhow::ensure!(len <= 4 << 20, "request too large");
             let mut body = vec![0u8; len];
             r.read_exact(&mut body).await?;
-            let bot = path.strip_prefix("/mcp/").and_then(|p| p.split_once('/')).filter(|(b, t)| *t == botness_core::acp::bridge_token(secret, b)).map(|(b, _)| b.to_string());
+            let bot = path
+                .strip_prefix("/mcp/")
+                .and_then(|p| p.split_once('/'))
+                .filter(|(b, t)| *t == botness_core::acp::bridge_token(secret, b))
+                .map(|(b, _)| b.to_string());
             let rt = match &bot {
                 Some(b) => match self.slot(b) {
                     Some(slot) => slot.rt.lock().await.clone(),

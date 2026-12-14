@@ -6,7 +6,10 @@ impl BotnessApp {
         let mono = cx.theme().mono_font_family.clone();
         // 1 行: 左にアイコン、見出し、右に補足（矢印や数）。T3 Code の詳細の欄の行と同じ寸法
         let row = |id: SharedString, icon: Icon, label: AnyElement, right: Option<AnyElement>| {
-            Self::ws_row(id).child(div().w(px(16.)).flex_none().flex().justify_center().child(icon.size_4())).child(div().flex_1().min_w_0().flex().items_center().gap_2().child(label)).children(right)
+            Self::ws_row(id)
+                .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon.size_4()))
+                .child(div().flex_1().min_w_0().flex().items_center().gap_2().child(label))
+                .children(right)
         };
         let muted = |s: String| div().min_w_0().truncate().text_color(c(pal::MUTED)).child(s).into_any_element();
         let strong = |s: String| div().min_w_0().truncate().child(s).into_any_element();
@@ -63,10 +66,11 @@ impl BotnessApp {
         ));
         let mut card = card.child(top);
         let Some(ws) = ws else {
-            let spin = Icon::new(IconName::LoaderCircle)
-                .size_4()
-                .text_color(c(pal::FAINT))
-                .with_animation("ws-spin", Animation::new(Duration::from_millis(900)).repeat(), |i, t| i.transform(Transformation::rotate(percentage(t))));
+            let spin = Icon::new(IconName::LoaderCircle).size_4().text_color(c(pal::FAINT)).with_animation(
+                "ws-spin",
+                Animation::new(Duration::from_millis(900)).repeat(),
+                |i, t| i.transform(Transformation::rotate(percentage(t))),
+            );
             let loading = h_flex()
                 .h(px(WS_ROW))
                 .px(px(10.))
@@ -81,10 +85,7 @@ impl BotnessApp {
             return card.child(section().child(loading)).into_any_element();
         };
 
-        // リポジトリごとに 1 節: ブランチ、最新のコミット、コミットしていない変更
-        if ws.repos.is_empty() {
-            card = card.child(section().child(row("ws-norepo".into(), ico(Ico::GitBranch, c(pal::FAINT)), muted(t("No git repository").into()), None)));
-        }
+        // リポジトリがあるときだけ 1 節ずつ出す（空の「No git repository」行で場所を取らない）
         for (ix, r) in ws.repos.iter().enumerate() {
             let (a, d) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
             let key = format!("ws-files-{}", r.path);
@@ -121,9 +122,12 @@ impl BotnessApp {
             };
             let mut sec = section()
                 .child(
-                    row(SharedString::from(format!("ws-branch-{ix}")), ico(Ico::GitBranch, c(pal::MUTED)), strong(r.branch.clone()), Some(
-                        right.child(self.chevron(&toggle_key, open, IconName::ChevronDown, 0.5, c(pal::MUTED))).into_any_element(),
-                    ))
+                    row(
+                        SharedString::from(format!("ws-branch-{ix}")),
+                        ico(Ico::GitBranch, c(pal::MUTED)),
+                        strong(r.branch.clone()),
+                        Some(right.child(self.chevron(&toggle_key, open, IconName::ChevronDown, 0.5, c(pal::MUTED))).into_any_element()),
+                    )
                     .cursor_pointer()
                     .hover(|s| s.bg(c(pal::LINE)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(toggle_key.clone(), cx))),
@@ -135,26 +139,35 @@ impl BotnessApp {
                     if r.head.is_empty() { muted(t("No commits yet").into()) } else { muted(r.head.clone()) },
                     None,
                 ));
-            let counts = h_flex()
-                .gap_2()
-                .text_xs()
-                .font_family(mono.clone())
-                .child(div().text_color(if a > 0 { c(pal::GREEN) } else { c(pal::FAINT) }).child(format!("+{a}")))
-                .child(div().text_color(if d > 0 { c(pal::ROSE) } else { c(pal::FAINT) }).child(format!("-{d}")))
-                .into_any_element();
+            let has_changes = !r.files.is_empty() || r.base_ahead > 0;
+            let (ca, cd) = if !r.files.is_empty() { (a, d) } else { (r.branch_added, r.branch_removed) };
+            let counts = has_changes.then(|| {
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .font_family(mono.clone())
+                    .when(r.files.is_empty() && r.base_ahead > 0, |el| el.child(div().text_color(c(pal::MUTED)).child(format!("↑{}", r.base_ahead))))
+                    .child(div().text_color(if ca > 0 { c(pal::GREEN) } else { c(pal::FAINT) }).child(format!("+{ca}")))
+                    .child(div().text_color(if cd > 0 { c(pal::ROSE) } else { c(pal::FAINT) }).child(format!("-{cd}")))
+                    .into_any_element()
+            });
             let label = h_flex()
                 .gap_2()
                 .child(div().text_color(c(pal::TEXT)).child(t("Changes")))
-                .child(div().text_color(c(pal::FAINT)).child(if r.files.is_empty() { t("clean").to_string() } else { tf("{n} uncommitted", &[("n", &r.files.len())]) }))
+                .child(div().text_color(c(pal::FAINT)).child(if !r.files.is_empty() {
+                    tf("{n} uncommitted", &[("n", &r.files.len())])
+                } else if r.base_ahead > 0 {
+                    format!("↑{}", r.base_ahead)
+                } else {
+                    t("clean").to_string()
+                }))
                 .into_any_element();
-            let changes = row(SharedString::from(format!("ws-changes-{ix}")), ico(Ico::FileDiff, c(pal::MUTED)), label, Some(counts));
-            let changes = if r.files.is_empty() {
-                changes
-            } else {
+            let changes = row(SharedString::from(format!("ws-changes-{ix}")), ico(Ico::FileDiff, c(pal::MUTED)), label, counts);
+            let changes = {
                 let (bot, repo) = (bot.to_string(), r.path.clone());
-                changes.cursor_pointer().hover(|s| s.bg(c(pal::LINE))).on_click(cx.listener(move |this, _, _, cx| {
-                    this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
-                    cx.notify();
+                changes.cursor_pointer().hover(|s| s.bg(c(pal::LINE))).on_click(cx.listener(move |this, _, window, cx| {
+                    let spec = this.default_diff_spec(&bot, Some(repo.clone()));
+                    this.open_or_focus_tool_pane(None, bot.clone(), spec, SplitAxis::Horizontal, window, cx);
                 }))
             };
             sec = sec.child(changes);
@@ -184,153 +197,140 @@ impl BotnessApp {
             card = card.child(sec);
         }
 
-        // この Bot が走らせたサブエージェント（新しい順）。行を押すと、頼んだ内容・使ったツール・最終報告を開く
-        let bot_running = self.model.bots.iter().any(|b| b.bot_id == bot && b.status == BotStatus::Running);
-        let mut subs = section();
-        if ws.subagents.is_empty() {
-            subs = subs.child(row("ws-nosub".into(), ico(IconName::Bot, c(pal::FAINT)), muted(t("No subagents yet").into()), None));
-        }
-        // 終わったもの（中断を含む）は畳んだ行の下にまとめる
-        let (mut done, mut n_done) = (v_flex(), 0);
-        for (ix, s) in ws.subagents.iter().enumerate() {
-            // 走っている記録でも、Bot が止まっていれば中断されたもの
-            let live = s.status == "running" && bot_running;
-            let mut els: Vec<AnyElement> = vec![];
-            let icon: AnyElement = match s.status.as_str() {
-                "running" if live => Icon::new(IconName::LoaderCircle)
-                    .size_4()
+        // この Bot が走らせたサブエージェント（1 件以上あるときだけ節を出す）
+        if !ws.subagents.is_empty() {
+            let bot_running = self.model.bots.iter().any(|b| b.bot_id == bot && b.status == BotStatus::Running);
+            let mut subs = section();
+            // 終わったもの（中断を含む）は畳んだ行の下にまとめる
+            let (mut done, mut n_done) = (v_flex(), 0);
+            for (ix, s) in ws.subagents.iter().enumerate() {
+                // 走っている記録でも、Bot が止まっていれば中断されたもの
+                let live = s.status == "running" && bot_running;
+                let mut els: Vec<AnyElement> = vec![];
+                let icon: AnyElement = match s.status.as_str() {
+                    "running" if live => Icon::new(IconName::LoaderCircle)
+                        .size_4()
+                        .text_color(c(pal::MUTED))
+                        .with_animation(SharedString::from(format!("sub-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
+                            i.transform(Transformation::rotate(percentage(t)))
+                        })
+                        .into_any_element(),
+                    "running" => ico(IconName::TriangleAlert, c(pal::FAINT)).size_4().into_any_element(),
+                    "completed" => ico(IconName::CircleCheck, c(pal::GREEN)).size_4().into_any_element(),
+                    _ => ico(IconName::CircleX, c(pal::ROSE)).size_4().into_any_element(),
+                };
+                let key = format!("ws-sub-{}", s.run_id);
+                let open = self.expanded.contains(&key);
+                let state = match s.status.as_str() {
+                    "running" if live => t("running").to_string(),
+                    "running" => t("interrupted").to_string(),
+                    "completed" => t("done").to_string(),
+                    "failed" => t("failed").to_string(),
+                    st => st.to_string(),
+                };
+                let right = div()
+                    .flex_none()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(c(pal::MUTED))
-                    .with_animation(SharedString::from(format!("sub-spin-{ix}")), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
-                        i.transform(Transformation::rotate(percentage(t)))
-                    })
-                    .into_any_element(),
-                "running" => ico(IconName::TriangleAlert, c(pal::FAINT)).size_4().into_any_element(),
-                "completed" => ico(IconName::CircleCheck, c(pal::GREEN)).size_4().into_any_element(),
-                _ => ico(IconName::CircleX, c(pal::ROSE)).size_4().into_any_element(),
-            };
-            let key = format!("ws-sub-{}", s.run_id);
-            let open = self.expanded.contains(&key);
-            let state = match s.status.as_str() {
-                "running" if live => t("running").to_string(),
-                "running" => t("interrupted").to_string(),
-                "completed" => t("done").to_string(),
-                "failed" => t("failed").to_string(),
-                st => st.to_string(),
-            };
-            let right = div().flex_none().text_size(px(11.)).font_weight(FontWeight::NORMAL).text_color(c(pal::MUTED)).child(tf("{n} steps · {state}", &[("n", &s.steps), ("state", &if live { state.clone() } else { ago(s.updated_at) })]));
-            let first = s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
-            let k = key.clone();
-            els.push(
-                h_flex()
-                    .id(SharedString::from(key.clone()))
-                    .h(px(WS_ROW))
-                    .px(px(10.))
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .items_center()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(pal::TEXT).opacity(0.8))
-                    .cursor_pointer()
-                    .hover(|st| st.bg(c(pal::LINE)))
-                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::TEXT).opacity(0.85)).child(first))
-                    .child(right)
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)))
-                    .into_any_element(),
-            );
-            if open {
-                // 使ったツールを数でまとめる（bash ×5, fs_read ×3）
-                let mut counts: Vec<(String, usize)> = vec![];
-                for t in &s.tools {
-                    match counts.iter_mut().find(|(n, _)| n == t) {
-                        Some((_, c)) => *c += 1,
-                        None => counts.push((t.clone(), 1)),
+                    .child(tf("{n} steps · {state}", &[("n", &s.steps), ("state", &if live { state.clone() } else { ago(s.updated_at) })]));
+                let first = s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+                let k = key.clone();
+                els.push(
+                    h_flex()
+                        .id(SharedString::from(key.clone()))
+                        .h(px(WS_ROW))
+                        .px(px(10.))
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .items_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(pal::TEXT).opacity(0.8))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(c(pal::LINE)))
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon))
+                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(c(pal::TEXT).opacity(0.85)).child(first))
+                        .child(right)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)))
+                        .into_any_element(),
+                );
+                if open {
+                    // 使ったツールを数でまとめる（bash ×5, fs_read ×3）
+                    let mut counts: Vec<(String, usize)> = vec![];
+                    for t in &s.tools {
+                        match counts.iter_mut().find(|(n, _)| n == t) {
+                            Some((_, c)) => *c += 1,
+                            None => counts.push((t.clone(), 1)),
+                        }
                     }
+                    let tools = counts.iter().map(|(n, c)| format!("{n} ×{c}")).collect::<Vec<_>>().join(", ");
+                    let mut detail = v_flex()
+                        .pl(px(36.))
+                        .pr(px(10.))
+                        .pb_2()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(c(pal::MUTED))
+                        .child(div().text_color(c(pal::FAINT)).child(format!("{state} · {}", s.run_id)))
+                        .child(div().line_height(relative(1.5)).child(s.prompt.clone()));
+                    if !tools.is_empty() {
+                        detail = detail.child(div().font_family(mono.clone()).text_color(c(pal::FAINT)).child(tools));
+                    }
+                    if let Some(sum) = &s.summary {
+                        detail = detail
+                            .child(div().pt_1().border_t_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).line_height(relative(1.5)).child(sum.clone()));
+                    }
+                    els.push(self.appear(&key, detail));
                 }
-                let tools = counts.iter().map(|(n, c)| format!("{n} ×{c}")).collect::<Vec<_>>().join(", ");
-                let mut detail = v_flex()
-                    .pl(px(36.))
-                    .pr(px(10.))
-                    .pb_2()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(c(pal::MUTED))
-                    .child(div().text_color(c(pal::FAINT)).child(format!("{state} · {}", s.run_id)))
-                    .child(div().line_height(relative(1.5)).child(s.prompt.clone()));
-                if !tools.is_empty() {
-                    detail = detail.child(div().font_family(mono.clone()).text_color(c(pal::FAINT)).child(tools));
+                if live {
+                    subs = subs.children(els);
+                } else {
+                    done = done.children(els);
+                    n_done += 1;
                 }
-                if let Some(sum) = &s.summary {
-                    detail = detail.child(div().pt_1().border_t_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)).line_height(relative(1.5)).child(sum.clone()));
-                }
-                els.push(self.appear(&key, detail));
             }
-            if live {
-                subs = subs.children(els);
-            } else {
-                done = done.children(els);
-                n_done += 1;
+            if n_done > 0 {
+                let key = "ws-subs-done".to_string();
+                let open = self.expanded.contains(&key);
+                let k = key.clone();
+                subs = subs.child(
+                    h_flex()
+                        .id("ws-subs-done")
+                        .h(px(WS_ROW))
+                        .px(px(10.))
+                        .gap(px(10.))
+                        .rounded(px(8.))
+                        .items_center()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(pal::TEXT).opacity(0.8))
+                        .cursor_pointer()
+                        .hover(|st| st.bg(c(pal::LINE)))
+                        .child(div().w(px(16.)).flex_none().flex().justify_center().child(self.chevron(
+                            &key,
+                            open,
+                            IconName::ChevronRight,
+                            0.25,
+                            c(pal::FAINT),
+                        )))
+                        .child(div().flex_1().text_color(c(pal::MUTED)).child(tf("Finished subagents ({n})", &[("n", &n_done)])))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
+                );
+                if open {
+                    subs = subs.child(self.appear(&key, done));
+                }
             }
+            card = card.child(subs);
         }
-        if n_done > 0 {
-            let key = "ws-subs-done".to_string();
-            let open = self.expanded.contains(&key);
-            let k = key.clone();
-            subs = subs.child(
-                h_flex()
-                    .id("ws-subs-done")
-                    .h(px(WS_ROW))
-                    .px(px(10.))
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .items_center()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(pal::TEXT).opacity(0.8))
-                    .cursor_pointer()
-                    .hover(|st| st.bg(c(pal::LINE)))
-                    .child(div().w(px(16.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
-                    .child(div().flex_1().text_color(c(pal::MUTED)).child(tf("Finished subagents ({n})", &[("n", &n_done)])))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx))),
-            );
-            if open {
-                subs = subs.child(self.appear(&key, done));
-            }
-        }
-        card = card.child(subs);
 
-        // この Bot の shared task の受け渡し場所。押すと場所を写す
-        let mut arts = section();
-        if ws.artifacts.is_empty() {
-            arts = arts.child(row("ws-noart".into(), ico(Ico::Package, c(pal::FAINT)), muted(t("No shared tasks yet").into()), None));
-        }
-        for (ix, a) in ws.artifacts.iter().take(5).enumerate() {
-            let path = format!("{}/{}", ws.artifacts_root, a.task_id);
-            let (word, color) = task_status(&a.status);
-            let right = h_flex()
-                .gap_1p5()
-                .text_size(px(11.))
-                .font_weight(FontWeight::NORMAL)
-                .when(!a.files.is_empty(), |d| d.child(div().text_color(c(pal::FAINT)).child(tf("{n} files", &[("n", &a.files.len())]))))
-                .child(div().text_color(color).child(word));
-            arts = arts.child(
-                row(SharedString::from(format!("ws-art-{ix}")), ico(Ico::Package, c(pal::MUTED)), muted(a.scope.clone()), Some(right.into_any_element()))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(pal::LINE)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                        this.model.set_status(tf("Copied {path}", &[("path", &path)]));
-                        cx.notify();
-                    })),
-            );
-        }
         // `.botness/project.toml` で定義されたプロジェクト共通スクリプト（ワンクリックで端末実行）
         if !ws.project_scripts.is_empty() {
             let mut scripts = section();
             for (ix, sc) in ws.project_scripts.iter().enumerate() {
                 let (repo, cmd) = (sc.repo.clone(), sc.cmd.clone());
-                let right = div().flex_none().text_size(px(11.)).font_family(mono.clone()).text_color(c(pal::FAINT)).truncate().max_w(px(110.)).child(sc.cmd.clone());
+                let right =
+                    div().flex_none().text_size(px(11.)).font_family(mono.clone()).text_color(c(pal::FAINT)).truncate().max_w(px(110.)).child(sc.cmd.clone());
                 scripts = scripts.child(
                     row(SharedString::from(format!("ws-script-{ix}")), ico(Ico::Play, c(pal::GREEN)), strong(sc.name.clone()), Some(right.into_any_element()))
                         .cursor_pointer()
@@ -362,7 +362,15 @@ impl BotnessApp {
         cps = cps.child(row("ws-cp-head".into(), ico(IconName::Undo2, c(pal::FAINT)), muted(t("Checkpoints").into()), Some(save_btn.into_any_element())));
         // 巻き戻しのボタン。ファイルも戻すほうは赤（作業の中身を書き換える）
         let rewind_btn = |id: (&'static str, usize), label: &'static str, color: Hsla| {
-            div().id(id).px_1p5().py_0p5().rounded(px(4.)).cursor_pointer().text_color(color).hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT))).child(label)
+            div()
+                .id(id)
+                .px_1p5()
+                .py_0p5()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .text_color(color)
+                .hover(|s| s.bg(c(pal::LINE)).text_color(c(pal::TEXT)))
+                .child(label)
         };
         for (ix, cp) in ws.checkpoints.iter().take(5).enumerate() {
             let id_tl = cp.checkpoint_id.clone();
@@ -381,15 +389,47 @@ impl BotnessApp {
                     .hover(|s| s.bg(c(pal::HOVER)))
                     .child(div().flex_1().min_w_0().truncate().text_color(c(pal::MUTED)).child(cp.label.clone()))
                     .child(div().flex_none().text_color(c(pal::FAINT)).child(ago(cp.created_at)))
-                    .child(rewind_btn(("ws-cp-tl", ix), t("Rewind"), c(pal::MUTED)).on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_tl.clone(), false, cx))))
+                    .child(
+                        rewind_btn(("ws-cp-tl", ix), t("Rewind"), c(pal::MUTED))
+                            .on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_tl.clone(), false, cx))),
+                    )
                     .when(has_repos, |d| {
-                        d.child(rewind_btn(("ws-cp-fs", ix), t("With files"), c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_fs.clone(), true, cx))))
+                        d.child(
+                            rewind_btn(("ws-cp-fs", ix), t("With files"), c(pal::ROSE))
+                                .on_click(cx.listener(move |this, _, _, cx| this.rewind_checkpoint(id_fs.clone(), true, cx))),
+                        )
                     }),
             );
         }
         card = card.child(cps);
 
-        card.child(arts).overflow_y_scrollbar().into_any_element()
+        // この Bot の shared task の受け渡し場所（1 件以上あるときだけ節を出す）
+        if !ws.artifacts.is_empty() {
+            let mut arts = section();
+            for (ix, a) in ws.artifacts.iter().take(5).enumerate() {
+                let path = format!("{}/{}", ws.artifacts_root, a.task_id);
+                let (word, color) = task_status(&a.status);
+                let right = h_flex()
+                    .gap_1p5()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::NORMAL)
+                    .when(!a.files.is_empty(), |d| d.child(div().text_color(c(pal::FAINT)).child(tf("{n} files", &[("n", &a.files.len())]))))
+                    .child(div().text_color(color).child(word));
+                arts = arts.child(
+                    row(SharedString::from(format!("ws-art-{ix}")), ico(Ico::Package, c(pal::MUTED)), muted(a.scope.clone()), Some(right.into_any_element()))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(pal::LINE)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            this.model.set_status(tf("Copied {path}", &[("path", &path)]));
+                            cx.notify();
+                        })),
+                );
+            }
+            card = card.child(arts);
+        }
+
+        card.overflow_y_scrollbar().into_any_element()
     }
 
     /// Zed 風の差分表示（デュアルガター・左端アクセントバー・行内差分ハイライト・Unified/Split 切替）
@@ -406,7 +446,14 @@ impl BotnessApp {
                 .child(div().text_color(if d > 0 { c(pal::ROSE) } else { c(pal::FAINT) }).child(format!("-{d}")))
         };
         let icon_button = |id: &'static str, icon: Icon| {
-            div().id(id).p_1().rounded(px(6.)).cursor_pointer().text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))).child(icon.size_4())
+            div()
+                .id(id)
+                .p_1()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_color(c(pal::MUTED))
+                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                .child(icon.size_4())
         };
         let (bot, repo) = (p.bot_id.clone(), p.repo.clone());
         let mode_btn = |id: &'static str, label: &'static str, on: bool, split: bool| {
@@ -461,7 +508,11 @@ impl BotnessApp {
             .border_color(c(pal::LINE))
             .child(Icon::new(Ico::FileDiff).size_4().text_color(c(pal::MUTED)))
             .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(t("Changes")))
-            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(if repo == "." { self.ws.as_ref().map_or("/workspace".to_string(), |w| w.focus.clone()) } else { repo.clone() }))
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::FAINT)).child(if repo == "." {
+                self.ws.as_ref().map_or("/workspace".to_string(), |w| w.focus.clone())
+            } else {
+                repo.clone()
+            }))
             .child(counts(a, d))
             .children(fold_all)
             .child(
@@ -481,7 +532,7 @@ impl BotnessApp {
                 )
             })
             .child(icon_button("diff-refresh", Icon::new(Ico::Refresh)).on_click(cx.listener(move |this, _, _, cx| {
-                this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone() });
+                this.send(TuiToDaemon::GetRepoDiff { bot_id: bot.clone(), repo: repo.clone(), scope: None });
                 cx.notify();
             })))
             .child(icon_button("diff-close", Icon::new(IconName::Close)).on_click(cx.listener(|this, _, _, cx| {
@@ -499,12 +550,8 @@ impl BotnessApp {
                 diff::LineKind::Del => c(pal::DEL_WORD_BG),
                 _ => c(pal::SURFACE),
             };
-            let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = line
-                .highlights
-                .iter()
-                .cloned()
-                .map(|r| (r, HighlightStyle { background_color: Some(hl_bg), ..Default::default() }))
-                .collect();
+            let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> =
+                line.highlights.iter().cloned().map(|r| (r, HighlightStyle { background_color: Some(hl_bg), ..Default::default() })).collect();
             div().flex_1().min_w_0().truncate().child(StyledText::new(txt).with_highlights(runs)).into_any_element()
         };
 
@@ -536,7 +583,16 @@ impl BotnessApp {
                 .hover(|s| s.bg(c(pal::HOVER)))
                 .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT)))
                 .child(div().w(px(14.)).flex_none().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).text_color(status_color).child(f.status))
-                .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(f.path.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(pal::TEXT))
+                        .child(f.path.clone()),
+                )
                 // 行に乗せると、ファイルのパスを写すボタン（押しても開閉しない）
                 .child(copy_button(format!("copy-diff-path-{ix}"), f.path.clone(), "diff-file-hdr"))
                 .child(counts(f.added, f.removed))
@@ -573,7 +629,8 @@ impl BotnessApp {
                                         .child(styled_code(l))
                                         .into_any_element()
                                 };
-                                let click_line = right.as_ref().and_then(diff::ParsedLine::comment_line).or_else(|| left.as_ref().and_then(diff::ParsedLine::comment_line));
+                                let click_line =
+                                    right.as_ref().and_then(diff::ParsedLine::comment_line).or_else(|| left.as_ref().and_then(diff::ParsedLine::comment_line));
                                 let path_c = f.path.clone();
                                 lines_el = lines_el.child(
                                     h_flex()
@@ -611,9 +668,11 @@ impl BotnessApp {
                                                     .child(button("dc-s-add", t("Add"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| {
                                                         this.commit_diff_comment(false, window, cx);
                                                     })))
-                                                    .child(button("dc-s-send", t("Send to the bot"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
-                                                        this.commit_diff_comment(true, window, cx);
-                                                    }))),
+                                                    .child(button("dc-s-send", t("Send to the bot"), Kind::Primary).on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.commit_diff_comment(true, window, cx);
+                                                        },
+                                                    ))),
                                             ),
                                     );
                                 }
@@ -630,7 +689,13 @@ impl BotnessApp {
                         let is_del = l.kind == diff::LineKind::Del;
                         let old_s = l.old_no.map_or_else(String::new, |n| n.to_string());
                         let new_s = l.new_no.map_or_else(String::new, |n| n.to_string());
-                        let sig = if is_add { "+" } else if is_del { "-" } else { " " };
+                        let sig = if is_add {
+                            "+"
+                        } else if is_del {
+                            "-"
+                        } else {
+                            " "
+                        };
                         let ln_opt = l.comment_line();
                         let path_c = f.path.clone();
                         let is_commenting = ln_opt.is_some_and(|ln| self.diff_comment_target.as_ref() == Some(&(f.path.clone(), ln)));
@@ -650,7 +715,19 @@ impl BotnessApp {
                                 // デュアルガター（旧行番号 | 新行番号）
                                 .child(div().w(px(34.)).flex_none().pr_1p5().text_right().text_color(c(pal::FAINT)).child(old_s))
                                 .child(div().w(px(34.)).flex_none().pr_2().text_right().text_color(c(pal::FAINT)).child(new_s))
-                                .child(div().w(px(14.)).flex_none().text_color(if is_add { c(pal::GREEN) } else if is_del { c(pal::ROSE) } else { c(pal::FAINT) }).child(sig))
+                                .child(
+                                    div()
+                                        .w(px(14.))
+                                        .flex_none()
+                                        .text_color(if is_add {
+                                            c(pal::GREEN)
+                                        } else if is_del {
+                                            c(pal::ROSE)
+                                        } else {
+                                            c(pal::FAINT)
+                                        })
+                                        .child(sig),
+                                )
                                 .child(styled_code(l))
                                 .when_some(ln_opt, |d, ln| {
                                     d.on_click(cx.listener(move |this, _, window, cx| this.open_diff_comment(path_c.clone(), ln, window, cx)))
@@ -727,17 +804,14 @@ impl BotnessApp {
                 }
 
                 if f.lines.len() > DIFF_FILE_LINES {
-                    lines_el = lines_el.child(div().px_3().py_1().text_color(c(pal::FAINT)).child(tf("… {n} more lines", &[("n", &(f.lines.len() - DIFF_FILE_LINES))])));
+                    lines_el = lines_el
+                        .child(div().px_3().py_1().text_color(c(pal::FAINT)).child(tf("… {n} more lines", &[("n", &(f.lines.len() - DIFF_FILE_LINES))])));
                 }
                 card = card.child(self.appear(&key, lines_el));
             }
             body = body.child(card);
         }
-        v_flex()
-            .size_full()
-            .child(head)
-            .child(div().flex_1().min_h_0().child(div().child(body).overflow_y_scrollbar()))
-            .into_any_element()
+        v_flex().size_full().child(head).child(div().flex_1().min_h_0().child(div().child(body).overflow_y_scrollbar())).into_any_element()
     }
 
     /// 共有タスクの一覧で開いた行の中身。行の題の下に、左に細い線を引いて並べる
@@ -791,14 +865,24 @@ impl BotnessApp {
         if !task.dependents.is_empty() {
             body = body.child(v_flex().gap_1().child(heading(t("Unblocks"))).children(link_rows(&task.dependents)));
         }
-        body = body.child(
-            v_flex().gap_1().child(heading(t("Request"))).child(div().text_sm().text_color(c(pal::MUTED)).child(md(format!("task-prompt-{}", task.task_id), &task.prompt, window, cx))),
-        );
+        body = body.child(v_flex().gap_1().child(heading(t("Request"))).child(div().text_sm().text_color(c(pal::MUTED)).child(md(
+            format!("task-prompt-{}", task.task_id),
+            &task.prompt,
+            window,
+            cx,
+        ))));
         if let Some(s) = &task.summary {
-            body = body.child(v_flex().gap_1().child(heading("SUMMARY.md")).child(div().text_sm().child(md(format!("task-summary-{}", task.task_id), s, window, cx))));
+            body = body.child(v_flex().gap_1().child(heading("SUMMARY.md")).child(div().text_sm().child(md(
+                format!("task-summary-{}", task.task_id),
+                s,
+                window,
+                cx,
+            ))));
         }
         if !task.artifacts.is_empty() {
-            let files = task.artifacts.iter().map(|f| div().px_2().py_0p5().rounded(px(5.)).bg(c(pal::SURFACE)).text_xs().font_family(mono.clone()).text_color(c(pal::MUTED)).child(f.clone()));
+            let files = task.artifacts.iter().map(|f| {
+                div().px_2().py_0p5().rounded(px(5.)).bg(c(pal::SURFACE)).text_xs().font_family(mono.clone()).text_color(c(pal::MUTED)).child(f.clone())
+            });
             body = body.child(v_flex().gap_1().child(heading(t("Artifacts"))).child(h_flex().gap_1p5().flex_wrap().children(files)));
         }
         if !task.events.is_empty() {
@@ -806,7 +890,13 @@ impl BotnessApp {
                 let first: String = e.content.lines().take(3).collect::<Vec<_>>().join("\n");
                 v_flex()
                     .gap_0p5()
-                    .child(h_flex().gap_2().text_xs().child(div().text_color(c(pal::TEXT)).child(format!("@{}", e.author_bot))).child(div().text_color(c(pal::FAINT)).child(e.kind.clone())))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().text_color(c(pal::TEXT)).child(format!("@{}", e.author_bot)))
+                            .child(div().text_color(c(pal::FAINT)).child(e.kind.clone())),
+                    )
                     .child(div().text_xs().text_color(c(pal::MUTED)).line_height(relative(1.5)).child(first))
             });
             body = body.child(v_flex().gap_2().child(heading(t("Activity"))).children(rows));
@@ -823,6 +913,8 @@ impl BotnessApp {
     pub(super) fn turn_with(at: Option<i64>, who: Option<impl IntoElement>, body: impl IntoElement, actions: Vec<AnyElement>) -> Div {
         v_flex()
             .group("turn")
+            .w_full()
+            .min_w_0()
             .px(px(LANE_PAD))
             // 発言はやり取りの始まりなので上を空ける（Bot の作業のまとまりは呼ぶ側で詰める）
             .pt_4()
@@ -830,7 +922,9 @@ impl BotnessApp {
             .gap_1()
             .children(who)
             .child(body)
-            .when(at.is_some() || !actions.is_empty(), |d| d.child(h_flex().justify_end().gap_1().items_center().children(actions).children(at.map(|at| hover_time(at, "turn")))))
+            .when(at.is_some() || !actions.is_empty(), |d| {
+                d.child(h_flex().w_full().justify_end().gap_1().items_center().children(actions).children(at.map(|at| hover_time(at, "turn"))))
+            })
     }
 
     /// 1 行に畳んだ行（アイコン・見出しの部品・›）。クリックで key を開閉し、開いていれば body を下に出す。
@@ -865,12 +959,13 @@ impl BotnessApp {
             .children(icon.map(|i| div().w(px(16.)).mr_0p5().flex_none().flex().justify_center().child(i)))
             .children(parts)
             // 開閉の矢印は、行に乗せたときと開いているときだけ出す（全部の行に並ぶとうるさい）
-            .child(
-                div()
-                    .flex_none()
-                    .when(!open, |d| d.opacity(0.).group_hover("fold", |s| s.opacity(1.)))
-                    .child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))),
-            )
+            .child(div().flex_none().when(!open, |d| d.opacity(0.).group_hover("fold", |s| s.opacity(1.))).child(self.chevron(
+                &key,
+                open,
+                IconName::ChevronRight,
+                0.25,
+                c(pal::FAINT),
+            )))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(k.clone(), cx)));
         let row = if pulse {
             row.with_animation(

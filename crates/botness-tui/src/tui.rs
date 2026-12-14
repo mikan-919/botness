@@ -150,6 +150,7 @@ impl App {
             | DaemonToTui::Queue { .. }
             | DaemonToTui::TermOutput { .. }
             | DaemonToTui::TermExit { .. }
+            | DaemonToTui::TermSessions { .. }
             | DaemonToTui::PushKey { .. }
             | DaemonToTui::Activity { .. }
             | DaemonToTui::Checkpoints { .. }
@@ -163,6 +164,12 @@ impl App {
             | DaemonToTui::WorkspaceFiles { .. }
             | DaemonToTui::Workspace { .. }
             | DaemonToTui::RepoDiff { .. }
+            | DaemonToTui::WorkspaceFile { .. }
+            | DaemonToTui::GitActionDone { .. }
+            | DaemonToTui::HostRepos { .. }
+            | DaemonToTui::FanoutStarted { .. }
+            | DaemonToTui::BotFiles { .. }
+            | DaemonToTui::PullRequestReady { .. }
             | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::ItemImages { .. }
             | DaemonToTui::Attached { .. } => {}

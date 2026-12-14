@@ -165,7 +165,6 @@ fn wsl(distro: Option<&str>, script: &str, stdin: Option<&[u8]>) -> Result<Strin
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-
 /// Bot の作業場所を開くもの。見つかった順に Zed、VS Code、どちらも無ければエクスプローラー（T3 Code・Orca の「エディタで開く」）
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -225,7 +224,9 @@ pub fn open_in_editor(editor: Editor, distro: Option<&str>, path: &str) -> Resul
         // vscode-remote の URI はフォルダとして開く（名前に . があってもファイルと見なさない）
         Editor::VsCode => {
             let mut c = Command::new("cmd.exe");
-            c.arg("/c").arg(code_cli().ok_or("VS Code was not found")?).args(["--folder-uri", &format!("vscode-remote://wsl+{distro}{}", path.replace(' ', "%20"))]);
+            c.arg("/c")
+                .arg(code_cli().ok_or("VS Code was not found")?)
+                .args(["--folder-uri", &format!("vscode-remote://wsl+{distro}{}", path.replace(' ', "%20"))]);
             c
         }
         Editor::Explorer => {
@@ -257,17 +258,26 @@ fn fingerprint(parts: &[&[u8]]) -> String {
 #[cfg(windows)]
 fn start(distro: Option<&str>, addr: &str, notice: &dyn Fn(String)) -> Result<(), String> {
     const BIN: &str = "$HOME/.botness/bin";
-    wsl(distro, "true", None).map_err(|_| crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").to_string())?;
-    wsl(distro, "docker info > /dev/null 2>&1", None)
-        .map_err(|_| crate::i18n::t("Docker is not available inside WSL. Install Docker in your WSL distribution (or turn on WSL integration in Docker Desktop), then reopen botness.").to_string())?;
+    wsl(distro, "true", None)
+        .map_err(|_| crate::i18n::t("WSL is not installed. Run `wsl --install` in PowerShell, restart Windows, and open botness again.").to_string())?;
+    wsl(distro, "docker info > /dev/null 2>&1", None).map_err(|_| {
+        crate::i18n::t(
+            "Docker is not available inside WSL. Install Docker in your WSL distribution (or turn on WSL integration in Docker Desktop), then reopen botness.",
+        )
+        .to_string()
+    })?;
     match BUNDLE {
         Some((daemon, runner)) => {
             let fp = fingerprint(&[daemon, runner]);
             if wsl(distro, &format!("cat {BIN}/.bundle 2>/dev/null || true"), None)?.trim() != fp {
                 notice(crate::i18n::t("Installing botnessd into WSL…").into());
                 for (name, bytes) in [("botnessd", daemon), ("botness-runner", runner)] {
-                    wsl(distro, &format!("mkdir -p {BIN} && cat > {BIN}/{name}.tmp && chmod 755 {BIN}/{name}.tmp && mv {BIN}/{name}.tmp {BIN}/{name}"), Some(bytes))
-                        .map_err(|e| crate::i18n::tf("could not install {name} into WSL: {e}", &[("name", &name), ("e", &e)]))?;
+                    wsl(
+                        distro,
+                        &format!("mkdir -p {BIN} && cat > {BIN}/{name}.tmp && chmod 755 {BIN}/{name}.tmp && mv {BIN}/{name}.tmp {BIN}/{name}"),
+                        Some(bytes),
+                    )
+                    .map_err(|e| crate::i18n::tf("could not install {name} into WSL: {e}", &[("name", &name), ("e", &e)]))?;
                 }
                 wsl(distro, &format!("echo {fp} > {BIN}/.bundle"), None)?;
             }
@@ -278,22 +288,27 @@ fn start(distro: Option<&str>, addr: &str, notice: &dyn Fn(String)) -> Result<()
         }
     }
     if wsl(distro, "pgrep -x botnessd > /dev/null", None).is_ok() {
-        return Err(crate::i18n::tf("botnessd is already running in WSL but not listening on {addr}. Add daemon_tcp = \"{addr}\" to ~/.botness/config.toml and restart it.", &[("addr", &addr)]));
+        return Err(crate::i18n::tf(
+            "botnessd is already running in WSL but not listening on {addr}. Add daemon_tcp = \"{addr}\" to ~/.botness/config.toml and restart it.",
+            &[("addr", &addr)],
+        ));
     }
     // daemon_tcp はトップレベルの項目なので、ファイルの先頭に足す
     wsl(
         distro,
-        &format!(r#"c="$HOME/.botness/config.toml"; mkdir -p "$HOME/.botness" && touch "$c" && {{ grep -q '^daemon_tcp' "$c" || {{ printf 'daemon_tcp = "{addr}"\n' | cat - "$c" > "$c.tmp" && mv "$c.tmp" "$c"; }}; }}"#),
+        &format!(
+            r#"c="$HOME/.botness/config.toml"; mkdir -p "$HOME/.botness" && touch "$c" && {{ grep -q '^daemon_tcp' "$c" || {{ printf 'daemon_tcp = "{addr}"\n' | cat - "$c" > "$c.tmp" && mv "$c.tmp" "$c"; }}; }}"#
+        ),
         None,
     )?;
     notice(crate::i18n::t("Starting botnessd in WSL…").into());
-    let child = wsl_cmd(distro, &format!("exec {BIN}/botnessd >> \"$HOME/.botness/botnessd.log\" 2>&1"))
+    // アプリを閉じても Bot コンテナや永続ターミナル（PTY）が消えないよう、Job Object には入れず WSL 側で生かし続ける
+    let _child = wsl_cmd(distro, &format!("exec {BIN}/botnessd >> \"$HOME/.botness/botnessd.log\" 2>&1"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| format!("run wsl.exe: {e}"))?;
-    kill_with_app(&child);
     for _ in 0..60 {
         if tcp_up(addr) {
             return Ok(());
@@ -301,32 +316,6 @@ fn start(distro: Option<&str>, addr: &str, notice: &dyn Fn(String)) -> Result<()
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
     Err(crate::i18n::t("botnessd did not start. See ~/.botness/botnessd.log inside WSL.").into())
-}
-
-/// 子プロセスを、閉じると中のプロセスを止める Job Object に入れる。ハンドルはアプリが終わるまで持ち続ける
-#[cfg(windows)]
-fn kill_with_app(child: &std::process::Child) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::JobObjects::*;
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            log::warn!("CreateJobObjectW failed");
-            return;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        if ok == 0 || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0 {
-            log::warn!("could not tie botnessd to the app; it may keep running after botness closes");
-        }
-        // job は閉じない（閉じた時点で中のプロセスが止まる）
-    }
 }
 
 #[cfg(test)]

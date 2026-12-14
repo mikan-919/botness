@@ -3,7 +3,28 @@
 
 use gpui::{actions, Action, App, KeyBinding};
 
-actions!(botness, [CommandPalette, FindInConversation, OpenEvents, OpenInbox, ToggleTerminal, NewTerminal, ToggleWorkspace, NextBot, PrevBot, NewLine, SwitchModel, CycleMode]);
+actions!(
+    botness,
+    [
+        CommandPalette,
+        FindInConversation,
+        OpenEvents,
+        OpenInbox,
+        ToggleTerminal,
+        NewTerminal,
+        ToggleWorkspace,
+        NextBot,
+        PrevBot,
+        NewLine,
+        SwitchModel,
+        CycleMode,
+        SplitRight,
+        SplitDown,
+        ClosePane,
+        NextPane,
+        PrevPane
+    ]
+);
 
 /// サイドバーの並びで n 番目（0 から）の Bot を開く（Ctrl+1〜9）
 #[derive(Action, Clone, PartialEq)]
@@ -29,6 +50,12 @@ pub fn bind(cx: &mut App) {
         // T3 Code と同じ: モデルの切り替え（M）と承認モード（A）
         KeyBinding::new(&format!("{m}-shift-m"), SwitchModel, ctx),
         KeyBinding::new(&format!("{m}-shift-a"), CycleMode, ctx),
+        // ペイン分割（Zed / エディタ式: 左右分割・上下分割・ペイン移動・ペインを閉じる）
+        KeyBinding::new(&format!("{m}-\\"), SplitRight, ctx),
+        KeyBinding::new(&format!("{m}-shift-\\"), SplitDown, ctx),
+        KeyBinding::new(&format!("{m}-shift-w"), ClosePane, ctx),
+        KeyBinding::new("alt-]", NextPane, ctx),
+        KeyBinding::new("alt-[", PrevPane, ctx),
     ]);
     cx.bind_keys((1..=9).map(|n| KeyBinding::new(&format!("{m}-{n}"), JumpToBot(n - 1), ctx)));
 }
@@ -45,6 +72,18 @@ pub enum Cmd {
     ToggleWorkspace,
     ToggleTerminal,
     NewTerminal,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    NextPane,
+    OpenDiffPane,
+    OpenFilesPane,
+    OpenTerminalPane,
+    ConnectRepo,
+    ParallelRace,
+    NewBot,
+    BotSoul,
+    BotMemory,
     /// 選んでいる Bot の作業場所をエディタで開く
     OpenEditor,
     Find,
@@ -60,7 +99,10 @@ pub enum Cmd {
     Model,
     Mode,
     /// 会話の検索で当たった発言（Bot と seq）を開く
-    Hit { bot: String, seq: u64 },
+    Hit {
+        bot: String,
+        seq: u64,
+    },
 }
 
 /// 打った語をすべて（大文字小文字を区別せず）含む項目だけ残す。空なら全部

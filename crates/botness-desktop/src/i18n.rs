@@ -521,9 +521,26 @@ const JA: &[(&str, &str)] = &[
     ("Rewind the conversation", "会話を戻す"),
     ("Rewind the files too", "ファイルも戻す"),
     ("No checkpoint before this message", "この発言より前のチェックポイントがありません"),
-    // 2 つ目の Bot を並べる表示
+    // ペイン分割・複数 Bot 同時表示
     ("Open side by side", "横に並べて開く"),
     ("Close the side view", "横に並べた欄を閉じる"),
+    ("Split left", "左に分割"),
+    ("Split right", "右に分割"),
+    ("Split up", "上に分割"),
+    ("Split down", "下に分割"),
+    ("Split workspace left", "全体に左分割"),
+    ("Split workspace right", "全体に右分割"),
+    ("Split workspace up", "全体に上分割"),
+    ("Split workspace down", "全体に下分割"),
+    ("Current layout", "現在のレイアウト"),
+    ("Empty pane", "空のペイン"),
+    ("Shown in split view", "分割表示中"),
+    ("Open in this pane", "このペインで開く"),
+    ("Another bot", "別の Bot"),
+    ("Drag to move or swap pane", "ドラッグして移動・入れ替え"),
+    ("Close pane", "このペインを閉じる"),
+    ("Focus next pane", "次のペインに移る"),
+    ("Pick a bot for this pane", "このペインで開く Bot を選ぶ"),
     ("Mark as read", "既読にする"),
     ("Copy the bot id", "Bot の ID を写す"),
     ("Swap", "入れ替える"),
@@ -552,7 +569,11 @@ const JA: &[(&str, &str)] = &[
     ("Stash current draft or pop the latest stashed prompt", "書きかけを退避する（pop で最新を戻す）"),
     ("Ask this bot to hand off structured context to another bot", "ほかの Bot への引き継ぎを書かせる"),
     ("Open or refresh the Changes diff pane", "変更の差分を開く"),
+    ("Browse workspace files and quote line ranges", "ファイルツリーとコードを開き、行範囲を引用する"),
     ("Toggle split view with a second bot", "2 つ目の Bot を並べて表示する"),
+    ("Split right with another bot", "右に分割して別の Bot を開く"),
+    ("Split down with another bot", "下に分割して別の Bot を開く"),
+    ("Close the active split pane", "今の分割ペインを閉じる"),
     ("Toggle the container terminal drawer", "コンテナのターミナルを開閉する"),
     ("Toggle the Workspace panel", "ワークスペース欄を開閉する"),
     ("Cycle the color theme", "テーマを切り替える"),
@@ -562,6 +583,109 @@ const JA: &[(&str, &str)] = &[
     ("Reset focus to /workspace", "作業場所を /workspace に戻す"),
     ("Open daemon & MCP diagnostics", "daemon と MCP の診断を開く"),
     ("Open bot settings", "Bot の設定を開く"),
+    // ADE ツールタイル（Diff & Ship / Files & Code Viewer / Terminal）
+    ("Files", "ファイル"),
+    ("Commit message…", "コミットメッセージ…"),
+    ("Filter files…", "ファイルを絞り込む…"),
+    ("Uncommitted", "未コミット"),
+    ("Commits", "コミット履歴"),
+    ("Commit", "コミット"),
+    ("Commit & Push", "コミットして Push"),
+    ("Working tree is clean.", "未コミットの変更はありません。"),
+    ("{n} commits ahead of {base} (+{a} -{d})", "{base} より {n} コミット先行（+{a} -{d}）"),
+    ("View branch diff", "ブランチ差分を見る"),
+    ("Open file", "ファイルを開く"),
+    ("Discard", "変更を破棄"),
+    ("Confirm discard", "破棄を確定"),
+    ("Quote L{s} in chat", "L{s} を会話に引用"),
+    ("Quote L{s}–L{e} in chat", "L{s}–L{e} を会話に引用"),
+    ("Quote file in chat", "ファイルを会話に引用"),
+    ("Select a file", "ファイルを選択"),
+    ("{n} lines", "{n} 行"),
+    ("Changed", "変更のみ"),
+    ("Binary file", "バイナリファイル"),
+    ("No active terminal", "開いているターミナルはありません"),
+    ("Open chat", "会話ペインを開く"),
+    ("Open Changes pane", "変更（Diff）ペインを開く"),
+    ("Open Files pane", "ファイルペインを開く"),
+    ("Open Terminal pane", "ターミナルペインを開く"),
+    ("Hide terminal", "ターミナルを隠す"),
+    ("Kill terminal", "ターミナルを終了"),
+    ("Terminal ({n} running)", "ターミナル（{n} 件稼働中）"),
+    // ホスト Git リポジトリ隔離連携・並列競走（Fan-out）・インライン編集・ターン別差分
+    ("Connect a host Git repository into an isolated branch", "ホストの Git リポジトリを隔離ブランチとして接続する"),
+    ("Fan out a prompt across multiple bots in parallel", "複数の Bot に同じ依頼を同時投入して並列競走させる"),
+    ("Turns", "ターン差分"),
+    ("Linked to {host} ({base})", "ホスト連携: {host}（{base}）"),
+    ("Fetch to host", "ホストへ回収"),
+    ("Merge into {base}", "{base} へマージ"),
+    ("Preview", "プレビュー"),
+    ("Code", "コード"),
+    ("Current workspace (no new repo clone)", "現在のワークスペースのまま（新規クローンなし）"),
+    (
+        "Clone a host Git repository into an isolated container branch. Host .git stays untouched until you sync or merge back.",
+        "ホストの Git リポジトリをコンテナ専用の隔離ブランチとして複製します。回収・マージするまでホスト側の .git には一切触れません。",
+    ),
+    ("Connect & isolate", "隔離ブランチで接続"),
+    (
+        "Fan out one prompt across multiple bots in parallel, tile them side by side, and merge the best result.",
+        "1 つのプロンプトを複数 Bot の独立環境に同時投入し、画面に並べて比較・マージします。",
+    ),
+    ("Start parallel race", "一斉投入して並べる"),
+    ("Connect repository", "リポジトリを接続"),
+    ("Parallel race", "並列競走（Fan-out）"),
+    ("Filter or enter a host git path…", "リポジトリを絞り込むかホストのパスを入力…"),
+    ("Task branch (blank: botness/<bot>)", "作業ブランチ名（空欄なら botness/<bot>）"),
+    ("Prompt to send to all selected bots…", "選択したすべての Bot に同時送信する依頼…"),
+    ("View diff", "差分を見る"),
+    ("Connect a host repository", "ホストのリポジトリを接続"),
+    ("Fan out prompt across bots", "複数 Bot で並列競走（Fan-out）"),
+    ("Agents", "エージェント"),
+    ("Race", "並列"),
+    ("{running}/{total} active", "{running}/{total} 稼働"),
+    ("Click to cycle theme (right-click to choose)", "クリックでテーマ切替（右クリックで選択）"),
+    // Orca Bots 役割テンプレート・SOUL/MEMORY 編集・T3 Code 1クリック PR
+    ("Hire a new bot from a role template", "役割テンプレートから新しい Bot を採用する"),
+    ("View or edit this bot's SOUL.md role", "この Bot の役割（SOUL.md）を閲覧・編集する"),
+    ("View or edit this bot's MEMORY.md notes", "この Bot の長期記憶（MEMORY.md）を閲覧・編集する"),
+    ("Feature Builder", "実装エンジニア"),
+    ("Implements features end-to-end, runs tests & linters, and commits cleanly.", "仕様把握から実装・テスト・リンタ検証・コミットまで自律完走します。"),
+    ("Code Reviewer (Read-only)", "コードレビュアー（読み取り専用）"),
+    (
+        "Audits diffs, invariants, edge cases, and security in kernel read-only mode.",
+        "カーネル読み取り専用モードで差分・境界条件・セキュリティを厳密に監査します。",
+    ),
+    ("Bug & Test Hunter", "バグ＆テストハンター"),
+    (
+        "Writes failing reproductions, fixes flaky tests, and adds a nightly sweep routine.",
+        "再現テストを先に書いて根本修正します（夜間テストスイープの雛形ルーチン付き）。",
+    ),
+    ("Lead Orchestrator", "統括オーケストレーター"),
+    ("Splits large goals into shared tasks and coordinates worker bots.", "大きな課題を共有タスクに分解し、ワーカー Bot 群へ振り分けて統合します。"),
+    ("Daily Briefing", "日次ブリーフィング"),
+    (
+        "Summarizes repo status & open tasks; includes a morning briefing routine.",
+        "リポジトリ状態と未処理タスクを要約します（朝の定期ブリーフィング雛形付き）。",
+    ),
+    ("Blank Bot", "空の Bot"),
+    ("Empty container bot with no preset SOUL.md or routines.", "SOUL.md や定期ルーチンの初期設定を持たない標準コンテナです。"),
+    ("Pushing branch & preparing pull request…", "ブランチを push して Pull Request を準備しています…"),
+    ("Create PR", "PR を作成"),
+    ("Hire a new bot", "新しい Bot を採用"),
+    (
+        "Pick a specialist role template (pre-configured SOUL.md & starter routines) or start blank.",
+        "専門ロールのテンプレート（SOUL.md と定期ルーチン雛形入り）を選ぶか、空の Bot から始めます。",
+    ),
+    ("SOUL & Memory", "SOUL・記憶"),
+    ("Config (bot.toml)", "設定 (bot.toml)"),
+    ("SOUL.md (Role)", "SOUL.md（役割）"),
+    ("MEMORY.md (Memory)", "MEMORY.md（記憶）"),
+    ("AGENTS.md (Rules)", "AGENTS.md（規約）"),
+    (
+        "~/.botness/bots/{bot}/{file}. Changes take effect on the bot's next turn.",
+        "~/.botness/bots/{bot}/{file}。保存すると次のターンからシステムプロンプトに反映されます。",
+    ),
+    ("(Empty — click Edit to write {file})", "（空です —「編集」を押して {file} を記述できます）"),
 ];
 
 #[cfg(test)]
@@ -608,11 +732,13 @@ mod tests {
     fn every_string_has_a_japanese_translation_with_the_same_holes() {
         let srcs = [
             include_str!("app.rs"),
+            include_str!("app/ade.rs"),
             include_str!("app/environments.rs"),
             include_str!("app/helpers.rs"),
             include_str!("app/overlays.rs"),
             include_str!("app/pages.rs"),
             include_str!("app/slash.rs"),
+            include_str!("app/split.rs"),
             include_str!("app/timeline.rs"),
             include_str!("app/workspace.rs"),
             include_str!("model.rs"),
@@ -622,10 +748,13 @@ mod tests {
         ];
         assert!(table().contains_key("Auto (system)"));
         // 設定のフォームの見出し・項目名・説明は表から引く（ソースには t("…") の形で書いていない）
-        let form = crate::settings::SECTIONS.iter().flat_map(|(title, fs)| std::iter::once(title.to_string()).chain(fs.iter().flat_map(|f| [f.label.to_string(), f.hint.to_string()])));
+        let form = crate::settings::SECTIONS
+            .iter()
+            .flat_map(|(title, fs)| std::iter::once(title.to_string()).chain(fs.iter().flat_map(|f| [f.label.to_string(), f.hint.to_string()])));
         // スラッシュコマンドの説明も、描くときに t() で引く
         let slash = crate::app::slash::COMMANDS.iter().map(|c| c.desc.to_string());
-        let missing: Vec<String> = srcs.iter().flat_map(|s| keys(s)).chain(form).chain(slash).filter(|k| !k.is_empty() && !table().contains_key(k.as_str())).collect();
+        let missing: Vec<String> =
+            srcs.iter().flat_map(|s| keys(s)).chain(form).chain(slash).filter(|k| !k.is_empty() && !table().contains_key(k.as_str())).collect();
         assert!(missing.is_empty(), "no Japanese for:\n{}", missing.join("\n"));
         for (en, ja) in JA {
             assert_eq!(holes(en), holes(ja), "placeholders differ: {en}");

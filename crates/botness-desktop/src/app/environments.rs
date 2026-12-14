@@ -61,11 +61,13 @@ impl BotnessApp {
         self.older_req.clear();
         self.older_end.clear();
         self.ws = None;
+        self.ws_by_bot.clear();
         self.diff_pane = None;
         self.terms.clear();
         self.term_tab.clear();
         self.term_shown.clear();
-        self.split_bot = None;
+        self.term_synced_on_connect = false;
+        self.reset_splits();
         self.review = None;
         self.settings = None;
         self.action = None;
@@ -206,14 +208,22 @@ impl BotnessApp {
                 .py_2p5()
                 .gap_3()
                 .items_center()
-                .child(v_flex().flex_1().min_w_0().gap_0p5().child(div().text_sm().child(label)).child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(place)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(div().text_sm().child(label))
+                        .child(div().text_xs().text_color(c(pal::FAINT)).truncate().child(place)),
+                )
                 .when(on, |d| {
                     let (s, col) = status();
                     d.child(div().max_w(px(320.)).truncate().text_xs().text_color(c(col)).child(s))
                 })
         };
         // 環境変数 BOTNESS_DAEMON でつないでいる間は、その接続先を先頭に出す
-        let from_var = self.env_active.is_none().then(|| line("BOTNESS_DAEMON".into(), std::env::var("BOTNESS_DAEMON").unwrap_or_default(), true).into_any_element());
+        let from_var =
+            self.env_active.is_none().then(|| line("BOTNESS_DAEMON".into(), std::env::var("BOTNESS_DAEMON").unwrap_or_default(), true).into_any_element());
         let first_border = from_var.is_some();
         let rows = self.envs.iter().enumerate().map(|(ix, e)| {
             let on = self.env_active.as_deref() == Some(e.id.as_str());
@@ -232,11 +242,13 @@ impl BotnessApp {
                             cx.stop_propagation();
                             cx.notify();
                         })))
-                        .child(button(("env-remove-cancel", ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_env_remove = None;
-                            cx.stop_propagation();
-                            cx.notify();
-                        })))
+                        .child(button(("env-remove-cancel", ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.confirm_env_remove = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            },
+                        )))
                     } else {
                         d.child(button(("env-remove", ix), t("Delete"), Kind::Quiet).on_click(cx.listener(move |this, _, _, cx| {
                             this.confirm_env_remove = Some(del.clone());
@@ -255,12 +267,14 @@ impl BotnessApp {
         // WSL のディストリビューションは押すだけで足す（つないでいる環境のものは選んだ見た目にする）
         let active = self.env_active.as_ref().and_then(|id| self.envs.iter().find(|e| &e.id == id));
         let wsl = (!self.wsl_distros.is_empty()).then(|| {
-            h_flex().gap_6().items_center().child(div().w(px(140.)).flex_none().text_sm().child("WSL")).child(segmented(self.wsl_distros.iter().enumerate().map(|(ix, d)| {
-                let on = active.is_some_and(|e| Self::covers(e, d));
-                let label = if self.wsl_adding.as_deref() == Some(d.name.as_str()) { format!("{}…", d.name) } else { d.name.clone() };
-                let d = d.clone();
-                segment(("wsl", ix), on).child(label).on_click(cx.listener(move |this, _, _, cx| this.add_wsl(d.clone(), cx))).into_any_element()
-            })))
+            h_flex().gap_6().items_center().child(div().w(px(140.)).flex_none().text_sm().child("WSL")).child(segmented(
+                self.wsl_distros.iter().enumerate().map(|(ix, d)| {
+                    let on = active.is_some_and(|e| Self::covers(e, d));
+                    let label = if self.wsl_adding.as_deref() == Some(d.name.as_str()) { format!("{}…", d.name) } else { d.name.clone() };
+                    let d = d.clone();
+                    segment(("wsl", ix), on).child(label).on_click(cx.listener(move |this, _, _, cx| this.add_wsl(d.clone(), cx))).into_any_element()
+                }),
+            ))
         });
         v_flex()
             .px_8()

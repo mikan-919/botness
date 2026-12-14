@@ -65,7 +65,13 @@ fn ids_from_env() -> (Ids, u32, u32) {
     // ベンチマーク用の使い捨てコンテナ（BOTNESS_EXEC_ROOT=1）では、タスクが root を前提にするので root で実行する
     let root = std::env::var("BOTNESS_EXEC_ROOT").as_deref() == Ok("1");
     let compat = std::env::var("BOTNESS_COMPAT_UID").as_deref() == Ok("1");
-    let exec_uid = if root || compat { 0 } else if host_uid == 10002 { 10003 } else { 10002 };
+    let exec_uid = if root || compat {
+        0
+    } else if host_uid == 10002 {
+        10003
+    } else {
+        10002
+    };
     (Ids { host_gid: if root || compat { 0 } else { host_gid }, exec_uid, compat }, host_uid, host_gid)
 }
 
@@ -84,6 +90,31 @@ fn main() {
         let e = bot_command(cmd, Some(cwd), read_only, vec![], ids).exec();
         eprintln!("botness-runner: exec: {e}");
         std::process::exit(127);
+    }
+    if args.get(1).map(String::as_str) == Some("tcp-proxy") {
+        let Some(addr) = args.get(2) else {
+            eprintln!("usage: botness-runner tcp-proxy <host:port>");
+            std::process::exit(2);
+        };
+        let mut sock = match std::net::TcpStream::connect(addr) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("botness-runner: tcp-proxy {addr}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let _ = sock.set_nodelay(true);
+        let Ok(mut sock_r) = sock.try_clone() else { std::process::exit(1) };
+        let t = std::thread::spawn(move || {
+            let mut out = std::io::stdout().lock();
+            let _ = std::io::copy(&mut sock_r, &mut out);
+            let _ = out.flush();
+        });
+        let mut inp = std::io::stdin().lock();
+        let _ = std::io::copy(&mut inp, &mut sock);
+        let _ = sock.shutdown(std::net::Shutdown::Write);
+        let _ = t.join();
+        return;
     }
     let (ids, host_uid, host_gid) = ids_from_env();
     let (exec_uid, compat) = (ids.exec_uid, ids.compat);
@@ -336,7 +367,17 @@ fn bot_command(cmd: &str, cwd: Option<&str>, read_only: bool, env: Vec<(String, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn exec(id: u64, cmd: String, cwd: Option<String>, timeout_ms: u64, read_only: bool, env: Vec<(String, String)>, w: Writer, state: Arc<Mutex<State>>, ids: Ids) {
+fn exec(
+    id: u64,
+    cmd: String,
+    cwd: Option<String>,
+    timeout_ms: u64,
+    read_only: bool,
+    env: Vec<(String, String)>,
+    w: Writer,
+    state: Arc<Mutex<State>>,
+    ids: Ids,
+) {
     let mut c = bot_command(&cmd, cwd.as_deref(), read_only, env, ids);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match c.spawn() {

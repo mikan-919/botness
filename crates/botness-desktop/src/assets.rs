@@ -37,6 +37,10 @@ own_icons! {
     Paperclip = "paperclip.svg",
     Code = "code-xml.svg",
     FolderOpen = "folder-open.svg",
+    Columns2 = "columns-2.svg",
+    Rows2 = "rows-2.svg",
+    GripVertical = "grip-vertical.svg",
+    Trash = "trash-2.svg",
 }
 
 pub struct Assets;

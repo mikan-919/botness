@@ -55,7 +55,9 @@ pub enum ErrorCode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostToRunner {
-    Ping { id: u64 },
+    Ping {
+        id: u64,
+    },
     ExecStart {
         id: u64,
         cmd: String,
@@ -69,11 +71,30 @@ pub enum HostToRunner {
         #[serde(default)]
         root: bool,
     },
-    ExecCancel { id: u64 },
-    ExecFetch { id: u64 },
-    FsRead { id: u64, path: String, offset: Option<usize>, limit: Option<usize> },
-    FsEdit { id: u64, path: String, edits: Vec<AnchorEdit>, expected_sha256: Option<String> },
-    FsWrite { id: u64, path: String, content: String, expected_sha256: Option<String> },
+    ExecCancel {
+        id: u64,
+    },
+    ExecFetch {
+        id: u64,
+    },
+    FsRead {
+        id: u64,
+        path: String,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
+    FsEdit {
+        id: u64,
+        path: String,
+        edits: Vec<AnchorEdit>,
+        expected_sha256: Option<String>,
+    },
+    FsWrite {
+        id: u64,
+        path: String,
+        content: String,
+        expected_sha256: Option<String>,
+    },
 }
 
 /// コンテナ (botness-runner) → ホスト (botnessd)
@@ -151,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -325,6 +346,15 @@ pub struct SharedTaskSummary {
     pub scope: String,
 }
 
+/// リポジトリの直近コミット 1 件（コミット単位・ブランチ累積差分表示用）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitSummary {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub rel_time: String,
+}
+
 /// ワークスペースの中の git リポジトリ 1 つの状態
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RepoStatus {
@@ -340,6 +370,41 @@ pub struct RepoStatus {
     pub ahead_behind: Option<(u32, u32)>,
     /// コミットしていない変更
     pub files: Vec<FileChange>,
+    /// ブランチ累積差分の基準となる既定ブランチ／上流（例: "main"、"origin/main"）
+    #[serde(default)]
+    pub default_base: Option<String>,
+    /// `default_base` より何コミット進んでいるか
+    #[serde(default)]
+    pub base_ahead: u32,
+    /// `default_base` から現在（未コミット変更を含む）までの累積追加・削除行数
+    #[serde(default)]
+    pub branch_added: u64,
+    #[serde(default)]
+    pub branch_removed: u64,
+    /// 直近のコミット履歴（新しい順）
+    #[serde(default)]
+    pub recent_commits: Vec<CommitSummary>,
+    /// ホスト側の連携元 Git リポジトリパス（`ImportHostRepo` で隔離クローンされた場合）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_repo: Option<String>,
+    /// ホスト側リポジトリの連携基準ブランチ（例: "main"）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_base: Option<String>,
+}
+
+/// ホスト側で自動検出された既存 Git リポジトリの概要
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostRepoSummary {
+    pub path: String,
+    pub name: String,
+    pub branch: String,
+}
+
+/// Bot コンテナ内で待ち受けが検出され、ホスト localhost に自動転送された TCP ポート
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForwardedPort {
+    pub container_port: u16,
+    pub host_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -440,96 +505,306 @@ pub struct TaskEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TuiToDaemon {
-    Subscribe { bot_id: Option<String> },
-    GetBotTimeline { bot_id: String, before_seq: Option<u64>, limit: usize, include_superseded: bool },
-    SendPrompt { bot_id: String, request_id: String, content: String },
-    PostGroupMessage { request_id: String, content: String },
-    ResolveItem { item_id: String, decision: ItemDecision },
-    CancelBot { bot_id: String },
-    StartBot { bot_id: String },
-    StopBot { bot_id: String },
-    ReloadBot { bot_id: String },
+    Subscribe {
+        bot_id: Option<String>,
+    },
+    GetBotTimeline {
+        bot_id: String,
+        before_seq: Option<u64>,
+        limit: usize,
+        include_superseded: bool,
+    },
+    SendPrompt {
+        bot_id: String,
+        request_id: String,
+        content: String,
+    },
+    PostGroupMessage {
+        request_id: String,
+        content: String,
+    },
+    ResolveItem {
+        item_id: String,
+        decision: ItemDecision,
+    },
+    CancelBot {
+        bot_id: String,
+    },
+    StartBot {
+        bot_id: String,
+    },
+    StopBot {
+        bot_id: String,
+    },
+    ReloadBot {
+        bot_id: String,
+    },
     /// bot.toml の中身を BotConfig で返す
-    GetBotConfig { bot_id: String },
+    GetBotConfig {
+        bot_id: String,
+    },
     /// bot.toml を書き換えて読み直す。読み直せない内容なら元に戻して Error、成功なら BotConfig を返す
-    SaveBotConfig { bot_id: String, toml: String },
+    SaveBotConfig {
+        bot_id: String,
+        toml: String,
+    },
     /// Bot の秘密の値（secrets.env）の名前を Secrets で返す。値は返さない
-    ListSecrets { bot_id: String },
+    ListSecrets {
+        bot_id: String,
+    },
     /// 人から Bot に秘密の値を渡す。secrets.env に入れ（同じ名前は置き換える）、Secrets を返す。
     /// Bot は次の bash から環境変数として使える（ACP の Bot は次の wake でエージェントを起動し直して受け取る）
-    SetSecret { bot_id: String, name: String, value: String },
+    SetSecret {
+        bot_id: String,
+        name: String,
+        value: String,
+    },
     /// config.toml の中身を GlobalConfig で返す
     GetGlobalConfig,
     /// config.toml を書き換えて全 Bot を読み直す。どれかの Bot が読めない内容なら元に戻して Error、成功なら GlobalConfig を返す
-    SaveGlobalConfig { toml: String },
-    /// bots/<bot_id>/bot.toml を作って登録する（起動はしない）。成功したら BotConfig を返す
-    CreateBot { bot_id: String },
+    SaveGlobalConfig {
+        toml: String,
+    },
+    /// bots/<bot_id>/bot.toml（および任意の役割テンプレートの SOUL.md / routines）を作って登録する。成功したら BotConfig を返す
+    CreateBot {
+        bot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<String>,
+    },
+    /// Bot の SOUL.md / MEMORY.md / AGENTS.md を BotFiles で返す
+    GetBotFiles {
+        bot_id: String,
+    },
+    /// Bot の SOUL.md / MEMORY.md / AGENTS.md を保存して BotFiles を返す
+    SaveBotFile {
+        bot_id: String,
+        file: String,
+        content: String,
+    },
     /// Bot を止めてコンテナと DB の行を消し、bots/<id> と workspaces/<id> を trash/ に移す
-    DeleteBot { bot_id: String },
+    DeleteBot {
+        bot_id: String,
+    },
     /// workspaces/<bot_id>/ 以下のファイル一覧を WorkspaceFiles で返す（@ の候補用）
-    ListWorkspaceFiles { bot_id: String },
+    ListWorkspaceFiles {
+        bot_id: String,
+    },
     /// 手元のファイルを workspaces/<bot_id>/.attachments/ に置き、Attached で置いた場所を返す
-    AttachFile { bot_id: String, request_id: String, name: String, data_base64: String },
+    AttachFile {
+        bot_id: String,
+        request_id: String,
+        name: String,
+        data_base64: String,
+    },
     /// 共有タスク 1 つの中身を SharedTaskDetail で返す
-    GetSharedTask { task_id: String },
+    GetSharedTask {
+        task_id: String,
+    },
     /// 判断待ちの項目に添える画像を ItemImages で返す。人の承認の段は前の段（たどれるだけ上流）の、
     /// 成果物はその仕事のタスクの、受け渡し場所（/artifacts/<task_id>/）にある画像。成果物に Bot が添えた画像（submit_deliverable の images）も
-    GetItemImages { item_id: String },
+    GetItemImages {
+        item_id: String,
+    },
     /// 会話の記録 seq の本文で `@パス` と示した画像（人が添付したスクリーンショットなど）を MessageImages で返す
-    GetMessageImages { bot_id: String, seq: u64 },
+    GetMessageImages {
+        bot_id: String,
+        seq: u64,
+    },
     /// 失敗した shared task を未着手に戻し、最初からやり直させる（失敗の知らせが開いていれば、それも閉じる）
-    RetrySharedTask { task_id: String },
+    RetrySharedTask {
+        task_id: String,
+    },
     /// ワークスペースの git の状態と受け渡し場所を Workspace で返す
-    GetWorkspace { bot_id: String },
+    GetWorkspace {
+        bot_id: String,
+    },
     /// 人が使う端末を Bot のコンテナで開く（作業場所で bash）。term_id は画面が決める。出力は TermOutput、終われば TermExit
-    TermOpen { bot_id: String, term_id: String, cols: u16, rows: u16 },
+    TermOpen {
+        bot_id: String,
+        term_id: String,
+        cols: u16,
+        rows: u16,
+    },
     /// 端末へのキー入力（base64）
-    TermInput { term_id: String, data: String },
-    TermResize { term_id: String, cols: u16, rows: u16 },
-    TermClose { term_id: String },
+    TermInput {
+        term_id: String,
+        data: String,
+    },
+    TermResize {
+        term_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TermClose {
+        term_id: String,
+    },
     /// Bot がまだ読んでいない送信待ちのメッセージを Queue で返す
-    GetQueue { bot_id: String },
+    GetQueue {
+        bot_id: String,
+    },
     /// 送信待ちのメッセージを取り消す（Bot がもう読んでいれば何もしない）。結果は Queue で返す
-    RemoveQueued { bot_id: String, msg_id: i64 },
+    RemoveQueued {
+        bot_id: String,
+        msg_id: i64,
+    },
     /// 全 Bot の会話（人と Bot の発言。botness の注記は除く）から、語をすべて含むものを新しい順に limit 件、Found で返す
-    SearchConversations { request_id: String, query: String, limit: usize },
+    SearchConversations {
+        request_id: String,
+        query: String,
+        limit: usize,
+    },
     /// /focuson と /focusoff。path は /workspace からの場所。None で /workspace に戻す（Bot は focus_on / focus_off ツールで変える）
-    SetFocus { bot_id: String, path: Option<String> },
-    /// ワークスペースの中のリポジトリ（相対パス）のコミットしていない変更を RepoDiff で返す
-    GetRepoDiff { bot_id: String, repo: String },
+    SetFocus {
+        bot_id: String,
+        path: Option<String>,
+    },
+    /// ワークスペースの中のリポジトリ（相対パス）の変更を RepoDiff で返す。
+    /// scope: None / Some("working") = 未コミット変更、Some("base:<ref>") = 基準ブランチからの累積差分、Some("commit:<sha>") = 単一コミット差分
+    GetRepoDiff {
+        bot_id: String,
+        repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+    },
+    /// ワークスペース（focus 配下）のテキストファイルを読んで WorkspaceFile で返す（ADE のファイル閲覧ペイン用）
+    ReadWorkspaceFile {
+        bot_id: String,
+        request_id: String,
+        path: String,
+    },
+    /// 指定した 1 ファイルの未コミット変更を破棄する（未追跡ファイルは削除）
+    GitDiscardFile {
+        bot_id: String,
+        repo: String,
+        path: String,
+    },
+    /// ワークスペース（focus 配下）のテキストファイルを保存する（ADE のインライン編集用）
+    WriteWorkspaceFile {
+        bot_id: String,
+        path: String,
+        content: String,
+    },
+    /// ホストマシン上の既存 Git リポジトリ（`~/ghq` など）を検索して HostRepos で返す
+    ListHostRepos,
+    /// ホスト上の既存 Git リポジトリを Bot のワークスペースへ隔離クローンし、専用タスクブランチを切って focus を合わせる
+    ImportHostRepo {
+        bot_id: String,
+        host_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dest_name: Option<String>,
+    },
+    /// Bot の隔離リポジトリの成果をホスト側の連携元リポジトリへ回収（または基準ブランチへマージ）する
+    SyncToHostRepo {
+        bot_id: String,
+        repo: String,
+        merge_into_base: bool,
+    },
+    /// 同一プロンプトを複数 Bot に一斉投入して並列競走させる（`host_repo` 指定時は各 Bot に独立ブランチの隔離クローンを自動作成）
+    FanoutPrompt {
+        bots: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_repo: Option<String>,
+        prompt: String,
+    },
+    /// リポジトリの変更をすべてステージしてコミット（`push: true` なら続けて push）する
+    GitCommit {
+        bot_id: String,
+        repo: String,
+        message: String,
+        push: bool,
+    },
+    /// 未コミット変更があればコミットした上で連携元ホストまたは origin へ push し、GitHub PR を作成（または PR 作成 URL を生成）する
+    CreatePullRequest {
+        bot_id: String,
+        repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default)]
+        draft: bool,
+    },
     /// リレー経由のペアリングのリンクを PairLink で返す（1 回限り、PAIR_LINK_TTL_SECS で期限切れ）
     CreatePairLink,
     /// ペアリング済みの端末を Devices で返す
     ListDevices,
     /// 端末の登録を消す。今つながっている接続は、切れるまで残る
-    RemoveDevice { public_key: String },
+    RemoveDevice {
+        public_key: String,
+    },
     /// 初回の設定。provider（anthropic / openai / gemini / custom）を config.toml の [providers.*] と [defaults] に、
     /// API キーを .env に書き、最初の Bot を作って起動する。name は画面に出す名前（空なら bot_id）。成功したら Snapshot を返す
-    Setup { provider: String, base_url: Option<String>, model_id: String, api_key: String, bot_id: String, name: String },
+    Setup {
+        provider: String,
+        base_url: Option<String>,
+        model_id: String,
+        api_key: String,
+        bot_id: String,
+        name: String,
+    },
     /// プロバイダのモデル一覧 API を呼び、Models で返す（provider は Setup と同じ）。request_id は Models にそのまま返す
-    ListModels { request_id: String, provider: String, base_url: Option<String>, api_key: String },
+    ListModels {
+        request_id: String,
+        provider: String,
+        base_url: Option<String>,
+        api_key: String,
+    },
     /// bot_id が使っているプロバイダ（設定済みのキー）のモデル一覧を Models で返す（モデルの切り替え用）
-    ListBotModels { request_id: String, bot_id: String },
+    ListBotModels {
+        request_id: String,
+        bot_id: String,
+    },
     /// 直近 days 日（今日を含む）の LLM の使用量を Usage で返す。日の区切りは tz_offset_min（UTC からの分）で決める
-    GetUsage { days: u32, tz_offset_min: i32 },
+    GetUsage {
+        days: u32,
+        tz_offset_min: i32,
+    },
     /// Web Push の applicationServerKey（VAPID の公開鍵）を PushKey で返す
     GetPushKey,
     /// この端末（リレー経由でペアリングしたもの）の Web Push の購読を登録する。新しい判断待ちが出ると知らせる
-    SubscribePush { endpoint: String, p256dh: String, auth: String },
+    SubscribePush {
+        endpoint: String,
+        p256dh: String,
+        auth: String,
+    },
     /// 全 Bot の出来事を新しい順に limit 件、Activity で返す
-    GetActivity { limit: u32 },
+    GetActivity {
+        limit: u32,
+    },
     /// bot_id の会話だけを見られるゲスト用のペアリングのリンクを PairLink で返す。ゲストが送るメッセージは持ち主の承認を待つ
-    CreateGuestLink { bot_id: String },
+    CreateGuestLink {
+        bot_id: String,
+    },
     /// bot.toml の model_id（と任意の model_provider）だけを安全に書き換えてリロードする
-    SetBotModel { bot_id: String, provider: Option<String>, model_id: String },
+    SetBotModel {
+        bot_id: String,
+        provider: Option<String>,
+        model_id: String,
+    },
     /// Bot の実行権限モード（"ask" | "auto" | "plan"）を切り替える（[policy] の範囲内）
-    SetPermissionMode { bot_id: String, mode: String },
+    SetPermissionMode {
+        bot_id: String,
+        mode: String,
+    },
     /// 現在のタイムライン位置と git 作業ツリーのスナップショットを保存する
-    CreateCheckpoint { bot_id: String, label: Option<String> },
+    CreateCheckpoint {
+        bot_id: String,
+        label: Option<String>,
+    },
     /// Bot のチェックポイント一覧を Checkpoints で返す
-    ListCheckpoints { bot_id: String },
+    ListCheckpoints {
+        bot_id: String,
+    },
     /// チェックポイントまでタイムライン（および任意でファイル）を巻き戻す
-    RewindCheckpoint { bot_id: String, checkpoint_id: String, restore_files: bool },
+    RewindCheckpoint {
+        bot_id: String,
+        checkpoint_id: String,
+        restore_files: bool,
+    },
     /// daemon・各 Bot・MCP サーバーの稼働と診断情報を Health で返す
     GetHealth,
 }
@@ -564,15 +839,53 @@ pub enum ItemDecision {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonToTui {
-    Snapshot { bots: Vec<BotSummary>, open_items: Vec<BotItemSummary>, shared_tasks: Vec<SharedTaskSummary> },
-    BotTimeline { bot_id: String, entries: Vec<TimelineEntry> },
-    BotStatusChanged { bot_id: String, status: BotStatus },
-    StreamDelta { bot_id: String, kind: DeltaKind, chunk: String },
-    ItemCreated { item: BotItemSummary },
-    ItemResolved { item_id: String, status: String },
-    ContextSuperseded { bot_id: String, target_seq: u64, by_seq: u64, reason: String },
-    SharedContextAppended { entry_id: u64, author_bot: String, kind: String, content: String },
-    BotConfig { bot_id: String, toml: String },
+    Snapshot {
+        bots: Vec<BotSummary>,
+        open_items: Vec<BotItemSummary>,
+        shared_tasks: Vec<SharedTaskSummary>,
+    },
+    BotTimeline {
+        bot_id: String,
+        entries: Vec<TimelineEntry>,
+    },
+    BotStatusChanged {
+        bot_id: String,
+        status: BotStatus,
+    },
+    StreamDelta {
+        bot_id: String,
+        kind: DeltaKind,
+        chunk: String,
+    },
+    ItemCreated {
+        item: BotItemSummary,
+    },
+    ItemResolved {
+        item_id: String,
+        status: String,
+    },
+    ContextSuperseded {
+        bot_id: String,
+        target_seq: u64,
+        by_seq: u64,
+        reason: String,
+    },
+    SharedContextAppended {
+        entry_id: u64,
+        author_bot: String,
+        kind: String,
+        content: String,
+    },
+    BotConfig {
+        bot_id: String,
+        toml: String,
+    },
+    BotFiles {
+        bot_id: String,
+        soul: String,
+        memory: String,
+        agents: String,
+    },
     /// ListSecrets / SetSecret の結果。名前だけで、値は含めない。saved は SetSecret で保存した名前
     Secrets {
         bot_id: String,
@@ -580,10 +893,19 @@ pub enum DaemonToTui {
         #[serde(default)]
         saved: Option<String>,
     },
-    GlobalConfig { toml: String },
+    GlobalConfig {
+        toml: String,
+    },
     /// ワークスペースからの相対パス
-    WorkspaceFiles { bot_id: String, paths: Vec<String> },
-    Attached { bot_id: String, request_id: String, path: String },
+    WorkspaceFiles {
+        bot_id: String,
+        paths: Vec<String>,
+    },
+    Attached {
+        bot_id: String,
+        request_id: String,
+        path: String,
+    },
     /// host_root は focus のホスト側の場所
     Workspace {
         bot_id: String,
@@ -603,13 +925,58 @@ pub enum DaemonToTui {
         /// 最近のチェックポイント（新しい順）
         #[serde(default)]
         checkpoints: Vec<CheckpointSummary>,
+        /// コンテナ内で待ち受け中の自動転送ポート
+        #[serde(default)]
+        ports: Vec<ForwardedPort>,
     },
-    RepoDiff { bot_id: String, repo: String, diff: String },
-    SharedTaskDetail { detail: SharedTaskDetail },
+    HostRepos {
+        repos: Vec<HostRepoSummary>,
+    },
+    FanoutStarted {
+        bots: Vec<String>,
+        summary: String,
+    },
+    RepoDiff {
+        bot_id: String,
+        repo: String,
+        #[serde(default)]
+        scope: String,
+        diff: String,
+    },
+    WorkspaceFile {
+        bot_id: String,
+        request_id: String,
+        path: String,
+        content: String,
+        total_lines: usize,
+        binary: bool,
+    },
+    GitActionDone {
+        bot_id: String,
+        repo: String,
+        summary: String,
+    },
+    PullRequestReady {
+        bot_id: String,
+        repo: String,
+        url: String,
+        created_via_cli: bool,
+        summary: String,
+    },
+    SharedTaskDetail {
+        detail: SharedTaskDetail,
+    },
     /// GetItemImages の結果
-    ItemImages { item_id: String, images: Vec<ItemImage> },
+    ItemImages {
+        item_id: String,
+        images: Vec<ItemImage>,
+    },
     /// GetMessageImages の結果（caption はファイル名）
-    MessageImages { bot_id: String, seq: u64, images: Vec<ItemImage> },
+    MessageImages {
+        bot_id: String,
+        seq: u64,
+        images: Vec<ItemImage>,
+    },
     /// Subscribe への応答で Snapshot の後に送る。daemon の動いているマシンの名前とバージョン
     DaemonInfo {
         host_name: String,
@@ -618,32 +985,91 @@ pub enum DaemonToTui {
         #[serde(default)]
         protocol_version: u32,
     },
-    PairLink { url: String },
-    Devices { devices: Vec<Device> },
+    PairLink {
+        url: String,
+    },
+    Devices {
+        devices: Vec<Device>,
+    },
     /// 新しい端末のペアリングが済んだ（全購読者向け）
-    DevicePaired { device: Device },
+    DevicePaired {
+        device: Device,
+    },
     /// ListModels の結果。取れなければ error に理由
-    Models { request_id: String, models: Vec<String>, error: Option<String> },
-    /// 端末の出力（base64）。開いた接続にだけ送る
-    TermOutput { term_id: String, data: String },
-    TermExit { term_id: String },
+    Models {
+        request_id: String,
+        models: Vec<String>,
+        error: Option<String>,
+    },
+    /// 端末の出力（base64）
+    TermOutput {
+        term_id: String,
+        data: String,
+    },
+    TermExit {
+        term_id: String,
+    },
+    /// daemon 側で生存している全永続ターミナル一覧（接続時および明示的な削除時に同期）
+    TermSessions {
+        terms: Vec<TermSummary>,
+    },
     /// 送信待ち（Bot が次に読む）のメッセージ。古い順
-    Queue { bot_id: String, messages: Vec<QueuedMessage> },
-    Error { code: String, message: String },
+    Queue {
+        bot_id: String,
+        messages: Vec<QueuedMessage>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
     /// GetUsage の結果。日 × Bot × モデルごとの合計（新しい日から）
-    Usage { rows: Vec<UsageRow> },
+    Usage {
+        rows: Vec<UsageRow>,
+    },
     /// GetPushKey の結果（非圧縮の P-256 公開鍵、base64url）
-    PushKey { public_key: String },
+    PushKey {
+        public_key: String,
+    },
     /// GetActivity の結果
-    Activity { events: Vec<ActivityEvent> },
+    Activity {
+        events: Vec<ActivityEvent>,
+    },
     /// ListCheckpoints / CreateCheckpoint の結果
-    Checkpoints { bot_id: String, checkpoints: Vec<CheckpointSummary> },
+    Checkpoints {
+        bot_id: String,
+        checkpoints: Vec<CheckpointSummary>,
+    },
     /// RewindCheckpoint の結果
-    Rewound { bot_id: String, checkpoint_id: String, entry_seq: u64, files_restored: bool },
+    Rewound {
+        bot_id: String,
+        checkpoint_id: String,
+        entry_seq: u64,
+        files_restored: bool,
+    },
     /// SearchConversations の結果
-    Found { request_id: String, hits: Vec<SearchHit> },
+    Found {
+        request_id: String,
+        hits: Vec<SearchHit>,
+    },
     /// GetHealth の結果
-    Health { version: String, protocol_version: u32, uptime_secs: u64, bots: Vec<BotHealth> },
+    Health {
+        version: String,
+        protocol_version: u32,
+        uptime_secs: u64,
+        bots: Vec<BotHealth>,
+    },
+}
+
+/// daemon 上で保持されている永続ターミナルセッションの概要とスクロールバック復元データ
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TermSummary {
+    pub term_id: String,
+    pub bot_id: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub exited: bool,
+    /// 直近の PTY 出力バイト列（base64）
+    pub buffer: String,
 }
 
 /// 全 Bot の出来事の 1 件
@@ -691,10 +1117,14 @@ impl DaemonToTui {
             | DaemonToTui::StreamDelta { bot_id, .. }
             | DaemonToTui::ContextSuperseded { bot_id, .. }
             | DaemonToTui::BotConfig { bot_id, .. }
+            | DaemonToTui::BotFiles { bot_id, .. }
             | DaemonToTui::Secrets { bot_id, .. }
             | DaemonToTui::WorkspaceFiles { bot_id, .. }
             | DaemonToTui::Workspace { bot_id, .. }
             | DaemonToTui::RepoDiff { bot_id, .. }
+            | DaemonToTui::WorkspaceFile { bot_id, .. }
+            | DaemonToTui::GitActionDone { bot_id, .. }
+            | DaemonToTui::PullRequestReady { bot_id, .. }
             | DaemonToTui::Attached { bot_id, .. }
             | DaemonToTui::Queue { bot_id, .. }
             | DaemonToTui::Checkpoints { bot_id, .. }

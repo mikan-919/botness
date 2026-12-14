@@ -1,42 +1,45 @@
 //! メイン画面。左のサイドバー（あなた待ち・Bot・共有タスク）と、右の会話の列（タイムライン、
 //! 判断待ちの帯、入力欄）の 2 列。差し色の琥珀は「人間の判断待ち」にだけ使う。
 
+use crate::assets::Ico;
 use crate::bridge::{Control, Incoming};
 use crate::i18n::{t, tf};
-use botness_client::envs::{self, At, Env};
 use crate::model::{usage_by, Conn, Model, Row, UsageSum};
 use crate::settings;
+use botness_client::envs::{self, At, Env};
 use botness_client::{parse_diff, request_id, short, superseded_reason, DiffLine};
 use botness_protocol::{BotItemSummary, BotStatus, DaemonToTui, DiffLineComment, ItemDecision, TimelineEntry, TuiToDaemon};
 use futures::StreamExt;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Paste, RopeExt};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_component::text::{TextView, TextViewStyle};
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
-use gpui_component::{Icon, IconName, Sizable};
-use crate::assets::Ico;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui_component::{Icon, IconName, Sizable};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
-
+mod ade;
 mod diff;
 mod environments;
 mod helpers;
+mod markdown;
 mod overlays;
 mod pages;
 pub(crate) mod slash;
+mod split;
 mod theme;
 mod timeline;
 mod workspace;
-use helpers::*;
+use ade::*;
 pub use helpers::bot_color;
+use helpers::*;
+use split::*;
 /// 色。地は深みのあるグラファイト、文字は陶器色、琥珀は判断待ちだけ
 pub mod pal {
     pub const BG: u32 = 0x0B0B0D;
@@ -66,15 +69,15 @@ pub fn c(hex: u32) -> Hsla {
 
 /// ページ（出来事・設定など）の列の最大幅
 const COLUMN: f32 = 820.;
-/// 会話の本文の最大幅と、その左右の余白（T3 Code の --chat-content-max-width: 46rem）。
+/// 会話の本文の最大幅と、その左右の余白（T3 Code のゆとりある本文幅＋右端目印レールとも干渉しない 32px 余白）。
 /// 会話の行・判断待ち・入力欄の縁は、どれもこの幅の左右の端にそろえる
-const LANE: f32 = 736.;
-const LANE_PAD: f32 = 24.;
-/// サイドバーの幅（T3 Code のスレッド一覧の既定 16rem）
-const SIDEBAR_W: f32 = 256.;
-/// 会話の本文の列（最大 LANE 幅と左右の余白）を中央に置く。子の幅が決まるので長い文も折り返す
+const LANE: f32 = 720.;
+const LANE_PAD: f32 = 32.;
+/// サイドバーの幅（Orca 流の 2 段ステータスカードと 4 連計器バーが収まる重厚幅）
+const SIDEBAR_W: f32 = 272.;
+/// 会話の本文の列（最大 LANE 幅と左右の余白）を中央に置く。子の幅が決まるので長い文や表も必ず列内で折り返す
 fn centered(child: impl IntoElement) -> Div {
-    h_flex().w_full().justify_center().child(div().w_full().max_w(px(LANE + 2. * LANE_PAD)).min_w_0().child(child))
+    h_flex().w_full().min_w_0().justify_center().child(div().w_full().max_w(px(LANE + 2. * LANE_PAD)).min_w_0().overflow_x_hidden().child(child))
 }
 
 /// 秘密の n 番目の欄に出す名前と入力例（2 欄以上なら何欄目か）
@@ -85,7 +88,11 @@ fn secret_prompt(fields: &[Value], n: usize) -> String {
         Some(ex) => format!("{label}: {ex}"),
         None => label.to_string(),
     };
-    if fields.len() > 1 { format!("{s} ({}/{})", n + 1, fields.len()) } else { s }
+    if fields.len() > 1 {
+        format!("{s} ({}/{})", n + 1, fields.len())
+    } else {
+        s
+    }
 }
 
 /// ツールの出力を開いたときに見せる最大行数
@@ -99,8 +106,6 @@ const DIFF_WIDTH: f32 = 560.;
 const DIFF_FILE_LINES: usize = 400;
 /// 処理中の表示で「何も届いていない」と出すまでの秒数
 const QUIET_SECS: u64 = 20;
-/// 右上の操作ボタンの位置と、その下に右の欄を始める高さ
-const TOOLBAR_TOP: f32 = 12.;
 /// 全 Bot の出来事を取る件数
 const ACTIVITY_LIMIT: u32 = 150;
 /// 会話の上の端に近づいたときに読み足す、前の記録の件数
@@ -117,8 +122,6 @@ const SIDE_TOP: f32 = 52.;
 const OWN_TITLEBAR: bool = cfg!(windows);
 const CAPTION_W: f32 = 46.;
 const RESIZE_EDGE: f32 = 4.;
-/// ワークスペース欄のカードの周りの余白
-const WS_MARGIN: f32 = 16.;
 const WS_REFRESH_SECS: u64 = 8;
 /// これより狭い窓ではワークスペース欄を出さない（会話の列を狭めないため）
 const WS_MIN_WINDOW: f32 = 1100.;
@@ -131,8 +134,13 @@ type ModelList = Result<Vec<String>, String>;
 const OUTPUT_LINE_CHOICES: [usize; 4] = [1, 3, 10, 30];
 /// 開閉の矢印の回転と、開いた中身が現れるまでの時間
 const MORPH: Duration = Duration::from_millis(220);
-/// サイドバーの行の高さ（T3 Code の h-9。選んだ行の背景を行の番号から置くので、Bot もグループの見出しも同じ高さ）
-const BOT_ROW: f32 = 36.;
+/// サイドバーのグループ見出しの高さと、2 段組 Bot カード（単独・グループ内）・行間の高さ
+const BOT_ROW: f32 = 34.;
+const BOT_CARD_H: f32 = 54.;
+const BOT_NESTED_H: f32 = 42.;
+const SIDE_ROW_GAP: f32 = 3.;
+/// ウィンドウ最下部のグローバル・ステータスバー（計器フッター）の高さ
+const STATUS_BAR_H: f32 = 26.;
 /// サイドバーの行の内側の左右の余白、アイコンと文字の間、アイコン（アバター）の幅（T3 Code の px-2.5・gap-2.5）
 const ROW_PAD: f32 = 10.;
 const ROW_GAP: f32 = 10.;
@@ -159,7 +167,7 @@ const TERM_SCROLLBACK: usize = 2000;
 enum Drag {
     Panel,
     Term,
-    Split,
+    Split(SplitId),
 }
 
 /// 判断の帯やレビューで、入力欄に何を書いているか
@@ -197,6 +205,7 @@ pub struct TermView {
     exited: bool,
 }
 
+#[derive(Clone)]
 pub struct WsView {
     pub bot_id: String,
     pub host_root: String,
@@ -210,6 +219,8 @@ pub struct WsView {
     pub project_scripts: Vec<botness_protocol::ProjectScript>,
     /// 巻き戻し用チェックポイント（新しい順）
     pub checkpoints: Vec<botness_protocol::CheckpointSummary>,
+    /// コンテナ内で待ち受けを検知してホスト 127.0.0.1 へ転送中のポート一覧
+    pub ports: Vec<botness_protocol::ForwardedPort>,
 }
 
 /// 人の発言からの巻き戻しの頼み。label は戻す先に選んだチェックポイントの名前（選ぶまでは None）
@@ -264,8 +275,12 @@ pub struct BotnessApp {
     /// 秘密を求める項目で、入れ終えた欄の値（欄は 1 つずつ順に入れる）
     secret_vals: Vec<String>,
     review: Option<Review>,
-    /// bot.toml を編集中の Bot と、保存の返事待ちか
+    /// bot.toml / SOUL.md / MEMORY.md / AGENTS.md を編集中の Bot と、保存の返事待ちか
     settings: Option<String>,
+    settings_tab: u8,
+    bot_file_preview: bool,
+    bot_files: (String, String, String),
+    bot_file_input: Entity<InputState>,
     saving: bool,
     settings_input: Entity<InputState>,
     /// Bot の設定画面の秘密の値: 入っている名前（値は受け取らない）、名前と値の入力欄、保存の返事待ちの名前
@@ -299,8 +314,9 @@ pub struct BotnessApp {
     ws_width: f32,
     term_height: f32,
     drag: Option<Drag>,
-    /// 選択中の Bot のワークスペースの状態（最後に受け取ったもの）
+    /// 選択中の Bot のワークスペースの状態（最後に受け取ったもの）と、全 Bot 分の最新キャッシュ
     ws: Option<WsView>,
+    ws_by_bot: HashMap<String, WsView>,
     /// ワークスペース欄の Changes から開いた差分（開いている間はワークスペース欄の代わりに右に出す）
     diff_pane: Option<DiffPane>,
     /// Zed 風の差分表示: true で Split（左右 2 列）、false で Unified
@@ -317,13 +333,22 @@ pub struct BotnessApp {
     /// ピッカーの一覧で選んでいる行と、前に選んだモデル（新しい順に 5 つ。次に開いたとき今のモデルの下に出す）
     picker_sel: usize,
     recent_models: Vec<String>,
-    /// Orca 風の 2 Bot 同時表示スプリットペイン
-    split_bot: Option<String>,
-    split_list: ListState,
-    split_rows: Vec<Row>,
-    split_prompt: Entity<InputState>,
-    split_ratio: f32,
-    split_placeholder_for: Option<String>,
+    /// 二分木タイリング分割（アクティブなペインは selected / list / rows / prompt に直接持ち、他は extra_panes に持つ）
+    pane_tree: SplitNode,
+    active_pane: PaneId,
+    extra_panes: HashMap<PaneId, ExtraPane>,
+    tool_panes: HashMap<PaneId, ToolPane>,
+    repo_modal: RepoModal,
+    new_bot_modal: NewBotModal,
+    next_pane_id: PaneId,
+    next_split_id: SplitId,
+    split_bounds: std::rc::Rc<std::cell::RefCell<HashMap<SplitId, Bounds<Pixels>>>>,
+    /// Bot / ペインのドラッグ中にホバーしているドロップ先ペインと予測図形情報
+    drop_preview: Option<DropPreview>,
+    root_drop_preview: Option<DropPreview>,
+    dragging_pane: Option<PaneId>,
+    sidebar_drop_hover: bool,
+    overlay_drop_hover: Option<(String, String, Option<String>, Option<String>)>,
     /// `/` スラッシュコマンド補完候補と選択位置
     slash: Vec<slash::SlashCmd>,
     slash_sel: usize,
@@ -373,8 +398,8 @@ pub struct BotnessApp {
     /// 会話の上の端に近づいたら前の記録を読み足す。頼んでいる Bot と、そのとき一番古かった seq。最初まで読んだ Bot
     older_req: HashMap<String, u64>,
     older_end: HashSet<String>,
-    /// 選んでいる Bot の前の記録が届いた（次に行を並べ直すとき、見ている場所を保つ）
-    older_arrived: bool,
+    /// 前の記録が届いた Bot（次に行を並べ直すとき、そのペインの見ている場所を保つ）
+    older_arrived: HashSet<String>,
     /// ウィンドウを動かした回数。動きが止まってから場所を覚えるのに使う
     bounds_gen: u64,
     /// 人の発言から巻き戻す（T3 Code の Edit from here）。確かめの行を出している発言（Bot と seq）と、チェックポイントの一覧を待っている頼み
@@ -403,6 +428,8 @@ pub struct BotnessApp {
     term_hidden_at: Option<(String, std::time::Instant)>,
     /// 最後の端末を閉じたときの端末と閉じた時刻（閉じる動きの間だけ描く）
     term_closing: Option<(TermView, std::time::Instant)>,
+    /// 接続直後の初回 `TermSessions` でスクロールバックを再構築済みか
+    term_synced_on_connect: bool,
     /// サイドバーで選んでいる Bot の行と、前に選んでいた行・切り替えた時刻（背景を滑らせる）
     sel_ix: Option<usize>,
     sel_from: Option<(Option<usize>, std::time::Instant)>,
@@ -458,8 +485,10 @@ impl BotnessApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let saved_layout: Option<SavedSplitLayout> = saved("split_layout").and_then(|s| SavedSplitLayout::from_json(&s));
+        let active_pane = saved_layout.as_ref().map_or(1, |l| l.active);
         // 複数行（Enter で送り、Shift+Enter で改行。貼った文の改行も残す）
-        let prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 10).placeholder(t("Message a bot")));
+        let (prompt, root_prompt_sub) = Self::make_pane_prompt(active_pane, window, cx);
         let action_input = cx.new(|cx| InputState::new(window, cx));
         let summary_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("What should change overall? (optional)")));
         let settings_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
@@ -490,15 +519,55 @@ impl BotnessApp {
         crate::apply_theme(cx);
         let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Comment on this line (Enter to add)")));
         let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Model id (Enter to switch)")));
-        let split_prompt = cx.new(|cx| InputState::new(window, cx).auto_grow(1, 6).placeholder(t("Message a bot")));
-        let subs = vec![
-            // Enter は入力欄を包む行が先に受け取って送る（入力欄に改行を入れさせない）
-            cx.subscribe_in(&split_prompt, window, |_, _, ev: &InputEvent, _, cx| {
-                // 送信のボタンの濃さを、書いたかどうかに合わせる
+        let repo_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter or enter a host git path…")));
+        let repo_branch_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Task branch (blank: botness/<bot>)")));
+        let race_prompt_input = cx.new(|cx| InputState::new(window, cx).multi_line(true).placeholder(t("Prompt to send to all selected bots…")));
+        let repo_subs = vec![
+            cx.subscribe_in(&repo_filter_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } if !this.repo_modal.race_tab => this.submit_import_host_repo(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
+            cx.subscribe_in(&repo_branch_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.submit_import_host_repo(window, cx);
+                }
+            }),
+            cx.subscribe_in(&race_prompt_input, window, |_, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::Change = ev {
                     cx.notify();
                 }
             }),
+        ];
+        let repo_modal = RepoModal {
+            open: false,
+            race_tab: false,
+            filter_input: repo_filter_input,
+            branch_input: repo_branch_input,
+            race_prompt_input,
+            host_repos: vec![],
+            selected_repo: None,
+            selected_bots: vec![],
+            _subs: repo_subs,
+        };
+        let nb_id_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("bot id (a-z 0-9 _ -)")));
+        let nb_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Assistant")));
+        let nb_subs = vec![
+            cx.subscribe_in(&nb_id_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.submit_new_bot_modal(window, cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
+            cx.subscribe_in(&nb_name_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.submit_new_bot_modal(window, cx);
+                }
+            }),
+        ];
+        let new_bot_modal = NewBotModal { open: false, template: "builder", id_input: nb_id_input, name_input: nb_name_input, _subs: nb_subs };
+        let bot_file_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let subs = vec![
+            root_prompt_sub,
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.commit_diff_comment(false, window, cx);
@@ -526,11 +595,6 @@ impl BotnessApp {
             // API キーや URL を打ち終えたら、モデルの一覧を取りに行く
             cx.subscribe_in(&setup.key, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
             cx.subscribe_in(&setup.url, window, |this, _, ev: &InputEvent, window, cx| this.typed_setup(ev, window, cx)),
-            cx.subscribe_in(&prompt, window, |this, _, ev: &InputEvent, _, cx| {
-                if let InputEvent::Change = ev {
-                    this.update_mention(cx);
-                }
-            }),
             cx.subscribe_in(&action_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.submit_action(window, cx);
@@ -605,15 +669,16 @@ impl BotnessApp {
                 if let Some(t) = this.task_preview.clone() {
                     this.send(TuiToDaemon::GetSharedTask { task_id: t });
                 }
-                // 送信待ちは人の送信と Bot の取り込みで知らせが来る。ほかの経路（メンションなど）の分をここで拾う
-                if let Some(id) = this.model.selected.clone() {
-                    this.send(TuiToDaemon::GetQueue { bot_id: id });
-                }
-                if let (true, Some(id)) = (this.ws_open, this.model.selected.clone()) {
+                // 送信待ち・ワークスペース状態・ADE ツールタイルを表示中の全 Bot 分まとめて更新する
+                for id in this.visible_bot_ids() {
+                    this.send(TuiToDaemon::GetQueue { bot_id: id.clone() });
                     this.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
-                    // 差分を開いていれば、それも取り直す
+                    this.refresh_bot_ade_panes(&id);
+                }
+                if let Some(id) = this.model.selected.clone() {
+                    // 旧式の浮遊差分を開いていれば、それも取り直す
                     if let Some(p) = this.diff_pane.as_ref().filter(|p| p.bot_id == id) {
-                        this.send(TuiToDaemon::GetRepoDiff { bot_id: id, repo: p.repo.clone() });
+                        this.send(TuiToDaemon::GetRepoDiff { bot_id: id, repo: p.repo.clone(), scope: None });
                     }
                 }
             });
@@ -642,10 +707,46 @@ impl BotnessApp {
         .detach();
         let drafts: HashMap<String, String> = saved("drafts").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
         let prompt_stash: Vec<String> = saved("prompt_stash").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let init_bot = saved("selected_bot");
-        if let Some(d) = init_bot.as_deref().and_then(|id| drafts.get(id)).filter(|s| !s.is_empty()) {
-            let d = d.clone();
-            prompt.update(cx, |s, cx| set_text_end(s, d, window, cx));
+        let (pane_tree, init_bot, extra_panes, saved_tools, next_pane_id, next_split_id) = if let Some(layout) = saved_layout {
+            let bot_map: HashMap<PaneId, Option<String>> = layout.bots.into_iter().collect();
+            let tool_set: HashSet<PaneId> = layout.tools.iter().map(|(pid, _)| *pid).collect();
+            let active_bot = bot_map.get(&active_pane).cloned().flatten().or_else(|| saved("selected_bot"));
+            let mut extras = HashMap::new();
+            for leaf in layout.tree.leaf_ids() {
+                if leaf == active_pane {
+                    continue;
+                }
+                let bot_id = bot_map.get(&leaf).cloned().flatten();
+                let (p_input, p_sub) = Self::make_pane_prompt(leaf, window, cx);
+                if !tool_set.contains(&leaf) {
+                    if let Some(d) = bot_id.as_deref().and_then(|id| drafts.get(id)).filter(|s| !s.is_empty()) {
+                        let d = d.clone();
+                        p_input.update(cx, |s, cx| set_text_end(s, d, window, cx));
+                    }
+                }
+                extras.insert(
+                    leaf,
+                    ExtraPane {
+                        id: leaf,
+                        bot_id,
+                        list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
+                        rows: vec![],
+                        prompt: p_input,
+                        placeholder_for: None,
+                        _sub: p_sub,
+                    },
+                );
+            }
+            let (max_p, max_s) = layout.tree.max_ids();
+            (layout.tree, active_bot, extras, layout.tools, max_p + 1, max_s + 1)
+        } else {
+            (SplitNode::Leaf(1), saved("selected_bot"), HashMap::new(), vec![], 2, 1)
+        };
+        if !saved_tools.iter().any(|(pid, _)| *pid == active_pane) {
+            if let Some(d) = init_bot.as_deref().and_then(|id| drafts.get(id)).filter(|s| !s.is_empty()) {
+                let d = d.clone();
+                prompt.update(cx, |s, cx| set_text_end(s, d, window, cx));
+            }
         }
         // 前に開いていた Bot（一覧に残っていれば、接続したときにそのまま選ぶ）
         let mut model = Model { selected: init_bot, ..Model::new() };
@@ -659,7 +760,7 @@ impl BotnessApp {
         let env_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Blank: the daemon's machine name")));
         let env_addr_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Pairing link or host:port")));
         let env_token_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("daemon.token, for host:port")).masked(true));
-        BotnessApp {
+        let mut app = BotnessApp {
             model,
             cmd,
             ctl,
@@ -684,6 +785,10 @@ impl BotnessApp {
             secret_vals: Vec::new(),
             review: None,
             settings: None,
+            settings_tab: 0,
+            bot_file_preview: true,
+            bot_files: (String::new(), String::new(), String::new()),
+            bot_file_input,
             saving: false,
             settings_input,
             secret_names: Vec::new(),
@@ -703,12 +808,13 @@ impl BotnessApp {
             drafts,
             prompt_stash,
             stash_open: false,
-            ws_open: saved("ws_open").is_none_or(|s| s != "false"),
+            ws_open: false,
             ws_closed_at: None,
             ws_width: saved("panel_width").and_then(|s| s.parse().ok()).unwrap_or(DIFF_WIDTH),
             term_height: saved("term_height").and_then(|s| s.parse().ok()).unwrap_or(TERM_HEIGHT),
             drag: None,
             ws: None,
+            ws_by_bot: HashMap::new(),
             diff_pane: None,
             diff_split: false,
             diff_comment_target: None,
@@ -719,12 +825,20 @@ impl BotnessApp {
             picker_models: None,
             picker_sel: 0,
             recent_models: saved("recent_models").and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
-            split_bot: None,
-            split_list: ListState::new(0, ListAlignment::Bottom, px(2000.)).smooth_scroll(),
-            split_rows: vec![],
-            split_prompt,
-            split_ratio: 0.5,
-            split_placeholder_for: None,
+            pane_tree,
+            active_pane,
+            extra_panes,
+            tool_panes: HashMap::new(),
+            repo_modal,
+            new_bot_modal,
+            next_pane_id,
+            next_split_id,
+            split_bounds: Default::default(),
+            drop_preview: None,
+            root_drop_preview: None,
+            dragging_pane: None,
+            sidebar_drop_hover: false,
+            overlay_drop_hover: None,
             slash: vec![],
             slash_sel: 0,
             task_preview: None,
@@ -755,7 +869,7 @@ impl BotnessApp {
             mark_hover: None,
             older_req: HashMap::new(),
             older_end: HashSet::new(),
-            older_arrived: false,
+            older_arrived: HashSet::new(),
             bounds_gen: 0,
             rewind_confirm: None,
             rewind_ask: None,
@@ -769,10 +883,17 @@ impl BotnessApp {
             expanded: HashSet::new(),
             toggled: HashMap::new(),
             terms: vec![],
-            term_tab: HashMap::new(),
-            term_shown: HashSet::new(),
+            term_tab: saved("term_ui_state")
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| serde_json::from_value(v.get("tabs")?.clone()).ok())
+                .unwrap_or_default(),
+            term_shown: saved("term_ui_state")
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| serde_json::from_value(v.get("shown")?.clone()).ok())
+                .unwrap_or_default(),
             term_hidden_at: None,
             term_closing: None,
+            term_synced_on_connect: false,
             sel_ix: None,
             sel_from: None,
             collapsed_groups: HashSet::new(),
@@ -781,7 +902,20 @@ impl BotnessApp {
             mention: None,
             last_sent: None,
             _subs: subs,
+        };
+        let valid_leaves = app.pane_tree.leaf_ids();
+        for (pid, spec) in saved_tools {
+            if valid_leaves.contains(&pid) {
+                if let Some(bot_id) = app.bot_of_pane(pid) {
+                    let tp = match spec {
+                        AdeToolSpec::Terminal => ToolPane::Terminal(TermTile { active_term: None }),
+                        other => app.create_tool_pane(pid, &bot_id, other, window, cx),
+                    };
+                    app.tool_panes.insert(pid, tp);
+                }
+            }
         }
+        app
     }
 
     fn send(&self, m: TuiToDaemon) {
@@ -793,6 +927,7 @@ impl BotnessApp {
             Incoming::Connected(route) => {
                 self.model.conn = Conn::Connected;
                 self.env_switching = false;
+                self.term_synced_on_connect = false;
                 // 画面の確認用の操作（最初につながったときに 1 回だけ）
                 static DEMO: std::sync::Once = std::sync::Once::new();
                 if let Ok(demo) = std::env::var("BOTNESS_DEMO") {
@@ -823,10 +958,14 @@ impl BotnessApp {
             Incoming::Event(ev) => match *ev {
                 DaemonToTui::BotConfig { bot_id, toml } => {
                     if self.creating.as_ref() == Some(&bot_id) {
-                        // 作ったばかりの Bot を選び、そのまま設定を開く
+                        // 作ったばかりの Bot を選び、そのまま設定（SOUL.md 等も読み込み済み）を開く
                         self.creating = None;
                         self.select_bot(bot_id.clone(), window, cx);
                         self.settings = Some(bot_id.clone());
+                        self.settings_tab = 0;
+                        self.bot_files = (String::new(), String::new(), String::new());
+                        self.send(TuiToDaemon::ListSecrets { bot_id: bot_id.clone() });
+                        self.send(TuiToDaemon::GetBotFiles { bot_id: bot_id.clone() });
                         self.fill_settings(toml, window, cx);
                         self.model.set_status(tf("Created {bot_id}. Set it up, then press Start.", &[("bot_id", &bot_id)]));
                     } else if self.settings.as_ref() == Some(&bot_id) {
@@ -878,10 +1017,13 @@ impl BotnessApp {
                         self.send(m);
                     }
                 }
-                DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts, focus, subagents, project_scripts, checkpoints } => {
+                DaemonToTui::Workspace { bot_id, host_root, repos, artifacts_root, artifacts, focus, subagents, project_scripts, checkpoints, ports } => {
+                    let focus = if focus.is_empty() { "/workspace".into() } else { focus };
+                    let view =
+                        WsView { bot_id: bot_id.clone(), host_root, repos, artifacts_root, artifacts, subagents, focus, project_scripts, checkpoints, ports };
+                    self.ws_by_bot.insert(bot_id.clone(), view.clone());
                     if self.model.selected.as_ref() == Some(&bot_id) {
-                        let focus = if focus.is_empty() { "/workspace".into() } else { focus };
-                        self.ws = Some(WsView { bot_id, host_root, repos, artifacts_root, artifacts, subagents, focus, project_scripts, checkpoints });
+                        self.ws = Some(view);
                     }
                 }
                 DaemonToTui::Checkpoints { bot_id, checkpoints } => {
@@ -892,13 +1034,20 @@ impl BotnessApp {
                                 if let Some(a) = self.rewind_ask.as_mut() {
                                     a.label = Some(cp.label.clone());
                                 }
-                                self.send(TuiToDaemon::RewindCheckpoint { bot_id: bot_id.clone(), checkpoint_id: cp.checkpoint_id.clone(), restore_files: files });
+                                self.send(TuiToDaemon::RewindCheckpoint {
+                                    bot_id: bot_id.clone(),
+                                    checkpoint_id: cp.checkpoint_id.clone(),
+                                    restore_files: files,
+                                });
                             }
                             None => {
                                 self.rewind_ask = None;
                                 self.model.set_status(t("No checkpoint before this message").into());
                             }
                         }
+                    }
+                    if let Some(ws) = self.ws_by_bot.get_mut(&bot_id) {
+                        ws.checkpoints = checkpoints.clone();
                     }
                     if let Some(ws) = self.ws.as_mut().filter(|w| w.bot_id == bot_id) {
                         ws.checkpoints = checkpoints;
@@ -924,17 +1073,25 @@ impl BotnessApp {
                         .or_else(|| ask.as_ref().and_then(|a| a.label.clone()))
                         .unwrap_or(checkpoint_id);
                     let args: &[(&str, &dyn std::fmt::Display)] = &[("bot", &self.model.name_of(&bot_id)), ("checkpoint", &to)];
-                    let msg = if files_restored { tf("Rewound {bot} to {checkpoint} and restored the files", args) } else { tf("Rewound {bot} to {checkpoint}", args) };
+                    let msg = if files_restored {
+                        tf("Rewound {bot} to {checkpoint} and restored the files", args)
+                    } else {
+                        tf("Rewound {bot} to {checkpoint}", args)
+                    };
                     self.model.set_status(msg);
                     // 発言から戻したときは、その発言を入力欄に戻して、直して送り直せるようにする
                     if let Some(a) = ask {
-                        let input = if self.split_bot.as_ref() == Some(&bot_id) { &self.split_prompt } else { &self.prompt };
+                        let input = match self.pane_of_bot(&bot_id) {
+                            Some(pid) if pid != self.active_pane => self.extra_panes.get(&pid).map(|p| p.prompt.clone()).unwrap_or_else(|| self.prompt.clone()),
+                            _ => self.prompt.clone(),
+                        };
                         input.update(cx, |s, cx| {
                             set_text_end(s, a.text, window, cx);
                             s.focus(window, cx);
                         });
                     }
-                    self.send(TuiToDaemon::GetWorkspace { bot_id });
+                    self.send(TuiToDaemon::GetWorkspace { bot_id: bot_id.clone() });
+                    self.refresh_bot_ade_panes(&bot_id);
                 }
                 DaemonToTui::SharedTaskDetail { detail } => {
                     if self.task_preview.as_ref() == Some(&detail.task_id) {
@@ -943,7 +1100,9 @@ impl BotnessApp {
                 }
                 DaemonToTui::TermOutput { term_id, data } => {
                     use base64::Engine as _;
-                    if let (Some(t), Ok(b)) = (self.terms.iter_mut().find(|t| t.id == term_id), base64::engine::general_purpose::STANDARD.decode(data.as_bytes())) {
+                    if let (Some(t), Ok(b)) =
+                        (self.terms.iter_mut().find(|t| t.id == term_id), base64::engine::general_purpose::STANDARD.decode(data.as_bytes()))
+                    {
                         t.parser.process(&b);
                     }
                 }
@@ -952,10 +1111,52 @@ impl BotnessApp {
                         t.exited = true;
                     }
                 }
-                DaemonToTui::RepoDiff { bot_id, repo, diff } => {
-                    if self.model.selected.as_ref() == Some(&bot_id) {
+                DaemonToTui::TermSessions { terms } => {
+                    self.apply_term_sessions(terms, cx);
+                }
+                DaemonToTui::RepoDiff { bot_id, repo, scope, diff } => {
+                    self.on_repo_diff_event(&bot_id, &repo, &scope, &diff);
+                    if self.diff_pane.as_ref().is_some_and(|p| p.bot_id == bot_id && p.repo == repo) && (scope.is_empty() || scope == "working") {
                         self.diff_pane = Some(DiffPane { bot_id, repo, files: crate::model::split_diff(&diff) });
                     }
+                }
+                DaemonToTui::WorkspaceFile { bot_id, request_id, path, content, total_lines, binary } => {
+                    self.on_workspace_file_event(&bot_id, &request_id, path, content, total_lines, binary);
+                }
+                DaemonToTui::BotFiles { bot_id, soul, memory, agents } => {
+                    if self.settings.as_ref() == Some(&bot_id) {
+                        self.bot_files = (soul, memory, agents);
+                        if self.settings_tab > 0 {
+                            let txt = self.bot_file_content_for_tab(self.settings_tab).to_string();
+                            self.bot_file_preview = !txt.trim().is_empty();
+                            self.bot_file_input.update(cx, |s, cx| set_text_end(s, txt, window, cx));
+                        }
+                    }
+                }
+                DaemonToTui::GitActionDone { bot_id, summary, .. } => {
+                    self.model.set_status(summary);
+                    self.send(TuiToDaemon::GetWorkspace { bot_id: bot_id.clone() });
+                    self.refresh_bot_ade_panes(&bot_id);
+                }
+                DaemonToTui::PullRequestReady { bot_id, url, summary, .. } => {
+                    self.model.set_status(summary);
+                    self.send(TuiToDaemon::GetWorkspace { bot_id: bot_id.clone() });
+                    self.refresh_bot_ade_panes(&bot_id);
+                    cx.open_url(&url);
+                }
+                DaemonToTui::HostRepos { repos } => {
+                    self.repo_modal.host_repos = repos;
+                    if self.repo_modal.selected_repo.is_none() && !self.repo_modal.race_tab {
+                        self.repo_modal.selected_repo = self.repo_modal.host_repos.first().map(|r| r.path.clone());
+                    }
+                }
+                DaemonToTui::FanoutStarted { bots, summary } => {
+                    self.model.set_status(summary);
+                    for b in &bots {
+                        self.send(TuiToDaemon::GetWorkspace { bot_id: b.clone() });
+                        self.refresh_bot_ade_panes(b);
+                    }
+                    self.tile_bots_for_race(&bots, window, cx);
                 }
                 DaemonToTui::Attached { bot_id, path, .. } => {
                     if self.model.selected.as_ref() == Some(&bot_id) {
@@ -975,7 +1176,14 @@ impl BotnessApp {
                     }
                 }
                 ev => {
-                    let files = matches!(ev, DaemonToTui::WorkspaceFiles { .. });
+                    let ws_files_bot = match &ev {
+                        DaemonToTui::WorkspaceFiles { bot_id, .. } => Some(bot_id.clone()),
+                        _ => None,
+                    };
+                    let status_changed_bot = match &ev {
+                        DaemonToTui::BotStatusChanged { bot_id, .. } => Some(bot_id.clone()),
+                        _ => None,
+                    };
                     if let DaemonToTui::DaemonInfo { host_name, .. } = &ev {
                         self.name_env(host_name);
                     }
@@ -985,6 +1193,7 @@ impl BotnessApp {
                     {
                         self.send(TuiToDaemon::GetActivity { limit: ACTIVITY_LIMIT });
                     }
+                    let is_snapshot = matches!(ev, DaemonToTui::Snapshot { .. });
                     // 頼んだ前の記録の返事（頼んだ位置より前の行だけが来る）。1 回分に足りなければ最初まで読んだ
                     if let DaemonToTui::BotTimeline { bot_id, entries } = &ev {
                         if self.older_req.get(bot_id).is_some_and(|before| entries.iter().all(|e| e.seq < *before)) {
@@ -992,7 +1201,7 @@ impl BotnessApp {
                             if entries.len() < OLDER_PAGE {
                                 self.older_end.insert(bot_id.clone());
                             }
-                            self.older_arrived = self.model.selected.as_ref() == Some(bot_id);
+                            self.older_arrived.insert(bot_id.clone());
                         }
                     }
                     // アプリが前に出ていないときは、人の判断が要ることと作業が終わったことを OS の通知で知らせる（設定の「通知」で絞る）
@@ -1014,11 +1223,58 @@ impl BotnessApp {
                     for m in self.model.apply(ev) {
                         self.send(m);
                     }
+                    // 接続時・再接続時の Snapshot で、他の分割ペインに出ている Bot の記録・ワークスペース状態・ADE タイルもまとめて取り寄せる
+                    if is_snapshot {
+                        let extra_bots: Vec<String> =
+                            self.extra_panes.values().filter_map(|p| p.bot_id.clone()).filter(|id| self.model.bots.iter().any(|b| &b.bot_id == id)).collect();
+                        for bot_id in extra_bots {
+                            self.send(TuiToDaemon::GetBotTimeline { bot_id: bot_id.clone(), before_seq: None, limit: 300, include_superseded: false });
+                            self.send(TuiToDaemon::GetQueue { bot_id });
+                        }
+                        let all_bot_ids: Vec<String> = self.model.bots.iter().map(|b| b.bot_id.clone()).collect();
+                        let visible_set: HashSet<String> = self.visible_bot_ids().into_iter().collect();
+                        for bot_id in all_bot_ids {
+                            self.send(TuiToDaemon::GetWorkspace { bot_id: bot_id.clone() });
+                            if visible_set.contains(&bot_id) {
+                                self.send(TuiToDaemon::GetQueue { bot_id: bot_id.clone() });
+                                self.refresh_bot_ade_panes(&bot_id);
+                            }
+                        }
+                        let term_leaves: Vec<(PaneId, String)> = self
+                            .pane_tree
+                            .leaf_ids()
+                            .into_iter()
+                            .filter_map(|pid| {
+                                let bot = self.bot_of_pane(pid)?;
+                                if !self.model.bots.iter().any(|b| b.bot_id == bot) {
+                                    return None;
+                                }
+                                let needs = match self.tool_panes.get(&pid) {
+                                    Some(ToolPane::Terminal(tt)) => {
+                                        tt.active_term.as_ref().is_none_or(|id| !self.terms.iter().any(|t| &t.id == id && !t.exited))
+                                    }
+                                    _ => false,
+                                };
+                                needs.then_some((pid, bot))
+                            })
+                            .collect();
+                        for (pid, bot) in term_leaves {
+                            let tid = self.ensure_bot_term(&bot, window, cx);
+                            if let Some(ToolPane::Terminal(tt)) = self.tool_panes.get_mut(&pid) {
+                                tt.active_term = Some(tid);
+                            }
+                        }
+                    }
+                    if let Some(ref b) = status_changed_bot {
+                        self.send(TuiToDaemon::GetWorkspace { bot_id: b.clone() });
+                        self.refresh_bot_ade_panes(b);
+                    }
                     // 判断待ちの数をウィンドウの題名にも出す（タスクバーで見える）
                     let n = self.model.items.len();
                     window.set_window_title(&if n > 0 { format!("botness ({n})") } else { "botness".into() });
                     // 候補を出している最中に一覧が届いたら並べ直す
-                    if files {
+                    if let Some(ref b) = ws_files_bot {
+                        self.on_workspace_files_updated(b);
                         self.update_mention(cx);
                     }
                 }
@@ -1032,14 +1288,16 @@ impl BotnessApp {
     fn sync_rows(&mut self) {
         let new = self.model.rows();
         let touched = std::mem::take(&mut self.model.touched);
-        let older = std::mem::take(&mut self.older_arrived);
+        let older = self.model.selected.as_ref().is_some_and(|b| self.older_arrived.remove(b));
         Self::sync_list(&mut self.rows, &mut self.list, new, touched, older);
-        if let Some(split_id) = self.split_bot.clone() {
-            let snew = self.model.rows_for(&split_id);
-            Self::sync_list(&mut self.split_rows, &mut self.split_list, snew, touched, false);
-        } else if !self.split_rows.is_empty() {
-            self.split_rows.clear();
-            self.split_list.reset(0);
+        let pane_ids: Vec<PaneId> = self.extra_panes.keys().copied().collect();
+        for pid in pane_ids {
+            let bot = self.extra_panes.get(&pid).and_then(|p| p.bot_id.clone());
+            let snew = bot.as_deref().map(|b| self.model.rows_for(b)).unwrap_or_default();
+            let solder = bot.as_ref().is_some_and(|b| self.older_arrived.remove(b));
+            if let Some(p) = self.extra_panes.get_mut(&pid) {
+                Self::sync_list(&mut p.rows, &mut p.list, snew, touched, solder);
+            }
         }
         self.try_jump();
     }
@@ -1076,6 +1334,31 @@ impl BotnessApp {
     }
 
     fn select_bot(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Bot を選んだら全体の設定画面から会話に戻る
+        self.app_settings = false;
+        self.inbox = false;
+        self.usage_page = false;
+        self.activity_page = false;
+        self.tasks_page = false;
+        self.review = None;
+        self.settings = None;
+        self.confirm_delete = None;
+        // すでに別の分割ペインで開いている Bot を押したときは、複製せずそのペインにフォーカスを移す
+        if let Some(existing) = self.pane_of_bot(&id) {
+            if existing != self.active_pane {
+                self.activate_pane(existing, true, window, cx);
+                return;
+            }
+        }
+        // アクティブペインが ADE ツールタイル（Diff / Files / Terminal）のときにサイドバーで Bot を選んだ場合は、
+        // ツールタイルを上書きせず既存の会話ペインへフォーカスを移してから切り替える
+        if self.tool_panes.contains_key(&self.active_pane) {
+            if let Some(chat_pid) = self.first_chat_pane() {
+                self.activate_pane(chat_pid, false, window, cx);
+            } else {
+                self.tool_panes.remove(&self.active_pane);
+            }
+        }
         // 切り替え前の Bot の書きかけの下書きを保存する
         if let Some(prev) = self.model.selected.clone() {
             if prev != id {
@@ -1089,21 +1372,12 @@ impl BotnessApp {
             }
         }
         let _ = botness_client::save_setting("selected_bot", &id);
-        // Bot を選んだら全体の設定画面から会話に戻る
-        self.app_settings = false;
-        self.inbox = false;
-        self.usage_page = false;
-        self.activity_page = false;
-        self.tasks_page = false;
-        self.ws = None;
+        self.ws = self.ws_by_bot.get(&id).cloned();
         self.diff_pane = None;
         self.stash_open = false;
         self.model_picker_open = false;
-        if self.ws_open {
-            self.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
-        }
+        self.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
         self.send(TuiToDaemon::GetQueue { bot_id: id.clone() });
-        self.confirm_delete = None;
         if self.model.selected.as_deref() != Some(id.as_str()) {
             for m in self.model.select(&id) {
                 self.send(m);
@@ -1112,13 +1386,12 @@ impl BotnessApp {
             self.prompt.update(cx, |s, cx| set_text_end(s, next_draft, window, cx));
             self.mention = None;
             self.slash.clear();
-            self.review = None;
             self.action = None;
-            self.settings = None;
             self.expanded.clear();
             self.mark_hover = None;
             self.sync_rows();
         }
+        self.save_split_layout();
         cx.notify();
     }
 
@@ -1165,8 +1438,19 @@ impl BotnessApp {
                     if let (Some(bot), Ok(bytes)) = (self.model.selected.clone(), std::fs::read(arg)) {
                         let seq = self.model.timelines.get(&bot).and_then(|t| t.last()).map_or(1, |e| e.seq + 1);
                         let payload = serde_json::json!({"text": "この画面を見て @.attachments/pasted.png", "source": "user"});
-                        self.model.timelines.entry(bot.clone()).or_default().push(TimelineEntry { seq, turn: 0, role: "user".into(), payload, lifecycle: serde_json::json!("Active"), created_at: 0 });
-                        let image = botness_protocol::ItemImage { caption: "pasted.png".into(), mime: "image/png".into(), data: base64::engine::general_purpose::STANDARD.encode(bytes) };
+                        self.model.timelines.entry(bot.clone()).or_default().push(TimelineEntry {
+                            seq,
+                            turn: 0,
+                            role: "user".into(),
+                            payload,
+                            lifecycle: serde_json::json!("Active"),
+                            created_at: 0,
+                        });
+                        let image = botness_protocol::ItemImage {
+                            caption: "pasted.png".into(),
+                            mime: "image/png".into(),
+                            data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                        };
                         self.model.msg_images.insert((bot, seq), vec![image]);
                         self.sync_rows();
                     }
@@ -1182,7 +1466,14 @@ impl BotnessApp {
                 "ctx" => {
                     if let Some(tl) = self.model.selected.clone().and_then(|b| self.model.timelines.get_mut(&b)) {
                         let seq = tl.last().map_or(1, |e| e.seq + 1);
-                        tl.push(TimelineEntry { seq, turn: 0, role: "assistant".into(), payload: serde_json::json!({"text": "", "input_tokens": arg.parse::<u64>().unwrap_or(0)}), lifecycle: serde_json::json!("Active"), created_at: 0 });
+                        tl.push(TimelineEntry {
+                            seq,
+                            turn: 0,
+                            role: "assistant".into(),
+                            payload: serde_json::json!({"text": "", "input_tokens": arg.parse::<u64>().unwrap_or(0)}),
+                            lifecycle: serde_json::json!("Active"),
+                            created_at: 0,
+                        });
                     }
                 }
                 "find" => {
@@ -1203,10 +1494,15 @@ impl BotnessApp {
                 "ws" => self.toggle_ws(cx),
                 "term" => self.toggle_term(window, cx),
                 "newterm" => self.new_term(window, cx),
-                // 見せている端末のタブを閉じる（× を押したのと同じ）
+                // 見せている端末を隠す（Hide）。明示的に破棄する場合は killterm
                 "closeterm" => {
+                    if let Some(b) = self.model.selected.clone() {
+                        self.hide_term(&b, window, cx);
+                    }
+                }
+                "killterm" => {
                     if let Some(id) = self.model.selected.as_ref().and_then(|b| self.term_tab.get(b)).cloned() {
-                        self.close_term(&id, window, cx);
+                        self.kill_term(&id, window, cx);
                     }
                 }
                 "model" => self.toggle_model_picker(window, cx),
@@ -1215,7 +1511,8 @@ impl BotnessApp {
                     self.prompt.update(cx, |s, cx| set_text_end(s, arg.replace("\\n", "\n"), window, cx));
                     self.update_mention(cx);
                 }
-                "split" => self.toggle_split_bot(arg.to_string(), cx),
+                "split" => self.toggle_split_bot_axis(arg.to_string(), SplitAxis::Horizontal, window, cx),
+                "vsplit" => self.toggle_split_bot_axis(arg.to_string(), SplitAxis::Vertical, window, cx),
                 "task" => {
                     if let Some(t) = self.model.tasks.iter().rev().nth(arg.parse().unwrap_or(0)) {
                         let id = t.task_id.clone();
@@ -1244,7 +1541,10 @@ impl BotnessApp {
                                     "recent": [{"name": "bash", "arg": "node --check /shared/arcade/kana-chain/game.js"}, {"name": "fs_edit", "arg": "/shared/arcade/kana-chain/game.js"}, {"name": "browse", "arg": "file:///shared/arcade/kana-chain/index.html"}],
                                 }),
                             ),
-                            _ => ("Which palette?", serde_json::json!({"question": "Which palette should the title screen use?", "options": ["Amber", "Teal", "Gray"]})),
+                            _ => (
+                                "Which palette?",
+                                serde_json::json!({"question": "Which palette should the title screen use?", "options": ["Amber", "Teal", "Gray"]}),
+                            ),
                         };
                         let kind = if matches!(arg, "approval" | "secret" | "deliverable") { arg } else { "ask" };
                         self.model.items.push(BotItemSummary {
@@ -1375,9 +1675,40 @@ impl BotnessApp {
             }
             "/diff" => {
                 if let Some(bot) = self.model.selected.clone() {
-                    let repo = self.ws.as_ref().and_then(|w| w.repos.first().map(|r| r.path.clone())).unwrap_or_else(|| ".".into());
-                    self.send(TuiToDaemon::GetRepoDiff { bot_id: bot, repo });
+                    let spec = self.default_diff_spec(&bot, None);
+                    self.open_or_focus_tool_pane(Some(self.active_pane), bot, spec, SplitAxis::Horizontal, window, cx);
                 }
+                true
+            }
+            "/files" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    let path = (!arg.is_empty()).then(|| arg.to_string());
+                    self.open_or_focus_tool_pane(Some(self.active_pane), bot, AdeToolSpec::Files { path }, SplitAxis::Horizontal, window, cx);
+                }
+                true
+            }
+            "/repo" => {
+                if arg.starts_with('/') || arg.starts_with("~/") {
+                    if let Some(bot_id) = self.model.selected.clone() {
+                        let host_path = if let Some(rest) = arg.strip_prefix("~/") {
+                            std::env::var("HOME").map(|h| format!("{h}/{rest}")).unwrap_or_else(|_| arg.to_string())
+                        } else {
+                            arg.to_string()
+                        };
+                        self.send(TuiToDaemon::ImportHostRepo { bot_id, host_path, branch: None, dest_name: None });
+                    }
+                } else {
+                    self.open_repo_modal(false, None, window, cx);
+                    if !arg.is_empty() {
+                        let q = arg.to_string();
+                        self.repo_modal.filter_input.update(cx, |s, cx| set_text_end(s, q, window, cx));
+                    }
+                }
+                true
+            }
+            "/race" => {
+                let prefill = (!arg.is_empty()).then(|| arg.to_string());
+                self.open_repo_modal(true, prefill, window, cx);
                 true
             }
             "/term" => {
@@ -1442,14 +1773,25 @@ impl BotnessApp {
                 true
             }
             "/split" => {
-                let next = if arg.is_empty() {
-                    self.model.bots.iter().find(|b| Some(&b.bot_id) != self.model.selected.as_ref()).map(|b| b.bot_id.clone())
+                if arg.is_empty() {
+                    let next = self.pick_default_split_bot();
+                    self.split_pane(self.active_pane, SplitAxis::Horizontal, next, window, cx);
                 } else {
-                    Some(arg.to_string())
-                };
-                if let Some(id) = next {
-                    self.toggle_split_bot(id, cx);
+                    self.toggle_split_bot_axis(arg.trim_start_matches('@').to_string(), SplitAxis::Horizontal, window, cx);
                 }
+                true
+            }
+            "/vsplit" => {
+                if arg.is_empty() {
+                    let next = self.pick_default_split_bot();
+                    self.split_pane(self.active_pane, SplitAxis::Vertical, next, window, cx);
+                } else {
+                    self.toggle_split_bot_axis(arg.trim_start_matches('@').to_string(), SplitAxis::Vertical, window, cx);
+                }
+                true
+            }
+            "/unsplit" => {
+                self.close_pane(self.active_pane, window, cx);
                 true
             }
             "/theme" => {
@@ -1461,6 +1803,22 @@ impl BotnessApp {
                 };
                 crate::apply_theme(cx);
                 self.model.set_status(tf("Theme: {name}", &[("name", &th.label)]));
+                true
+            }
+            "/new" => {
+                self.open_new_bot_modal(window, cx);
+                true
+            }
+            "/soul" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.open_settings_tab(bot, 1, window, cx);
+                }
+                true
+            }
+            "/memory" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.open_settings_tab(bot, 2, window, cx);
+                }
                 true
             }
             "/settings" => {
@@ -1702,7 +2060,8 @@ impl BotnessApp {
                     s.set_value("", window, cx);
                     s.focus(window, cx);
                 });
-                let request_id = format!("picker-{bot_id}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+                let request_id =
+                    format!("picker-{bot_id}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
                 self.picker_models = Some((request_id.clone(), None));
                 self.send(TuiToDaemon::ListBotModels { request_id, bot_id });
             }
@@ -1850,37 +2209,6 @@ impl BotnessApp {
         cx.notify();
     }
 
-    /// Orca 風の 2 Bot 同時表示スプリットペインを切り替える（開くときは Workspace カードを自動収納）
-    fn toggle_split_bot(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.split_bot.as_deref() == Some(id.as_str()) || self.model.selected.as_deref() == Some(id.as_str()) {
-            self.split_bot = None;
-        } else {
-            self.split_bot = Some(id.clone());
-            self.ws_open = false;
-            self.send(TuiToDaemon::GetBotTimeline { bot_id: id, before_seq: None, limit: 100, include_superseded: false });
-        }
-        self.sync_rows();
-        cx.notify();
-    }
-
-    /// 右側スプリットペインの入力欄から、その Bot へ直接メッセージを送る（Ctrl+Enter で割り込み）
-    fn send_split_prompt(&mut self, interrupt: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.split_prompt.update(cx, |s, cx| s.marked_text_range(window, cx).is_some()) {
-            return;
-        }
-        let Some(bot_id) = self.split_bot.clone() else { return };
-        let text = self.split_prompt.read(cx).value().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
-        if interrupt {
-            self.send(TuiToDaemon::CancelBot { bot_id: bot_id.clone() });
-        }
-        self.send(TuiToDaemon::SendPrompt { bot_id, request_id: request_id(), content: text });
-        self.split_prompt.update(cx, |s, cx| s.set_value("", window, cx));
-        cx.notify();
-    }
-
     /// Orca 風の差分インライン行コメント入力を開く
     fn open_diff_comment(&mut self, path: String, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.diff_comment_target.as_ref() == Some(&(path.clone(), line)) {
@@ -1956,7 +2284,8 @@ impl BotnessApp {
                     .child(div().min_w_0().truncate().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(dir))
             } else {
                 let status = self.model.bots.iter().find(|b| b.bot_id == cand.text).map(|b| b.status).unwrap_or(BotStatus::Stopped);
-                row.child(self.bot_avatar(&cand.text, 18.)).child(status_dot(("mention-dot", i), status))
+                row.child(self.bot_avatar(&cand.text, 18.))
+                    .child(status_dot(("mention-dot", i), status))
                     .child(div().text_sm().child(self.model.name_of(&cand.text)))
                     // 名前が id と同じなら @id は重ねない
                     .child(div().text_xs().text_color(c(pal::FAINT)).child(match self.model.name_of(&cand.text) == cand.text {
@@ -2064,7 +2393,8 @@ impl BotnessApp {
                 let message = match fields.len() {
                     1 => vals.into_iter().next().unwrap_or_default(),
                     _ => {
-                        let m: serde_json::Map<String, Value> = fields.iter().zip(vals).map(|(f, v)| (f["name"].as_str().unwrap_or("").to_string(), Value::from(v))).collect();
+                        let m: serde_json::Map<String, Value> =
+                            fields.iter().zip(vals).map(|(f, v)| (f["name"].as_str().unwrap_or("").to_string(), Value::from(v))).collect();
                         Value::Object(m).to_string()
                     }
                 };
@@ -2126,71 +2456,158 @@ impl BotnessApp {
         self.terms.iter().find(|t| &t.id == id)
     }
 
-    /// 選んでいる Bot の端末の欄を出し入れする（隠しても端末は動き続ける）。端末が無ければ開く
-    fn toggle_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bot) = self.model.selected.clone() else { return };
-        if self.term_shown.remove(&bot) {
-            self.term_hidden_at = Some((bot, std::time::Instant::now()));
-            self.prompt.update(cx, |s, cx| s.focus(window, cx));
-        } else if let Some(focus) = self.cur_term(&bot).map(|t| t.focus.clone()) {
-            self.term_shown.insert(bot);
-            self.term_hidden_at = None;
-            window.focus(&focus);
-        } else {
-            self.new_term(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// 選んでいる Bot の端末を新しいタブで開き、欄に出す
-    fn new_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(bot_id) = self.model.selected.clone() else { return };
-        let id = format!("term-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-        let (cols, rows) = (100, 16);
-        self.send(TuiToDaemon::TermOpen { bot_id: bot_id.clone(), term_id: id.clone(), cols, rows });
-        let focus = cx.focus_handle();
-        window.focus(&focus);
-        self.term_closing = None;
-        self.term_hidden_at = None;
-        self.term_tab.insert(bot_id.clone(), id.clone());
-        self.term_shown.insert(bot_id.clone());
-        self.terms.push(TermView {
-            id,
-            bot_id,
-            parser: vt100::Parser::new(rows, cols, TERM_SCROLLBACK),
-            size: (cols, rows),
-            focus,
-            bounds: Default::default(),
-            exited: false,
+    pub(super) fn save_term_ui_state(&self) {
+        let val = serde_json::json!({
+            "shown": &self.term_shown,
+            "tabs": &self.term_tab,
         });
-        cx.notify();
+        let _ = botness_client::save_setting("term_ui_state", &val.to_string());
     }
 
-    /// 端末（タブ）を閉じる。見せていたタブなら同じ Bot の隣のタブに移り、最後の 1 つなら欄も閉じる
-    pub(super) fn close_term(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(i) = self.terms.iter().position(|t| t.id == id) else { return };
-        let t = self.terms.remove(i);
-        if !t.exited {
-            self.send(TuiToDaemon::TermClose { term_id: t.id.clone() });
-        }
-        let bot = t.bot_id.clone();
-        if self.term_tab.get(&bot) == Some(&t.id) {
-            let next = self.terms[..i].iter().rev().chain(&self.terms[i..]).find(|x| x.bot_id == bot).map(|x| (x.id.clone(), x.focus.clone()));
-            match next {
-                Some((next, focus)) => {
-                    self.term_tab.insert(bot, next);
-                    window.focus(&focus);
+    /// daemon 側で生存している全永続ターミナル一覧（接続時および明示的な削除時）をクライアント状態に同期する
+    fn apply_term_sessions(&mut self, sessions: Vec<botness_protocol::TermSummary>, cx: &mut Context<Self>) {
+        use base64::Engine as _;
+        let rehydrate_all = !self.term_synced_on_connect;
+        self.term_synced_on_connect = true;
+
+        let mut old_by_id: HashMap<String, TermView> = self.terms.drain(..).map(|t| (t.id.clone(), t)).collect();
+        let mut next_terms = Vec::with_capacity(sessions.len());
+
+        for st in sessions {
+            let cols = st.cols.max(2);
+            let rows = st.rows.max(2);
+            let raw = base64::engine::general_purpose::STANDARD.decode(st.buffer.as_bytes()).unwrap_or_default();
+            if let Some(mut existing) = old_by_id.remove(&st.term_id) {
+                existing.exited = st.exited;
+                if rehydrate_all {
+                    let mut parser = vt100::Parser::new(rows, cols, TERM_SCROLLBACK);
+                    parser.process(&raw);
+                    existing.parser = parser;
+                    existing.size = (cols, rows);
                 }
-                None => {
-                    self.term_tab.remove(&bot);
-                    // 閉じる動きの間だけ描き続ける
-                    if self.term_shown.remove(&bot) {
-                        self.term_closing = Some((t, std::time::Instant::now()));
-                    }
-                    self.prompt.update(cx, |s, cx| s.focus(window, cx));
+                next_terms.push(existing);
+            } else {
+                let mut parser = vt100::Parser::new(rows, cols, TERM_SCROLLBACK);
+                parser.process(&raw);
+                next_terms.push(TermView {
+                    id: st.term_id,
+                    bot_id: st.bot_id,
+                    parser,
+                    size: (cols, rows),
+                    focus: cx.focus_handle(),
+                    bounds: Default::default(),
+                    exited: st.exited,
+                });
+            }
+        }
+        self.terms = next_terms;
+
+        let valid_ids: HashSet<String> = self.terms.iter().map(|t| t.id.clone()).collect();
+        self.term_tab.retain(|bot, tid| self.terms.iter().any(|t| &t.id == tid && &t.bot_id == bot));
+        for t in &self.terms {
+            if !self.term_tab.contains_key(&t.bot_id) {
+                self.term_tab.insert(t.bot_id.clone(), t.id.clone());
+            }
+        }
+        self.term_shown.retain(|bot| self.terms.iter().any(|t| &t.bot_id == bot));
+
+        // 開いている Terminal タイルに紐づくセッションが未設定または削除済みなら、生存しているタブを割り当てる
+        for pid in self.pane_tree.leaf_ids() {
+            let Some(bot) = self.bot_of_pane(pid) else { continue };
+            if let Some(ToolPane::Terminal(tt)) = self.tool_panes.get_mut(&pid) {
+                let needs_rebind = tt.active_term.as_ref().is_none_or(|id| !valid_ids.contains(id));
+                if needs_rebind {
+                    tt.active_term = self.term_tab.get(&bot).cloned();
                 }
             }
         }
+        self.save_term_ui_state();
+    }
+
+    /// 選んでいる Bot の端末の欄を出し入れする（隠しても端末は動き続ける）。端末が無ければ開く
+    fn toggle_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.model.selected.clone() else { return };
+        if self.term_shown.contains(&bot) {
+            self.hide_term(&bot, window, cx);
+        } else if let Some((tid, focus)) = self
+            .cur_term(&bot)
+            .map(|t| (t.id.clone(), t.focus.clone()))
+            .or_else(|| self.terms.iter().find(|t| t.bot_id == bot).map(|t| (t.id.clone(), t.focus.clone())))
+        {
+            self.term_tab.insert(bot.clone(), tid);
+            self.term_shown.insert(bot);
+            self.term_hidden_at = None;
+            self.save_term_ui_state();
+            window.focus(&focus);
+            cx.notify();
+        } else {
+            self.new_term(window, cx);
+        }
+    }
+
+    /// 端末セッションを破棄せず非表示（Hide）にする
+    pub(super) fn hide_term(&mut self, bot: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.term_shown.remove(bot) {
+            self.term_hidden_at = Some((bot.to_string(), std::time::Instant::now()));
+            self.save_term_ui_state();
+            if !self.tool_panes.contains_key(&self.active_pane) {
+                self.prompt.update(cx, |s, cx| s.focus(window, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    /// 選んでいる Bot の端末を新しいタブで開き、欄（または開いている Terminal タイル）に出す
+    fn new_term(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot_id) = self.model.selected.clone() else { return };
+        let term_tile = self
+            .pane_tree
+            .leaf_ids()
+            .into_iter()
+            .find(|&id| self.bot_of_pane(id).as_deref() == Some(bot_id.as_str()) && matches!(self.tool_panes.get(&id), Some(ToolPane::Terminal(_))));
+        let tid = self.spawn_bot_term(bot_id, term_tile.is_none(), window, cx);
+        if let Some(pid) = term_tile {
+            if let Some(ToolPane::Terminal(tt)) = self.tool_panes.get_mut(&pid) {
+                tt.active_term = Some(tid);
+            }
+            self.activate_pane(pid, true, window, cx);
+        }
+    }
+
+    /// 明示的に端末セッションを終了・破棄する（Kill）。見せていたタブなら同じ Bot の隣のタブに移る
+    pub(super) fn kill_term(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.terms.iter().position(|t| t.id == id) else { return };
+        let t = self.terms.remove(i);
+        self.send(TuiToDaemon::TermClose { term_id: t.id.clone() });
+        let bot = t.bot_id.clone();
+        let next = self.terms[..i].iter().rev().chain(&self.terms[i..]).find(|x| x.bot_id == bot).map(|x| (x.id.clone(), x.focus.clone()));
+        if self.term_tab.get(&bot) == Some(&t.id) {
+            match &next {
+                Some((next_id, focus)) => {
+                    self.term_tab.insert(bot.clone(), next_id.clone());
+                    window.focus(focus);
+                }
+                None => {
+                    self.term_tab.remove(&bot);
+                    if self.term_shown.remove(&bot) {
+                        self.term_closing = Some((t, std::time::Instant::now()));
+                    }
+                    if !self.tool_panes.contains_key(&self.active_pane) {
+                        self.prompt.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
+            }
+        }
+        for pid in self.pane_tree.leaf_ids() {
+            if self.bot_of_pane(pid).as_deref() == Some(bot.as_str()) {
+                if let Some(ToolPane::Terminal(tt)) = self.tool_panes.get_mut(&pid) {
+                    if tt.active_term.as_deref() == Some(id) {
+                        tt.active_term = next.as_ref().map(|(nid, _)| nid.clone());
+                    }
+                }
+            }
+        }
+        self.save_term_ui_state();
         cx.notify();
     }
 
@@ -2205,19 +2622,53 @@ impl BotnessApp {
         }
     }
 
-    /// サイドバーで選んだ Bot の行の背景。選び直した直後は前の行の位置から補間して動かす
+    fn side_row_metrics(rows: &[crate::model::SideRow], target_ix: usize) -> Option<(f32, f32)> {
+        if target_ix >= rows.len() {
+            return None;
+        }
+        let mut y = 0.0_f32;
+        for (i, r) in rows.iter().enumerate() {
+            let h = match r {
+                crate::model::SideRow::Group { .. } => BOT_ROW,
+                crate::model::SideRow::Bot { nested: true, .. } => BOT_NESTED_H,
+                crate::model::SideRow::Bot { nested: false, .. } => BOT_CARD_H,
+            };
+            if i == target_ix {
+                return Some((y, h));
+            }
+            y += h + SIDE_ROW_GAP;
+        }
+        None
+    }
+
+    /// サイドバーで選んだ Bot カードの重厚な枠＋左アクセント線。選び直した直後は前の位置・高さから補間して滑らせる
     fn sel_highlight(&self) -> Option<AnyElement> {
-        let to = self.sel_ix? as f32 * BOT_ROW;
-        let hl = div().absolute().left(px(8.)).right(px(8.)).h(px(BOT_ROW)).rounded(px(8.)).bg(c(pal::SURFACE));
-        Some(match self.sel_from {
-            Some((Some(from), at)) if at.elapsed() < MORPH => {
-                let from = from as f32 * BOT_ROW;
+        let rows = crate::model::side_rows(&self.model.bots, &self.collapsed_groups);
+        let (to_y, to_h) = Self::side_row_metrics(&rows, self.sel_ix?)?;
+        let accent = self
+            .model
+            .selected_bot()
+            .map(|b| if b.status == BotStatus::WaitingItem { c(pal::AMBER) } else { bot_color(&b.bot_id, b.color.as_deref()) })
+            .unwrap_or_else(|| c(pal::TEXT));
+        let hl = div()
+            .absolute()
+            .left(px(8.))
+            .right(px(8.))
+            .rounded(px(9.))
+            .bg(c(pal::SURFACE))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .overflow_hidden()
+            .child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(2.5)).rounded_full().bg(accent));
+        Some(match self.sel_from.and_then(|(prev, at)| (at.elapsed() < MORPH).then_some((prev?, at))) {
+            Some((prev_ix, at)) => {
+                let (from_y, from_h) = Self::side_row_metrics(&rows, prev_ix).unwrap_or((to_y, to_h));
                 hl.with_animation(SharedString::from(format!("sel-{at:?}")), Animation::new(MORPH).with_easing(ease_out_quint()), move |d, t| {
-                    d.top(px(from + (to - from) * t))
+                    d.top(px(from_y + (to_y - from_y) * t)).h(px(from_h + (to_h - from_h) * t))
                 })
                 .into_any_element()
             }
-            _ => hl.top(px(to)).into_any_element(),
+            None => hl.top(px(to_y)).h(px(to_h)).into_any_element(),
         })
     }
 
@@ -2261,9 +2712,23 @@ impl BotnessApp {
         v.push((t("Waiting on you").into(), format!("{m}+Shift+I"), Cmd::Inbox));
         v.push((t("Shared tasks").into(), String::new(), Cmd::Tasks));
         v.push((t("Usage").into(), String::new(), Cmd::Usage));
+        v.push((t("Hire a new bot").into(), "/new".into(), Cmd::NewBot));
         v.push((t("Settings").into(), String::new(), Cmd::Settings));
         v.push((t("Diagnostics").into(), "/health".into(), Cmd::Diagnostics));
+        if !self.model.bots.is_empty() {
+            v.push((t("Fan out prompt across bots").into(), "/race".into(), Cmd::ParallelRace));
+        }
         if let Some(b) = self.model.selected_bot() {
+            v.push((t("Connect a host repository").into(), "/repo".into(), Cmd::ConnectRepo));
+            v.push((t("Open Changes pane").into(), "/diff".into(), Cmd::OpenDiffPane));
+            v.push((t("Open Files pane").into(), "/files".into(), Cmd::OpenFilesPane));
+            v.push((t("Open Terminal pane").into(), String::new(), Cmd::OpenTerminalPane));
+            v.push((t("Split right").into(), format!("{m}+\\"), Cmd::SplitRight));
+            v.push((t("Split down").into(), format!("{m}+Shift+\\"), Cmd::SplitDown));
+            if self.is_split() {
+                v.push((t("Focus next pane").into(), "Alt+]".into(), Cmd::NextPane));
+                v.push((t("Close pane").into(), format!("{m}+Shift+W"), Cmd::ClosePane));
+            }
             v.push((t("Workspace").into(), format!("{m}+B"), Cmd::ToggleWorkspace));
             v.push((t("Terminal").into(), format!("{m}+`"), Cmd::ToggleTerminal));
             v.push((t("New terminal").into(), format!("{m}+Shift+`"), Cmd::NewTerminal));
@@ -2280,6 +2745,8 @@ impl BotnessApp {
             v.push((t("Change the permission mode").into(), format!("{m}+Shift+A"), Cmd::Mode));
             v.push((t("Save a checkpoint").into(), "/checkpoint".into(), Cmd::Checkpoint));
             v.push((t("Stash the draft").into(), "/stash".into(), Cmd::Stash));
+            v.push((t("SOUL.md (Role)").into(), "/soul".into(), Cmd::BotSoul));
+            v.push((t("MEMORY.md (Memory)").into(), "/memory".into(), Cmd::BotMemory));
             v.push((t("Edit settings").into(), String::new(), Cmd::BotSettings));
             match b.status {
                 BotStatus::Running => v.push((t("Interrupt").into(), String::new(), Cmd::Interrupt)),
@@ -2365,6 +2832,31 @@ impl BotnessApp {
             Cmd::ToggleWorkspace => self.toggle_ws(cx),
             Cmd::ToggleTerminal => self.toggle_term(window, cx),
             Cmd::NewTerminal => self.new_term(window, cx),
+            Cmd::SplitRight => {
+                let next = self.pick_default_split_bot();
+                self.split_pane(self.active_pane, SplitAxis::Horizontal, next, window, cx);
+            }
+            Cmd::SplitDown => {
+                let next = self.pick_default_split_bot();
+                self.split_pane(self.active_pane, SplitAxis::Vertical, next, window, cx);
+            }
+            Cmd::ClosePane => self.close_pane(self.active_pane, window, cx),
+            Cmd::NextPane => self.cycle_pane(1, window, cx),
+            Cmd::OpenDiffPane => {
+                let spec = self.default_diff_spec(&bot, None);
+                self.open_or_focus_tool_pane(Some(self.active_pane), bot, spec, SplitAxis::Horizontal, window, cx);
+            }
+            Cmd::OpenFilesPane => {
+                self.open_or_focus_tool_pane(Some(self.active_pane), bot, AdeToolSpec::Files { path: None }, SplitAxis::Horizontal, window, cx);
+            }
+            Cmd::OpenTerminalPane => {
+                self.open_or_focus_tool_pane(Some(self.active_pane), bot, AdeToolSpec::Terminal, SplitAxis::Vertical, window, cx);
+            }
+            Cmd::ConnectRepo => self.open_repo_modal(false, None, window, cx),
+            Cmd::ParallelRace => self.open_repo_modal(true, None, window, cx),
+            Cmd::NewBot => self.open_new_bot_modal(window, cx),
+            Cmd::BotSoul => self.open_settings_tab(bot, 1, window, cx),
+            Cmd::BotMemory => self.open_settings_tab(bot, 2, window, cx),
             Cmd::OpenEditor => {
                 if let (Some(ed), Some(distro), Some(path)) = (self.editor, self.editor_distro(), self.ws.as_ref().map(|w| w.host_root.clone())) {
                     self.open_in_editor(ed, distro, path, cx);
@@ -2478,13 +2970,14 @@ impl BotnessApp {
         unseen_reply(&self.activity, id, self.bot_seen.get(id).copied(), self.activity_seen).is_some()
     }
 
-    /// 会話を出している Bot（左と、横に並べた右）の返答を既読にする。ウィンドウが前に出ているときだけ
+    /// 会話を出している全ペインの Bot の返答を既読にする。ウィンドウが前に出ているときだけ
     fn mark_shown_bots_seen(&mut self, window: &Window) {
-        let conversation = !(self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page || self.settings.is_some() || self.review.is_some());
+        let conversation =
+            !(self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page || self.settings.is_some() || self.review.is_some());
         if !window.is_window_active() || !conversation {
             return;
         }
-        for id in [self.model.selected.clone(), self.split_bot.clone()].into_iter().flatten() {
+        for id in self.visible_bot_ids() {
             self.mark_bot_read(&id);
         }
     }
@@ -2568,11 +3061,10 @@ impl BotnessApp {
     fn grow(&self, id: SharedString, key: &str, el: impl IntoElement + 'static) -> AnyElement {
         let h = self.heights.borrow().get(key).copied().unwrap_or(GROW_GUESS);
         let (cache, k) = (self.heights.clone(), key.to_string());
-        let inner = div()
-            .flex_none()
-            .relative()
-            .child(el)
-            .child(canvas(move |b, _, _| _ = cache.borrow_mut().insert(k, f32::from(b.size.height)), |_, _, _, _| {}).absolute().top_0().left_0().size_full());
+        let inner =
+            div().flex_none().relative().child(el).child(
+                canvas(move |b, _, _| _ = cache.borrow_mut().insert(k, f32::from(b.size.height)), |_, _, _, _| {}).absolute().top_0().left_0().size_full(),
+            );
         div()
             .flex_none()
             .overflow_hidden()
@@ -2606,6 +3098,10 @@ impl Render for BotnessApp {
         if self.toggled.values().any(|t| t.elapsed() < MORPH + Duration::from_millis(60)) {
             let n = self.rows.len();
             self.list.splice(0..n, n);
+            for p in self.extra_panes.values_mut() {
+                let sn = p.rows.len();
+                p.list.splice(0..sn, sn);
+            }
         }
         if self.placeholder_for != self.model.selected {
             self.placeholder_for = self.model.selected.clone();
@@ -2615,8 +3111,6 @@ impl Render for BotnessApp {
             };
             self.prompt.update(cx, |s, cx| s.set_placeholder(text, window, cx));
         }
-        // 右の欄の幅（操作ボタンを会話の列の右端に置くのに使う）
-        let mut side_w = 0.;
         let column: AnyElement = match &self.review {
             _ if self.app_settings => h_flex()
                 .size_full()
@@ -2638,11 +3132,9 @@ impl Render for BotnessApp {
                 .justify_center()
                 .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_inbox(window, cx)))
                 .into_any_element(),
-            _ if self.usage_page => h_flex()
-                .size_full()
-                .justify_center()
-                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_usage()))
-                .into_any_element(),
+            _ if self.usage_page => {
+                h_flex().size_full().justify_center().child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_usage())).into_any_element()
+            }
             _ if self.tasks_page => h_flex()
                 .size_full()
                 .justify_center()
@@ -2653,227 +3145,23 @@ impl Render for BotnessApp {
                 h_flex()
                     .size_full()
                     .justify_center()
-                    .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_settings(&bot, cx)))
+                    .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_settings(&bot, window, cx)))
                     .into_any_element()
             }
             None => {
-                // 前に選んでいた Bot でも、つながっていない間（一覧が空）は入力欄やワークスペース欄を出さない
-                let sel = self.model.selected_bot().map(|b| b.bot_id.clone());
-                // 判断待ち（質問・承認など）は入力欄の中、入力の上に出す。2 件目からは数だけ出して判断待ちのページへ
-                let pending: Vec<(usize, &BotItemSummary)> = self.model.items.iter().enumerate().filter(|(_, i)| Some(&i.bot_id) == sel.as_ref()).collect();
-                let decision = pending.first().map(|(ix, i)| self.render_decision(*ix, i, false, window, cx));
-                let more = pending.len().saturating_sub(1);
-                let term = self.render_term(window, cx);
-                // 入力欄の上に出すポップアップ。入力欄の箱は角丸のためにはみ出しを切る（overflow_hidden）ので、
-                // 箱の中に置くと丸ごと見えなくなる。箱を包む外側の層に置く
-                let popups: Vec<AnyElement> =
-                    [self.render_mention(cx), self.render_slash(cx), self.render_model_picker(cx), self.render_stash_popover(cx)].into_iter().flatten().collect();
-                let input_row = h_flex()
-                    .relative()
-                    // 候補を出している間は Tab / Enter / ↑↓ / Esc を入力欄より先に受け取る
-                    .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                        if this.mention.is_some() {
-                            this.accept_mention(None, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    // Enter は送信（Ctrl+Enter は割り込んで送る）。入力欄には渡さず、改行は Shift+Enter（NewLine）で入れる
-                    .capture_action(cx.listener(|this, a: &Enter, window, cx| {
-                        if this.mention.is_some() {
-                            this.accept_mention(None, window, cx);
-                        } else if !this.slash.is_empty() {
-                            this.accept_slash(None, window, cx);
-                        } else {
-                            this.submit_prompt(a.secondary, window, cx);
-                        }
-                        cx.stop_propagation();
-                    }))
-                    .on_action(cx.listener(|this, _: &crate::keys::NewLine, window, cx| this.prompt.update(cx, |s, cx| s.replace("\n", window, cx))))
-                    // 画像を貼り付けたら添付する（文はそのまま入力欄へ）
-                    .capture_action(cx.listener(|this, _: &Paste, _, cx| {
-                        if this.paste_image(cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                        if this.mention.is_some() {
-                            this.move_mention(-1, cx);
-                            cx.stop_propagation();
-                        } else if !this.slash.is_empty() {
-                            this.move_slash(-1, cx);
-                            cx.stop_propagation();
-                        } else if this.recall_sent(true, window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                        if this.mention.is_some() {
-                            this.move_mention(1, cx);
-                            cx.stop_propagation();
-                        } else if !this.slash.is_empty() {
-                            this.move_slash(1, cx);
-                            cx.stop_propagation();
-                        } else if this.recall_sent(false, window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                        if this.mention.take().is_some() {
-                            cx.notify();
-                            cx.stop_propagation();
-                        } else if !this.slash.is_empty() {
-                            this.slash.clear();
-                            cx.notify();
-                            cx.stop_propagation();
-                        } else if this.model_picker_open {
-                            this.model_picker_open = false;
-                            cx.notify();
-                            cx.stop_propagation();
-                        } else if this.stash_open {
-                            this.stash_open = false;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .px_3p5()
-                    .py_2p5()
-                    .gap_2()
-                    // 何行も書いたら、ボタンは下の端にそろえる
-                    .items_end()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.prompt).appearance(false)))
-                    // 添付と送信はアイコンだけのボタン（何のボタンかはツールチップで出す）
-                    .child(composer_button("attach", Ico::Paperclip, t("Attach"), false).on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))))
-                    // 作業中は送信の左に中断のボタン（T3 Code と、横に並べた欄の入力欄と同じ）
-                    .when(self.model.selected_bot().is_some_and(|b| b.status == BotStatus::Running), |d| {
-                        d.child(composer_button("stop", Ico::Stop, t("Interrupt"), false).on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(bot_id) = this.model.selected.clone() {
-                                this.send(TuiToDaemon::CancelBot { bot_id });
-                            }
-                            cx.notify();
-                        })))
-                    })
-                    // 送るものが無い間は、送信のボタンを薄くしておく
-                    .child(
-                        composer_button("send", IconName::ArrowUp, t("Send"), true)
-                            .when(self.prompt.read(cx).value().trim().is_empty(), |d| d.opacity(0.35))
-                            .on_click(cx.listener(|this, _, window, cx| this.send_prompt(window, cx))),
-                    );
-                let composer = v_flex()
-                    // T3 Code の入力欄: 角丸 16、地より少し明るい面、白 7% の縁、影なし（判断待ちのときは縁を琥珀にする）
-                    .rounded(px(16.))
-                    .bg(c(pal::SURFACE).opacity(0.5))
-                    .border_1()
-                    .border_color(if decision.is_some() { c(pal::AMBER) } else { gpui::white().opacity(0.07) })
-                    .overflow_hidden()
-                    .children(decision)
-                    .when(more > 0, |d| {
-                        d.child(
-                            div()
-                                .id("composer-more")
-                                .px_4()
-                                .py_1p5()
-                                .border_b_1()
-                                .border_color(c(pal::LINE))
-                                .text_xs()
-                                .text_color(c(pal::AMBER))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(pal::HOVER)))
-                                .child(tf("{n} more waiting", &[("n", &more)]))
-                                .on_click(cx.listener(|this, _, _, cx| this.open_inbox(cx))),
-                        )
-                    })
-                    .child(input_row);
-                // Workspace は T3 Code の詳細の欄と同じく、会話の領域の右上に浮かせたカード（幅 280、右と上から 12、角丸 16、白 10% の縁）。
-                // 会話の列はカードの左端から 32 離して避ける。差分は画面の右端に付けた欄（タブ付き、左の境目で幅を変える）に出す
                 let view = window.viewport_size();
                 let wide = f32::from(view.width) >= WS_MIN_WINDOW;
-                let has_split = self.split_bot.as_ref().is_some_and(|s| sel.as_ref() != Some(s));
-                let ws_closing = self.ws_closed_at.filter(|at| !self.ws_open && at.elapsed() < MORPH);
-                // 2 Bot 分割中は Workspace カードを自動収納して会話が重ならないようにする
-                let card_shown = !has_split && sel.is_some() && wide && (self.ws_open || ws_closing.is_some());
-                let avoid = if !has_split && sel.is_some() && wide && self.ws_open { DETAILS_W + DETAILS_GAP + DETAILS_CLEARANCE } else { 0. };
-                let term_h = if sel.as_ref().is_some_and(|b| self.term_shown.contains(b)) { self.term_height } else { 0. };
-                let card = sel.clone().filter(|_| card_shown).map(|bot| {
-                    let top = SIDE_TOP + DETAILS_GAP;
-                    div()
-                        .id("ws-card")
-                        .occlude()
-                        .absolute()
-                        .top(px(top))
-                        .right(px(DETAILS_GAP))
-                        .w(px(DETAILS_W))
-                        .max_h(px((f32::from(view.height) - top - DETAILS_GAP - term_h).max(160.)))
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .rounded(px(16.))
-                        .bg(c(pal::SIDEBAR))
-                        .border_1()
-                        .border_color(gpui::white().opacity(0.10))
-                        .shadow_lg()
-                        .child(self.render_ws_panel(&bot, cx))
-                        .with_animation(
-                            SharedString::from(ws_closing.map_or("ws-in".to_string(), |at| format!("ws-out-{at:?}"))),
-                            Animation::new(MORPH).with_easing(ease_out_quint()),
-                            move |d, t| {
-                                // 閉じるときは開くときの逆に、右へ少し滑らせながら消す
-                                let k = if ws_closing.is_some() { 1. - t } else { t };
-                                d.opacity(k).right(px(DETAILS_GAP - 8. * (1. - k)))
-                            },
-                        )
-                        .into_any_element()
-                });
-                let convo = v_flex()
-                    .size_full()
-                    .relative()
-                    // ファイルは会話の列のどこに落としても添付する（T3 Code と同じ）。持って重ねている間は列を少し明るくする
-                    .when(sel.is_some(), |d| {
-                        d.drag_over::<ExternalPaths>(|s, _, _, _| s.bg(c(pal::HOVER)))
-                            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.attach_paths(paths.paths().to_vec(), cx)))
-                    })
-                    .child(self.render_header())
-                    .when(sel.is_none(), |d| d.children(self.render_distro_choice(cx).map(centered)))
-                    .when(sel.is_none(), |d| d.children(self.render_setup(cx).map(centered)))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .pr(px(avoid))
-                            .children(self.render_find(cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .relative()
-                                    .child(list(self.list.clone(), cx.processor(Self::render_row)).size_full().pb_4())
-                                    .children(self.render_marks(cx))
-                                    .children(self.render_jump_latest(cx)),
-                            )
-                            .children(self.render_activity().map(centered))
-                            .children(sel.as_ref().and_then(|b| self.render_queue(b, cx)).map(centered))
-                            .when(sel.is_some(), |d| {
-                                d.child(centered(v_flex().px_6().pb_4().pt_2().gap_1p5().child(div().relative().child(composer).children(popups)).children(self.render_info_row(cx))))
-                            }),
-                    )
-                    .children(term)
-                    .children(card);
+                let sel = self.model.selected_bot().map(|b| b.bot_id.clone());
                 // 境目は上端の帯の中でもつかむ場所にしない（occlude）
-                let handle = div()
-                    .id("panel-resize")
-                    .occlude()
-                    .absolute()
-                    .left(px(-3.))
-                    .top_0()
-                    .h_full()
-                    .w(px(6.))
-                    .cursor_col_resize()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                let handle = div().id("panel-resize").occlude().absolute().left(px(-3.)).top_0().h_full().w(px(6.)).cursor_col_resize().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
                         this.drag = Some(Drag::Panel);
                         cx.stop_propagation();
-                    }));
+                    }),
+                );
                 let panel_w = self.ws_width;
                 let side = self.diff_pane.as_ref().filter(|p| wide && sel.as_ref() == Some(&p.bot_id)).map(|p| {
-                    // T3 Code の右の欄: 52px の帯にタブ（h-6、角丸 6、左 6 右 8、12px、選んでいるタブは白 4% の背景）
                     let tabs = h_flex().h(px(SIDE_TOP)).flex_none().pl_2().pr_3().items_center().child(
                         h_flex()
                             .h(px(24.))
@@ -2900,43 +3188,11 @@ impl Render for BotnessApp {
                         .child(handle)
                         .into_any_element()
                 });
-                side_w = if side.is_some() { panel_w } else { 0. };
-                // 右の欄が無ければ、右ペインはウィンドウの右端まで来るので、見出しのボタンをウィンドウのボタンの左に寄せる
-                let split_pane = self.render_split_pane(OWN_TITLEBAR && side.is_none(), window, cx);
-                let main_area = if let Some(sp) = split_pane {
-                    let avail = (f32::from(view.width) - SIDEBAR_W - side_w).max(400.);
-                    let left_w = (avail * self.split_ratio).clamp(260., (avail - 260.).max(260.));
-                    // メイン Bot のツールバーが右ペインの Swap / × に重ならないよう、右ペイン分だけ左へ寄せる
-                    side_w += (avail - left_w).max(0.);
-                    let split_handle = h_flex()
-                        .id("split-resize")
-                        .occlude()
-                        .w(px(7.))
-                        .h_full()
-                        .flex_none()
-                        .justify_center()
-                        .cursor_col_resize()
-                        .child(div().w(px(1.)).h_full().bg(c(pal::LINE)))
-                        .hover(|s| s.bg(c(pal::TEXT).opacity(0.08)))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                            this.drag = Some(Drag::Split);
-                            cx.stop_propagation();
-                        }));
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(div().w(px(left_w)).flex_none().min_w_0().h_full().child(convo))
-                        .child(split_handle)
-                        .child(div().flex_1().min_w_0().h_full().child(sp))
-                        .into_any_element()
-                } else {
-                    div().flex_1().min_w_0().h_full().child(convo).into_any_element()
-                };
-                h_flex().size_full().child(main_area).children(side).into_any_element()
+                let main_area = self.render_split_workspace(OWN_TITLEBAR && side.is_none(), window, cx);
+                h_flex().size_full().child(div().flex_1().min_w_0().h_full().child(main_area)).children(side).into_any_element()
             }
         };
-        // 画面を切り替えたら、新しい中身を浮かび上がらせる
+        // 画面を切り替えたら、新しい中身を浮かび上がらせる（複数ペイン分割中のフォーカス移動では画面全体を揺らさない）
         let page = if self.app_settings {
             "settings".to_string()
         } else if self.review.is_some() {
@@ -2949,12 +3205,35 @@ impl Render for BotnessApp {
             "usage".into()
         } else if self.tasks_page {
             "tasks".into()
+        } else if self.settings.is_some() {
+            format!("bot-settings-{}", self.settings.clone().unwrap_or_default())
+        } else if self.is_split() {
+            "split-workspace".into()
         } else {
-            format!("bot-{}-{}", self.model.selected.clone().unwrap_or_default(), self.settings.is_some())
+            format!("bot-{}", self.model.selected.clone().unwrap_or_default())
         };
+        let on_overlay_page =
+            self.app_settings || self.review.is_some() || self.activity_page || self.inbox || self.usage_page || self.tasks_page || self.settings.is_some();
+        let overlay_preview = (on_overlay_page && cx.has_active_drag()).then(|| self.render_overlay_page_drop_preview(cx)).flatten();
         let column = div()
             .size_full()
+            .relative()
+            .when(on_overlay_page, |d| {
+                d.on_drag_move(cx.listener(|this, ev: &DragMoveEvent<DragBot>, _, cx| {
+                    let inside = ev.bounds.contains(&ev.event.position);
+                    let next = inside.then(|| {
+                        let drag = ev.drag(cx);
+                        (drag.label.clone(), drag.color_id.clone(), drag.color.clone(), drag.icon.clone())
+                    });
+                    if this.overlay_drop_hover != next {
+                        this.overlay_drop_hover = next;
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(|this, drag: &DragBot, window, cx| this.on_overlay_page_drop_bot(drag, window, cx)))
+            })
             .child(column)
+            .children(overlay_preview)
             .with_animation(SharedString::from(format!("page-{page}")), Animation::new(MORPH).with_easing(ease_out_quint()), |d, t| {
                 d.opacity(t).relative().top(px(6. * (1. - t)))
             })
@@ -2967,23 +3246,17 @@ impl Render for BotnessApp {
             self.sel_from = Some((self.sel_ix, std::time::Instant::now()));
             self.sel_ix = sel_ix;
         }
-        // 右上の操作ボタン（全体の設定画面では出さない）
-        let toolbar = if self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page { None } else { self.render_toolbar(cx) };
-        // 右の欄が無ければ、操作ボタンはウィンドウのボタンの左に置く
-        let caption_room = if OWN_TITLEBAR && side_w == 0. { 3. * CAPTION_W } else { 0. };
-        h_flex()
+        v_flex()
             .size_full()
             .bg(c(pal::BG))
             .text_color(c(pal::TEXT))
+            .relative()
             // つかむ場所は一番奥に置き、帯の中の押せる要素は occlude で手前に重ねる
             .when(OWN_TITLEBAR, |d| d.child(titlebar_drag(window)))
-            .child(self.render_sidebar(cx))
-            .child(div().flex_1().h_full().min_w_0().child(column))
-            .relative()
-            .when_some(toolbar, |d, t| d.child(div().id("toolbar").occlude().absolute().top(px(TOOLBAR_TOP)).right(px(side_w + WS_MARGIN + caption_room)).child(t)))
+            .child(h_flex().flex_1().min_h_0().w_full().child(self.render_sidebar(cx)).child(div().flex_1().h_full().min_w_0().child(column)))
+            .child(self.render_status_bar(cx))
             .when(OWN_TITLEBAR, |d| d.child(caption_buttons(window)))
-            .children(self.render_toast(cx))
-            // 右の欄の幅と端末の高さを、境目のドラッグに合わせて変える
+            // 右の欄の幅・端末の高さ・任意の分割境界を、ドラッグに合わせて変える
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 let Some(drag) = this.drag else { return };
                 if ev.pressed_button != Some(MouseButton::Left) {
@@ -2993,30 +3266,61 @@ impl Render for BotnessApp {
                 let view = window.viewport_size();
                 match drag {
                     Drag::Panel => this.ws_width = (f32::from(view.width) - f32::from(ev.position.x)).clamp(320., 960.),
-                    Drag::Term => this.term_height = (f32::from(view.height) - f32::from(ev.position.y)).clamp(120., f32::from(view.height) * 0.7),
-                    Drag::Split => {
-                        let sw = if this.diff_pane.is_some() { this.ws_width } else { 0. };
-                        let avail = (f32::from(view.width) - SIDEBAR_W - sw).max(400.);
-                        let x = f32::from(ev.position.x) - SIDEBAR_W;
-                        this.split_ratio = (x / avail).clamp(0.25, 0.75);
+                    Drag::Term => {
+                        this.term_height = (f32::from(view.height) - STATUS_BAR_H - f32::from(ev.position.y)).clamp(120., f32::from(view.height) * 0.7)
+                    }
+                    Drag::Split(split_id) => {
+                        let bounds = this.split_bounds.borrow().get(&split_id).copied();
+                        if let (Some(b), Some(axis)) = (bounds, this.pane_tree.axis_of(split_id)) {
+                            let ratio = match axis {
+                                SplitAxis::Horizontal => (f32::from(ev.position.x - b.origin.x)) / f32::from(b.size.width).max(1.),
+                                SplitAxis::Vertical => (f32::from(ev.position.y - b.origin.y)) / f32::from(b.size.height).max(1.),
+                            };
+                            this.pane_tree.set_ratio(split_id, ratio);
+                        }
                     }
                 }
                 cx.notify();
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| {
-                // ドラッグで変えた大きさは、次に開いたときも使う
-                if this.drag.take().is_some() {
-                    let _ = botness_client::save_setting("panel_width", &this.ws_width.to_string());
-                    let _ = botness_client::save_setting("term_height", &this.term_height.to_string());
-                }
-            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.drop_preview.take().is_some()
+                        || this.root_drop_preview.take().is_some()
+                        || this.dragging_pane.take().is_some()
+                        || this.sidebar_drop_hover
+                        || this.overlay_drop_hover.take().is_some()
+                    {
+                        this.sidebar_drop_hover = false;
+                        cx.notify();
+                    }
+                    // ドラッグで変えた大きさは、次に開いたときも使う
+                    if let Some(drag) = this.drag.take() {
+                        match drag {
+                            Drag::Split(_) => this.save_split_layout(),
+                            _ => {
+                                let _ = botness_client::save_setting("panel_width", &this.ws_width.to_string());
+                                let _ = botness_client::save_setting("term_height", &this.term_height.to_string());
+                            }
+                        }
+                    }
+                }),
+            )
             .children(self.palette_open.then(|| self.render_palette(cx)))
+            .children(self.repo_modal.open.then(|| self.render_repo_modal(cx)))
+            .children(self.new_bot_modal.open.then(|| self.render_new_bot_modal(cx)))
             // キーボードの操作（割り当ては keys.rs）
             .key_context("BotnessApp")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &crate::keys::CommandPalette, window, cx| {
-                if this.palette_open { this.close_palette(window, cx) } else { this.open_palette(window, cx) }
-            }))
+            .on_action(cx.listener(
+                |this, _: &crate::keys::CommandPalette, window, cx| {
+                    if this.palette_open {
+                        this.close_palette(window, cx)
+                    } else {
+                        this.open_palette(window, cx)
+                    }
+                },
+            ))
             .on_action(cx.listener(|this, _: &crate::keys::FindInConversation, window, cx| this.open_find(window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::OpenEvents, _, cx| this.open_activity(cx)))
             .on_action(cx.listener(|this, _: &crate::keys::OpenInbox, _, cx| this.open_inbox(cx)))
@@ -3028,6 +3332,19 @@ impl Render for BotnessApp {
             .on_action(cx.listener(|this, a: &crate::keys::JumpToBot, window, cx| this.jump_bot(a.0, window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::SwitchModel, window, cx| this.toggle_model_picker(window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::CycleMode, _, cx| this.cycle_permission_mode(cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::SplitRight, window, cx| {
+                let next = this.pick_default_split_bot();
+                this.split_pane(this.active_pane, SplitAxis::Horizontal, next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::keys::SplitDown, window, cx| {
+                let next = this.pick_default_split_bot();
+                this.split_pane(this.active_pane, SplitAxis::Vertical, next, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::keys::ClosePane, window, cx| {
+                this.close_pane(this.active_pane, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &crate::keys::NextPane, window, cx| this.cycle_pane(1, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::keys::PrevPane, window, cx| this.cycle_pane(-1, window, cx)))
     }
 }
 
@@ -3052,7 +3369,14 @@ mod tests {
     fn marks_point_at_human_messages_with_the_reply_after_them() {
         use super::{gist, human_marks, Mark};
         use serde_json::json;
-        let e = |seq: u64, role: &str, payload: serde_json::Value| botness_protocol::TimelineEntry { seq, turn: 1, role: role.into(), payload, lifecycle: json!("Active"), created_at: 0 };
+        let e = |seq: u64, role: &str, payload: serde_json::Value| botness_protocol::TimelineEntry {
+            seq,
+            turn: 1,
+            role: role.into(),
+            payload,
+            lifecycle: json!("Active"),
+            created_at: 0,
+        };
         let call = |id: &str| json!([{"id": id, "name": "bash", "arguments": "{}"}]);
         let tl = vec![
             e(1, "user", json!({"source": "user", "text": "[shared_context updates]\n#1 @qa fact: x\n\n## ゲームを4本作って\n- 日本語で"})),
@@ -3109,7 +3433,15 @@ mod tests {
     #[test]
     fn a_bot_is_unread_after_a_reply_newer_than_what_was_seen() {
         use super::unseen_reply;
-        let ev = |at: i64, bot: &str, kind: &str| botness_protocol::ActivityEvent { at, bot_id: bot.into(), kind: kind.into(), title: String::new(), text: String::new(), item_id: None, seq: None };
+        let ev = |at: i64, bot: &str, kind: &str| botness_protocol::ActivityEvent {
+            at,
+            bot_id: bot.into(),
+            kind: kind.into(),
+            title: String::new(),
+            text: String::new(),
+            item_id: None,
+            seq: None,
+        };
         let events = vec![ev(30, "a", "woke:schedule"), ev(20, "a", "replied"), ev(10, "a", "replied"), ev(25, "b", "replied")];
         // 見た後の返答があれば、その時刻（返答以外の出来事は数えない）
         assert_eq!(unseen_reply(&events, "a", Some(15), 0), Some(20));

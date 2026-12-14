@@ -42,9 +42,10 @@ pub(super) fn usage_table(head: &'static str, rows: Vec<(String, UsageSum)>) -> 
     };
     v_flex()
         .child(line(vec![head.into(), t("Calls").into(), t("Input").into(), t("Output").into(), t("Cache read").into(), t("Cost").into()], false).text_xs())
-        .children(rows.into_iter().map(|(k, s)| {
-            line(vec![k, s.calls.to_string(), fmt_tokens(s.input), fmt_tokens(s.output), fmt_tokens(s.cache_read), fmt_cost(s.cost)], true)
-        }))
+        .children(
+            rows.into_iter()
+                .map(|(k, s)| line(vec![k, s.calls.to_string(), fmt_tokens(s.input), fmt_tokens(s.output), fmt_tokens(s.cache_read), fmt_cost(s.cost)], true)),
+        )
 }
 
 /// 数を入れた丸い札。判断待ちの数は琥珀
@@ -66,7 +67,7 @@ pub(super) fn badge(n: usize, amber: bool) -> Div {
 
 /// 選択肢を枠に入れて並べる（設定の言語・テーマ・承認モードなど）。中身は segment で作る
 pub(super) fn segmented(options: impl IntoIterator<Item = AnyElement>) -> Div {
-    h_flex().p_0p5().gap_0p5().rounded(px(8.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(options)
+    h_flex().flex_wrap().p_0p5().gap_0p5().rounded(px(8.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(options)
 }
 
 /// segmented の選択肢 1 つ。選んでいるものは背景を上げる
@@ -83,23 +84,6 @@ pub(super) fn segment(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .cursor_pointer()
         .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
         .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
-}
-
-/// 入力欄の右に置くアイコンだけのボタン（30px 角）。送信は明るい色で塗る（琥珀は判断待ちだけに使う）。何のボタンかはツールチップで出す
-pub(super) fn composer_button(id: &'static str, icon: impl Into<Icon>, tip: &'static str, primary: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(30.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(8.))
-        .cursor_pointer()
-        .when(primary, |d| d.bg(c(pal::TEXT)).text_color(c(pal::BG)).hover(|s| s.bg(c(pal::MUTED))))
-        .when(!primary, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::SURFACE)).text_color(c(pal::TEXT))))
-        .child(Icon::new(icon).size_4())
-        .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
 }
 
 /// 文字だけの控えめなボタン。主操作だけ明るい色で塗る
@@ -205,21 +189,23 @@ pub(super) fn cleared_reason(r: &str) -> &'static str {
     }
 }
 
-/// Markdown として描く文（Bot の発言や人の発言）。選択してコピーできる。コードの枠には右上に写すボタンを置く
-pub(super) fn md(id: String, text: &str, window: &mut Window, cx: &mut App) -> TextView {
-    let style = TextViewStyle { is_dark: true, highlight_theme: cx.theme().highlight_theme.clone(), ..Default::default() }.paragraph_gap(rems(0.6));
-    TextView::markdown(SharedString::from(id), text.to_string(), window, cx).style(style).selectable(true).code_block_actions(|code, _, _| {
-        // 同じ文の中の枠ごとに、押した印を分ける
-        let code = code.code();
-        let mut h = std::hash::DefaultHasher::new();
-        std::hash::Hash::hash(&code, &mut h);
-        gpui_component::clipboard::Clipboard::new(SharedString::from(format!("code-{}", std::hash::Hasher::finish(&h)))).value(code)
-    })
+/// Markdown として描く文（Bot の発言・ファイルプレビュー・成果物要約など親幅いっぱいに折り返す箇所）。選択してコピーでき、コード枠の右上には写すボタンを置く
+pub(super) fn md(id: String, text: &str, window: &mut Window, cx: &mut App) -> markdown::MarkdownView {
+    markdown::MarkdownView::new(id, text, true, window, cx)
+}
+
+/// 人の発言の右寄せ吹き出し用の Markdown（短い 1 行発言では文字幅に縮み、長い文や表は吹き出し最大幅で折り返す）
+pub(super) fn md_bubble(id: String, text: &str, window: &mut Window, cx: &mut App) -> markdown::MarkdownView {
+    markdown::MarkdownView::new(id, text, false, window, cx)
 }
 
 /// 行（group）に乗せたときだけ出す、文を写すボタン。押すと 2 秒だけチェックの印になる（T3 Code の発言の下のボタン）
-pub(super) fn copy_button(id: String, text: String, group: &'static str) -> AnyElement {
-    div().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(gpui_component::clipboard::Clipboard::new(SharedString::from(id)).value(text)).into_any_element()
+pub(super) fn copy_button(id: String, text: String, group: impl Into<SharedString>) -> AnyElement {
+    div()
+        .opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .child(gpui_component::clipboard::Clipboard::new(SharedString::from(id)).value(text))
+        .into_any_element()
 }
 
 /// Bot に渡した文を、botness が前に付けた共有コンテキストの更新と、依頼の本文に分ける。
@@ -564,7 +550,13 @@ pub(super) fn image_from(mime: &str, data: &str) -> Option<std::sync::Arc<gpui::
     thread_local! {
         static CACHE: std::cell::RefCell<HashMap<u64, std::sync::Arc<gpui::Image>>> = Default::default();
     }
-    let key = { use std::hash::{Hash, Hasher}; let mut h = std::collections::hash_map::DefaultHasher::new(); data.len().hash(&mut h); data.get(..256).hash(&mut h); h.finish() };
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        data.len().hash(&mut h);
+        data.get(..256).hash(&mut h);
+        h.finish()
+    };
     if let Some(i) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return Some(i);
     }
@@ -595,7 +587,11 @@ pub(super) fn hover_time(at: i64, group: &'static str) -> Div {
 pub(super) fn clock_hm(ms: i64) -> String {
     use chrono::TimeZone;
     let Some(t) = chrono::Local.timestamp_millis_opt(ms).single() else { return String::new() };
-    if t.date_naive() == chrono::Local::now().date_naive() { t.format("%H:%M").to_string() } else { t.format("%m/%d").to_string() }
+    if t.date_naive() == chrono::Local::now().date_naive() {
+        t.format("%H:%M").to_string()
+    } else {
+        t.format("%m/%d").to_string()
+    }
 }
 
 /// 受信箱の項目の閉じ方

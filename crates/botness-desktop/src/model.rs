@@ -215,7 +215,12 @@ impl Model {
 
     /// 承認の段と成果物の項目のうち、まだ画像を頼んでいないものの分だけ頼む
     fn ask_item_images(&mut self) -> Vec<TuiToDaemon> {
-        let new: Vec<String> = self.items.iter().filter(|i| matches!(i.kind.as_str(), "gate" | "deliverable") && !self.item_images.contains_key(&i.item_id)).map(|i| i.item_id.clone()).collect();
+        let new: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind.as_str(), "gate" | "deliverable") && !self.item_images.contains_key(&i.item_id))
+            .map(|i| i.item_id.clone())
+            .collect();
         new.into_iter()
             .map(|item_id| {
                 self.item_images.insert(item_id.clone(), vec![]);
@@ -469,16 +474,23 @@ impl Model {
             | DaemonToTui::Models { .. }
             | DaemonToTui::TermOutput { .. }
             | DaemonToTui::TermExit { .. }
+            | DaemonToTui::TermSessions { .. }
             | DaemonToTui::PushKey { .. }
             | DaemonToTui::Activity { .. }
             | DaemonToTui::Checkpoints { .. }
             | DaemonToTui::Rewound { .. } => {}
             // 設定の編集画面（app.rs）が受け取る
             DaemonToTui::BotConfig { .. }
+            | DaemonToTui::BotFiles { .. }
             | DaemonToTui::Secrets { .. }
             | DaemonToTui::GlobalConfig { .. }
             | DaemonToTui::Workspace { .. }
             | DaemonToTui::RepoDiff { .. }
+            | DaemonToTui::WorkspaceFile { .. }
+            | DaemonToTui::GitActionDone { .. }
+            | DaemonToTui::PullRequestReady { .. }
+            | DaemonToTui::HostRepos { .. }
+            | DaemonToTui::FanoutStarted { .. }
             | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. }
             | DaemonToTui::Found { .. } => {}
@@ -626,7 +638,20 @@ mod tests {
     use serde_json::json;
 
     fn bot(id: &str) -> BotSummary {
-        BotSummary { bot_id: id.into(), name: id.into(), status: BotStatus::Idle, model_id: "m".into(), open_blocking_items: 0, color: None, icon: None, permission_mode: "ask".into(), provider_name: String::new(), harness: String::new(), group: String::new(), context_window: 0 }
+        BotSummary {
+            bot_id: id.into(),
+            name: id.into(),
+            status: BotStatus::Idle,
+            model_id: "m".into(),
+            open_blocking_items: 0,
+            color: None,
+            icon: None,
+            permission_mode: "ask".into(),
+            provider_name: String::new(),
+            harness: String::new(),
+            group: String::new(),
+            context_window: 0,
+        }
     }
     fn entry(seq: u64, role: &str, payload: serde_json::Value) -> TimelineEntry {
         TimelineEntry { seq, turn: 1, role: role.into(), payload, lifecycle: json!("Active"), created_at: 0 }
@@ -676,7 +701,10 @@ mod tests {
         m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![changed] });
         assert!(m.touched);
         // 再度の Snapshot では選択を保つ
-        assert!(matches!(&m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] })[..], [TuiToDaemon::GetUsage { .. }]));
+        assert!(matches!(
+            &m.apply(DaemonToTui::Snapshot { bots: vec![bot("a"), bot("b")], open_items: vec![], shared_tasks: vec![] })[..],
+            [TuiToDaemon::GetUsage { .. }]
+        ));
     }
 
     #[test]
@@ -732,7 +760,15 @@ mod tests {
         let mut m = Model::new();
         m.apply(DaemonToTui::Snapshot { bots: vec![bot("a")], open_items: vec![], shared_tasks: vec![] });
         let note = json!({"text": "[botness] note", "source": "system"});
-        m.apply(DaemonToTui::BotTimeline { bot_id: "a".into(), entries: vec![entry(1, "user", json!({"text": "do"})), entry(2, "assistant", json!({"text": "I will"})), entry(3, "user", note.clone()), entry(4, "assistant", json!({"text": "done"}))] });
+        m.apply(DaemonToTui::BotTimeline {
+            bot_id: "a".into(),
+            entries: vec![
+                entry(1, "user", json!({"text": "do"})),
+                entry(2, "assistant", json!({"text": "I will"})),
+                entry(3, "user", note.clone()),
+                entry(4, "assistant", json!({"text": "done"})),
+            ],
+        });
         assert_eq!(m.rows(), vec![Row::Entry(1), Row::Group { seqs: vec![2, 3, 4], live: false }]);
     }
 
@@ -813,7 +849,10 @@ mod tests {
         };
         let rows = [row("2026-12-05", "a", None), row("2026-12-05", "b", Some(0.5)), row("2026-12-04", "a", Some(0.25))];
         let by_day = usage_by(&rows, |r| r.day.clone());
-        assert_eq!(by_day.iter().map(|(d, s)| (d.as_str(), s.calls, s.cost)).collect::<Vec<_>>(), [("2026-12-05", 2, Some(0.5)), ("2026-12-04", 1, Some(0.25))]);
+        assert_eq!(
+            by_day.iter().map(|(d, s)| (d.as_str(), s.calls, s.cost)).collect::<Vec<_>>(),
+            [("2026-12-05", 2, Some(0.5)), ("2026-12-04", 1, Some(0.25))]
+        );
         assert_eq!(usage_by(&rows[..1], |r| r.bot_id.clone())[0].1.cost, None, "no price, no cost");
     }
 }

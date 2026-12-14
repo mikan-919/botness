@@ -1,23 +1,76 @@
-//! 人が使う端末。Bot のコンテナで bash を `docker exec -it` で動かし、ホスト側の PTY で入出力を接続へ中継する。
-//! Bot のコマンドと同じ利用者（EXEC_UID とホストの GID）で、作業場所（focus）から始める
+//! 人が使う永続コンテナ端末。Bot のコンテナで bash を `docker exec -it` で動かし、ホスト側の PTY で入出力を中継する。
+//!
+//! クライアント接続が切れたりデスクトップアプリを再起動しても PTY は閉じず、直近の出力をリングバッファ（256 KiB）に保持し続ける。
+//! セッションが破棄されるのは、明示的な `TermClose`・Bot コンテナの停止（`StopBot` / `DeleteBot`）・`botnessd` 終了時のみ。
 
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use base64::Engine as _;
+use botness_protocol::{DaemonToTui, TermSummary};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+
+/// 再接続時にスクロールバックごと画面を復元するために保持する PTY 出力リングバッファ上限（256 KiB）
+const TERM_BUFFER_CAP: usize = 256 * 1024;
 
 struct Term {
+    seq: u64,
     bot_id: String,
-    master: File,
-    child: Child,
+    cols: u16,
+    rows: u16,
+    exited: bool,
+    buffer: VecDeque<u8>,
+    proc: Option<(File, Child)>,
+}
+
+impl Term {
+    fn summary(&self, id: &str) -> TermSummary {
+        let mut raw = Vec::with_capacity(self.buffer.len());
+        let (a, b) = self.buffer.as_slices();
+        raw.extend_from_slice(a);
+        raw.extend_from_slice(b);
+        TermSummary {
+            term_id: id.to_string(),
+            bot_id: self.bot_id.clone(),
+            cols: self.cols,
+            rows: self.rows,
+            exited: self.exited,
+            buffer: base64::engine::general_purpose::STANDARD.encode(&raw),
+        }
+    }
+}
+
+fn push_ring(buf: &mut VecDeque<u8>, chunk: &[u8], cap: usize) {
+    if chunk.len() >= cap {
+        buf.clear();
+        let mut start = chunk.len() - cap;
+        let scan_end = (start + 256).min(chunk.len());
+        if let Some(rel_nl) = chunk[start..scan_end].iter().position(|&b| b == b'\n') {
+            start += rel_nl + 1;
+        }
+        buf.extend(&chunk[start..]);
+        return;
+    }
+    let total = buf.len() + chunk.len();
+    if total > cap {
+        let mut drop_n = total - cap;
+        // 可能な限り改行位置に揃えて先頭を切り詰め、再接続時の先頭行崩れを防ぐ
+        let scan_limit = (drop_n + 256).min(buf.len());
+        if let Some(rel_nl) = (drop_n..scan_limit).find(|&i| buf.get(i) == Some(&b'\n')) {
+            drop_n = rel_nl + 1;
+        }
+        buf.drain(..drop_n.min(buf.len()));
+    }
+    buf.extend(chunk);
 }
 
 #[derive(Default)]
-pub struct Terms(Mutex<HashMap<String, Term>>);
+pub struct Terms(Mutex<(u64, HashMap<String, Term>)>);
 
 /// runner と同じ規則の EXEC_UID（ホストの UID と重ならないもの）とホストの GID
 fn exec_user() -> String {
@@ -26,7 +79,8 @@ fn exec_user() -> String {
 }
 
 impl Terms {
-    /// 開く。out は出力ごとに呼ぶ（false を返したら接続が切れたとみて閉じる）。exit は終わったときに一度呼ぶ
+    /// 新しい端末を開く（すでに同じ `id` が存在していれば複製せず既存セッションを返す）。
+    /// 出力と終了は `events` ブロードキャストへ流すため、クライアントが切断しても PTY は生き続ける。
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         self: &Arc<Self>,
@@ -36,9 +90,16 @@ impl Terms {
         cwd: &str,
         cols: u16,
         rows: u16,
-        out: impl Fn(&[u8]) -> bool + Send + 'static,
-        exit: impl FnOnce() + Send + 'static,
-    ) -> Result<()> {
+        events: broadcast::Sender<DaemonToTui>,
+    ) -> Result<bool> {
+        {
+            let g = self.0.lock().unwrap();
+            if g.1.contains_key(&id) {
+                drop(g);
+                let _ = self.resize(&id, cols, rows);
+                return Ok(false);
+            }
+        }
         let (mut m, mut s) = (0, 0);
         let ws = libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 };
         if unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) } != 0 {
@@ -66,50 +127,126 @@ impl Terms {
         let child = cmd.spawn().context("run docker exec")?;
         drop(cmd);
         let mut reader = master.try_clone()?;
-        self.0.lock().unwrap().insert(id.clone(), Term { bot_id, master, child });
+        {
+            let mut g = self.0.lock().unwrap();
+            g.0 += 1;
+            let seq = g.0;
+            g.1.insert(
+                id.clone(),
+                Term { seq, bot_id, cols: cols.max(1), rows: rows.max(1), exited: false, buffer: VecDeque::new(), proc: Some((master, child)) },
+            );
+        }
         let terms = self.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) if !out(&buf[..n]) => break,
-                    Ok(_) => {}
+                    Ok(n) => {
+                        let alive = {
+                            let mut g = terms.0.lock().unwrap();
+                            match g.1.get_mut(&id) {
+                                Some(t) => {
+                                    push_ring(&mut t.buffer, &buf[..n], TERM_BUFFER_CAP);
+                                    true
+                                }
+                                None => false,
+                            }
+                        };
+                        if !alive {
+                            return;
+                        }
+                        let _ = events.send(DaemonToTui::TermOutput { term_id: id.clone(), data: base64::engine::general_purpose::STANDARD.encode(&buf[..n]) });
+                    }
                 }
             }
-            terms.close(&id);
-            exit();
+            let notify_exit = {
+                let mut g = terms.0.lock().unwrap();
+                if let Some(t) = g.1.get_mut(&id) {
+                    t.exited = true;
+                    if let Some((_master, mut child)) = t.proc.take() {
+                        let _ = child.wait();
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if notify_exit {
+                let _ = events.send(DaemonToTui::TermExit { term_id: id });
+            }
         });
-        Ok(())
+        Ok(true)
     }
 
     pub fn write(&self, id: &str, data: &[u8]) -> Result<()> {
         let mut g = self.0.lock().unwrap();
-        let t = g.get_mut(id).context("no such terminal")?;
-        t.master.write_all(data)?;
+        let t = g.1.get_mut(id).context("no such terminal")?;
+        let (master, _) = t.proc.as_mut().context("terminal has exited")?;
+        master.write_all(data)?;
         Ok(())
     }
 
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<()> {
-        let g = self.0.lock().unwrap();
-        let t = g.get(id).context("no such terminal")?;
-        let ws = libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 };
-        if unsafe { libc::ioctl(t.master.as_raw_fd(), libc::TIOCSWINSZ, &ws) } < 0 {
-            bail!("resize: {}", std::io::Error::last_os_error());
+        let mut g = self.0.lock().unwrap();
+        let t = g.1.get_mut(id).context("no such terminal")?;
+        t.cols = cols.max(1);
+        t.rows = rows.max(1);
+        if let Some((master, _)) = t.proc.as_ref() {
+            let ws = libc::winsize { ws_row: t.rows, ws_col: t.cols, ws_xpixel: 0, ws_ypixel: 0 };
+            if unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) } < 0 {
+                bail!("resize: {}", std::io::Error::last_os_error());
+            }
         }
         Ok(())
     }
 
-    /// 指定した Bot に対して人が端末を開いているか（アイドル休止の抑止に使う）
+    /// 指定した Bot に対して稼働中の端末があるか（アイドル休止の抑止に使う）
     pub fn has_open_for(&self, bot_id: &str) -> bool {
-        self.0.lock().unwrap().values().any(|t| t.bot_id == bot_id)
+        self.0.lock().unwrap().1.values().any(|t| t.bot_id == bot_id && !t.exited)
     }
 
-    /// 止めて忘れる。読み取り側は PTY が閉じて終わり、exit を呼ぶ
+    /// 現在保持している全端末セッションの概要とスクロールバック（作成順）
+    pub fn summaries(&self) -> Vec<TermSummary> {
+        let g = self.0.lock().unwrap();
+        let mut items: Vec<(u64, TermSummary)> = g.1.iter().map(|(id, t)| (t.seq, t.summary(id))).collect();
+        items.sort_by_key(|(seq, _)| *seq);
+        items.into_iter().map(|(_, s)| s).collect()
+    }
+
+    /// 明示的に端末セッションを終了して破棄する
     pub fn close(&self, id: &str) {
-        if let Some(mut t) = self.0.lock().unwrap().remove(id) {
-            let _ = t.child.kill();
-            let _ = t.child.wait();
+        let proc = self.0.lock().unwrap().1.remove(id).and_then(|t| t.proc);
+        if let Some((_master, mut child)) = proc {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+    }
+
+    /// Bot コンテナの停止・削除時に、その Bot に紐づく全端末セッションを閉じて回収する
+    pub fn close_for_bot(&self, bot_id: &str) {
+        let procs: Vec<(File, Child)> = {
+            let mut g = self.0.lock().unwrap();
+            let ids: Vec<String> = g.1.iter().filter(|(_, t)| t.bot_id == bot_id).map(|(id, _)| id.clone()).collect();
+            ids.into_iter().filter_map(|id| g.1.remove(&id).and_then(|t| t.proc)).collect()
+        };
+        for (_master, mut child) in procs {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_ring;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn ring_buffer_caps_size_and_aligns_to_newline() {
+        let mut buf = VecDeque::new();
+        push_ring(&mut buf, b"first line\nsecond line\nthird line\n", 26);
+        let s = String::from_utf8(buf.into_iter().collect()).unwrap();
+        assert_eq!(s, "second line\nthird line\n");
     }
 }
