@@ -50,6 +50,7 @@ impl BotnessApp {
             Cmd::NewBot => IconName::Plus.into(),
             Cmd::BotSoul => Ico::Brain.into(),
             Cmd::BotMemory => Ico::FileText.into(),
+            Cmd::BotRoutines => Ico::Refresh.into(),
             Cmd::OpenEditor => Ico::Code.into(),
             Cmd::Find => IconName::Search.into(),
             Cmd::Checkpoint => IconName::Undo2.into(),

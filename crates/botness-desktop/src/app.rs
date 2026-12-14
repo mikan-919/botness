@@ -31,6 +31,7 @@ mod helpers;
 mod markdown;
 mod overlays;
 mod pages;
+mod routines;
 pub(crate) mod slash;
 mod split;
 mod theme;
@@ -39,6 +40,7 @@ mod workspace;
 use ade::*;
 pub use helpers::bot_color;
 use helpers::*;
+use routines::*;
 use split::*;
 /// 色。地は深みのあるグラファイト、文字は陶器色、琥珀は判断待ちだけ
 pub mod pal {
@@ -281,6 +283,7 @@ pub struct BotnessApp {
     bot_file_preview: bool,
     bot_files: (String, String, String),
     bot_file_input: Entity<InputState>,
+    routines: RoutineStudio,
     saving: bool,
     settings_input: Entity<InputState>,
     /// Bot の設定画面の秘密の値: 入っている名前（値は受け取らない）、名前と値の入力欄、保存の返事待ちの名前
@@ -566,6 +569,18 @@ impl BotnessApp {
         ];
         let new_bot_modal = NewBotModal { open: false, template: "builder", id_input: nb_id_input, name_input: nb_name_input, _subs: nb_subs };
         let bot_file_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let routine_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("routine-name (a-z 0-9 _ -)")));
+        let routine_body_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
+        let routines = RoutineStudio {
+            items: vec![],
+            errors: vec![],
+            selected: None,
+            creating_new: false,
+            preview: true,
+            confirm_delete: None,
+            name_input: routine_name_input,
+            body_input: routine_body_input,
+        };
         let subs = vec![
             root_prompt_sub,
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -789,6 +804,7 @@ impl BotnessApp {
             bot_file_preview: true,
             bot_files: (String::new(), String::new(), String::new()),
             bot_file_input,
+            routines,
             saving: false,
             settings_input,
             secret_names: Vec::new(),
@@ -1123,14 +1139,15 @@ impl BotnessApp {
                 DaemonToTui::WorkspaceFile { bot_id, request_id, path, content, total_lines, binary } => {
                     self.on_workspace_file_event(&bot_id, &request_id, path, content, total_lines, binary);
                 }
-                DaemonToTui::BotFiles { bot_id, soul, memory, agents } => {
+                DaemonToTui::BotFiles { bot_id, soul, memory, agents, routines, routine_errors } => {
                     if self.settings.as_ref() == Some(&bot_id) {
                         self.bot_files = (soul, memory, agents);
-                        if self.settings_tab > 0 {
+                        if self.settings_tab > 0 && self.settings_tab < 4 {
                             let txt = self.bot_file_content_for_tab(self.settings_tab).to_string();
                             self.bot_file_preview = !txt.trim().is_empty();
                             self.bot_file_input.update(cx, |s, cx| set_text_end(s, txt, window, cx));
                         }
+                        self.on_routines_loaded(routines, routine_errors, window, cx);
                     }
                 }
                 DaemonToTui::GitActionDone { bot_id, summary, .. } => {
@@ -1818,6 +1835,12 @@ impl BotnessApp {
             "/memory" => {
                 if let Some(bot) = self.model.selected.clone() {
                     self.open_settings_tab(bot, 2, window, cx);
+                }
+                true
+            }
+            "/routines" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.open_settings_tab(bot, 4, window, cx);
                 }
                 true
             }
@@ -2747,6 +2770,7 @@ impl BotnessApp {
             v.push((t("Stash the draft").into(), "/stash".into(), Cmd::Stash));
             v.push((t("SOUL.md (Role)").into(), "/soul".into(), Cmd::BotSoul));
             v.push((t("MEMORY.md (Memory)").into(), "/memory".into(), Cmd::BotMemory));
+            v.push((t("Routines").into(), "/routines".into(), Cmd::BotRoutines));
             v.push((t("Edit settings").into(), String::new(), Cmd::BotSettings));
             match b.status {
                 BotStatus::Running => v.push((t("Interrupt").into(), String::new(), Cmd::Interrupt)),
@@ -2857,6 +2881,7 @@ impl BotnessApp {
             Cmd::NewBot => self.open_new_bot_modal(window, cx),
             Cmd::BotSoul => self.open_settings_tab(bot, 1, window, cx),
             Cmd::BotMemory => self.open_settings_tab(bot, 2, window, cx),
+            Cmd::BotRoutines => self.open_settings_tab(bot, 4, window, cx),
             Cmd::OpenEditor => {
                 if let (Some(ed), Some(distro), Some(path)) = (self.editor, self.editor_distro(), self.ws.as_ref().map(|w| w.host_root.clone())) {
                     self.open_in_editor(ed, distro, path, cx);

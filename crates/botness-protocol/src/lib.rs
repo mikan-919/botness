@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -274,6 +274,26 @@ pub struct ProjectScript {
     pub cmd: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// Bot の定期ルーチン 1 件（`bots/<bot_id>/routines/<name>.md`）の概要と生ファイル全文
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoutineSummary {
+    pub name: String,
+    pub enabled: bool,
+    pub spec: String,
+    pub mode: String,
+    #[serde(default)]
+    pub watch: Option<String>,
+    #[serde(default)]
+    pub only_on_active_days: bool,
+    #[serde(default)]
+    pub next_run_ms: Option<i64>,
+    pub raw: String,
+    #[serde(default)]
+    pub prompt_body: String,
+    #[serde(default)]
+    pub parse_error: Option<String>,
 }
 
 /// 巻き戻し用チェックポイント（タイムライン位置 + git スナップショット）
@@ -573,7 +593,7 @@ pub enum TuiToDaemon {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         template: Option<String>,
     },
-    /// Bot の SOUL.md / MEMORY.md / AGENTS.md を BotFiles で返す
+    /// Bot の SOUL.md / MEMORY.md / AGENTS.md と定期ルーチン一覧を BotFiles で返す
     GetBotFiles {
         bot_id: String,
     },
@@ -582,6 +602,17 @@ pub enum TuiToDaemon {
         bot_id: String,
         file: String,
         content: String,
+    },
+    /// Bot の定期ルーチン（`routines/<name>.md`）を保存（content が空なら削除）して schedules に即時同期し、BotFiles を返す
+    SaveRoutine {
+        bot_id: String,
+        name: String,
+        content: String,
+    },
+    /// Bot の定期ルーチン（`routines/<name>.md`）を無効状態でも今すぐ 1 回テスト実行する
+    RunRoutineNow {
+        bot_id: String,
+        name: String,
     },
     /// Bot を止めてコンテナと DB の行を消し、bots/<id> と workspaces/<id> を trash/ に移す
     DeleteBot {
@@ -885,6 +916,10 @@ pub enum DaemonToTui {
         soul: String,
         memory: String,
         agents: String,
+        #[serde(default)]
+        routines: Vec<RoutineSummary>,
+        #[serde(default)]
+        routine_errors: Vec<String>,
     },
     /// ListSecrets / SetSecret の結果。名前だけで、値は含めない。saved は SetSecret で保存した名前
     Secrets {

@@ -24,6 +24,7 @@ pub const COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/new", usage: "/new", desc: "Hire a new bot from a role template", takes_arg: false },
     SlashCmd { name: "/soul", usage: "/soul", desc: "View or edit this bot's SOUL.md role", takes_arg: false },
     SlashCmd { name: "/memory", usage: "/memory", desc: "View or edit this bot's MEMORY.md notes", takes_arg: false },
+    SlashCmd { name: "/routines", usage: "/routines", desc: "View, toggle, edit, or test-run this bot's scheduled routines", takes_arg: false },
     SlashCmd { name: "/split", usage: "/split [bot_id]", desc: "Split right with another bot", takes_arg: false },
     SlashCmd { name: "/vsplit", usage: "/vsplit [bot_id]", desc: "Split down with another bot", takes_arg: false },
     SlashCmd { name: "/unsplit", usage: "/unsplit", desc: "Close the active split pane", takes_arg: false },

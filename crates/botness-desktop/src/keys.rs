@@ -84,6 +84,7 @@ pub enum Cmd {
     NewBot,
     BotSoul,
     BotMemory,
+    BotRoutines,
     /// 選んでいる Bot の作業場所をエディタで開く
     OpenEditor,
     Find,

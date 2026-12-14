@@ -1213,6 +1213,14 @@ impl BotnessApp {
         self.fill_settings(String::new(), window, cx);
         self.bot_files = (String::new(), String::new(), String::new());
         self.bot_file_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.routines.items.clear();
+        self.routines.errors.clear();
+        self.routines.selected = None;
+        self.routines.creating_new = false;
+        self.routines.preview = true;
+        self.routines.confirm_delete = None;
+        self.routines.name_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.routines.body_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
         self.send(TuiToDaemon::ListSecrets { bot_id: bot.clone() });
         self.send(TuiToDaemon::GetBotFiles { bot_id: bot.clone() });
@@ -1252,7 +1260,7 @@ impl BotnessApp {
 
     pub(super) fn switch_settings_tab(&mut self, tab: u8, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_tab = tab;
-        if tab > 0 {
+        if tab > 0 && tab < 4 {
             let txt = self.bot_file_content_for_tab(tab).to_string();
             let is_empty = txt.trim().is_empty();
             self.bot_file_preview = !is_empty;
@@ -1269,7 +1277,7 @@ impl BotnessApp {
 
     pub(super) fn save_current_bot_file(&mut self, cx: &mut Context<Self>) {
         let Some(bot_id) = self.settings.clone() else { return };
-        if self.settings_tab == 0 {
+        if self.settings_tab == 0 || self.settings_tab >= 4 {
             return;
         }
         let file = Self::bot_file_name_for_tab(self.settings_tab).to_string();
@@ -1461,11 +1469,21 @@ impl BotnessApp {
         let file_name = Self::bot_file_name_for_tab(tab);
         let subtitle = if tab == 0 {
             tf("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", &[("bot", &bot)])
+        } else if tab == 4 {
+            tf("Schedule recurring or watched tasks in ~/.botness/bots/{bot}/routines/<name>.md.", &[("bot", &bot)])
         } else {
             tf("~/.botness/bots/{bot}/{file}. Changes take effect on the bot's next turn.", &[("bot", &bot), ("file", &file_name)])
         };
 
-        let tab_pill = |id: &'static str, label: &'static str, ix: u8| {
+        let routines_label: SharedString = if self.routines.items.is_empty() {
+            t("Routines").into()
+        } else {
+            let on = self.routines.items.iter().filter(|r| r.enabled).count();
+            let total = self.routines.items.len();
+            tf("Routines ({on}/{total})", &[("on", &on), ("total", &total)]).into()
+        };
+
+        let tab_pill = |id: &'static str, label: SharedString, ix: u8| {
             let on = tab == ix;
             div()
                 .id(id)
@@ -1495,13 +1513,14 @@ impl BotnessApp {
                     .bg(c(pal::SIDEBAR))
                     .border_1()
                     .border_color(c(pal::LINE))
-                    .child(tab_pill("st-tab-toml", t("Config (bot.toml)"), 0))
-                    .child(tab_pill("st-tab-soul", t("SOUL.md (Role)"), 1))
-                    .child(tab_pill("st-tab-mem", t("MEMORY.md (Memory)"), 2))
-                    .child(tab_pill("st-tab-agents", t("AGENTS.md (Rules)"), 3)),
+                    .child(tab_pill("st-tab-toml", t("Config (bot.toml)").into(), 0))
+                    .child(tab_pill("st-tab-soul", t("SOUL.md (Role)").into(), 1))
+                    .child(tab_pill("st-tab-mem", t("MEMORY.md (Memory)").into(), 2))
+                    .child(tab_pill("st-tab-agents", t("AGENTS.md (Rules)").into(), 3))
+                    .child(tab_pill("st-tab-routines", routines_label, 4)),
             )
             .child(div().flex_1())
-            .when(tab > 0, |d| {
+            .when(tab > 0 && tab < 4, |d| {
                 let preview = self.bot_file_preview;
                 d.child(
                     h_flex()
@@ -1548,7 +1567,9 @@ impl BotnessApp {
                 )
             });
 
-        let body: AnyElement = if tab > 0 {
+        let body: AnyElement = if tab == 4 {
+            self.render_routines_studio(bot, window, cx)
+        } else if tab > 0 {
             if self.bot_file_preview {
                 let current_md = self.bot_file_input.read(cx).value().to_string();
                 let view = if current_md.trim().is_empty() {
@@ -1633,6 +1654,19 @@ impl BotnessApp {
                     button("save-settings", if self.saving { t("Saving…") } else { t("Save and reload") }, Kind::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
                 )
+        } else if tab == 4 {
+            let can_save = self.routines.creating_new || self.routines.selected.is_some();
+            h_flex()
+                .px_8()
+                .py_4()
+                .gap_3()
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Ctrl+S to save · Changes sync to the scheduler immediately")))
+                .child(div().flex_1())
+                .when(can_save, |d| {
+                    d.child(button("save-routine", t("Save routine"), Kind::Primary).on_click(cx.listener(|this, _, _, cx| this.save_current_routine(cx))))
+                })
         } else {
             h_flex()
                 .px_8()

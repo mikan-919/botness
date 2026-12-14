@@ -21,7 +21,7 @@ use botness_core::routine;
 use botness_core::runner::{self, ContainerSpec};
 use botness_core::store::{now_ms, Schedule, Store};
 use botness_core::trace::Tracer;
-use botness_protocol::{BotStatus, BotSummary, DaemonToTui, TuiToDaemon};
+use botness_protocol::{BotStatus, BotSummary, DaemonToTui, RoutineSummary, TuiToDaemon};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -564,6 +564,78 @@ impl Daemon {
         Ok(())
     }
 
+    /// Bot の SOUL.md / MEMORY.md / AGENTS.md と `routines/*.md` 一覧（壊れた定義も編集できるよう生テキスト込み）をまとめる
+    fn build_bot_files_event(&self, bot_id: &str) -> DaemonToTui {
+        let dir = self.home.bot_dir(bot_id);
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
+        let mut routines = Vec::new();
+        let mut routine_errors = Vec::new();
+        for e in std::fs::read_dir(routine::dir(&self.home, bot_id)).into_iter().flatten().flatten() {
+            let p = e.path();
+            let Some(name) = p.file_stem().filter(|_| p.extension().is_some_and(|x| x == "md")).map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            let Ok(raw) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            match routine::parse(&name, &raw) {
+                Ok(r) => {
+                    let spec = r.spec();
+                    let next_run_ms = if r.enabled {
+                        let sid = format!("{bot_id}:{name}");
+                        self.store
+                            .with(|db| db.schedule(&sid))
+                            .ok()
+                            .flatten()
+                            .filter(|o| o.cron_expr == spec)
+                            .map(|o| o.next_run_at)
+                            .or_else(|| routine::next_run(&spec).ok())
+                            .filter(|&ms| ms < i64::MAX)
+                    } else {
+                        None
+                    };
+                    routines.push(RoutineSummary {
+                        name,
+                        enabled: r.enabled,
+                        spec,
+                        mode: r.mode.as_str().to_string(),
+                        watch: r.watch,
+                        only_on_active_days: r.only_on_active_days,
+                        next_run_ms,
+                        raw,
+                        prompt_body: r.prompt,
+                        parse_error: None,
+                    });
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    routine_errors.push(format!("routines/{name}.md: {msg}"));
+                    routines.push(RoutineSummary {
+                        name,
+                        enabled: false,
+                        spec: "invalid".into(),
+                        mode: "normal".into(),
+                        watch: None,
+                        only_on_active_days: false,
+                        next_run_ms: None,
+                        raw,
+                        prompt_body: String::new(),
+                        parse_error: Some(msg),
+                    });
+                }
+            }
+        }
+        routines.sort_by(|a, b| a.name.cmp(&b.name));
+        DaemonToTui::BotFiles {
+            bot_id: bot_id.to_string(),
+            soul: read("SOUL.md"),
+            memory: read("MEMORY.md"),
+            agents: read("AGENTS.md"),
+            routines,
+            routine_errors,
+        }
+    }
+
     /// Bot の作業ループを起こす。実行中なら終わった後にもう一周させる
     fn kick(self: &Arc<Self>, id: &str) {
         let Some(slot) = self.slot(id) else { return };
@@ -708,15 +780,21 @@ impl Daemon {
             let Some(first) = pending.first() else { return Ok(None) };
             match first.source.as_str() {
                 "schedule" => {
-                    let sid = first.request_id.strip_prefix("schedule:").and_then(|r| r.rsplit_once(':')).map(|(s, _)| s.to_string()).unwrap_or_default();
-                    // 積んだあとでファイルが消されたり無効にされたりしたら起こさない
+                    let (sid, tail) = first
+                        .request_id
+                        .strip_prefix("schedule:")
+                        .and_then(|r| r.rsplit_once(':'))
+                        .map(|(s, t)| (s.to_string(), t.to_string()))
+                        .unwrap_or_default();
+                    let manual = tail.starts_with("manual-");
+                    // 積んだあとでファイルが消されたり無効にされたりしたら起こさない（手動テスト実行は enabled=false でも動かす）
                     let name = sid.strip_prefix(&format!("{id}:")).unwrap_or_default();
-                    let Some(r) = routine::load(&self.home, id, name).ok().flatten().filter(|r| r.enabled) else {
+                    let Some(r) = routine::load(&self.home, id, name).ok().flatten().filter(|r| manual || r.enabled) else {
                         self.store.with(|db| db.delete_pending(first.msg_id))?;
                         continue;
                     };
-                    // only_on_active_days: 今日 0:00 以降にエントリが増えた日だけ
-                    if r.only_on_active_days {
+                    // only_on_active_days: 今日 0:00 以降にエントリが増えた日だけ（手動テスト実行では省く）
+                    if !manual && r.only_on_active_days {
                         let midnight =
                             chrono::Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_local_timezone(chrono::Local).unwrap().timestamp_millis();
                         if self.store.with(|db| db.entries_since(id, midnight))? == 0 {
@@ -727,8 +805,8 @@ impl Daemon {
                     self.store.with(|db| db.set_active_mode(id, Some(r.mode.as_str())))?;
                     self.engine.ingest(id, &first.request_id, "schedule", &format!("{}{}", prefix::routine_header(name, r.mode), first.content))?;
                     self.store.with(|db| db.delete_pending(first.msg_id))?;
-                    // 一度きりのものは取り込んだら止める
-                    if r.at.is_some() {
+                    // 一度きりのものは予定発火で取り込んだら止める（手動テスト実行では有効状態を保つ）
+                    if !manual && r.at.is_some() {
                         routine::disable(&self.home, id, name)?;
                     }
                     return Ok(Some((r.mode, Some(name.to_string()))));
@@ -1840,9 +1918,7 @@ impl Daemon {
             }
             TuiToDaemon::GetBotFiles { bot_id } => {
                 known(&bot_id)?;
-                let dir = self.home.bot_dir(&bot_id);
-                let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
-                let _ = tx.send(DaemonToTui::BotFiles { bot_id, soul: read("SOUL.md"), memory: read("MEMORY.md"), agents: read("AGENTS.md") });
+                let _ = tx.send(self.build_bot_files_event(&bot_id));
             }
             TuiToDaemon::SaveBotFile { bot_id, file, content } => {
                 known(&bot_id)?;
@@ -1860,9 +1936,25 @@ impl Daemon {
                     }
                 }
                 std::fs::write(&target, &content)?;
-                let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
-                let _ = tx.send(DaemonToTui::BotFiles { bot_id: bot_id.clone(), soul: read("SOUL.md"), memory: read("MEMORY.md"), agents: read("AGENTS.md") });
+                let _ = tx.send(self.build_bot_files_event(&bot_id));
                 let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo: ".".into(), summary: format!("Saved {file}") });
+            }
+            TuiToDaemon::SaveRoutine { bot_id, name, content } => {
+                known(&bot_id)?;
+                let name = name.trim().trim_end_matches(".md").to_string();
+                let summary = routine::write(&self.home, &bot_id, &name, &content)?;
+                let _ = self.sync_schedules(&bot_id, true);
+                let _ = tx.send(self.build_bot_files_event(&bot_id));
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo: ".".into(), summary });
+            }
+            TuiToDaemon::RunRoutineNow { bot_id, name } => {
+                known(&bot_id)?;
+                let name = name.trim().trim_end_matches(".md").to_string();
+                let r = routine::load(&self.home, &bot_id, &name)?.ok_or_else(|| anyhow::anyhow!("routine `{name}` was not found"))?;
+                let rid = format!("schedule:{bot_id}:{name}:manual-{}", now_ms());
+                self.store.with(|db| db.push_pending(&bot_id, &rid, "schedule", &r.prompt))?;
+                self.kick(&bot_id);
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo: ".".into(), summary: format!("Triggered routine `{name}`") });
             }
             TuiToDaemon::ListModels { request_id, provider, base_url, api_key } => {
                 let (_, kind, key_env) = setup::provider(&provider)?;
