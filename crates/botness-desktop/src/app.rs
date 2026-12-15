@@ -467,7 +467,7 @@ enum Kind {
 
 /// 最初の設定画面で選べるプロバイダ（TuiToDaemon::Setup の provider、表示名、最初に入れておくモデル）
 const SETUP_PROVIDERS: &[(&str, &str, &str)] =
-    &[("anthropic", "Anthropic", "claude-sonnet-5-5"), ("openai", "OpenAI", "gpt-5"), ("gemini", "Gemini", ""), ("custom", "OpenAI compatible", "")];
+    &[("anthropic", "Anthropic", "claude-sonnet-5-5"), ("openai", "OpenAI", "gpt-6.3-astra"), ("gemini", "Gemini", "gemini-4-neon"), ("custom", "OpenAI compatible", "")];
 
 struct Setup {
     provider: &'static str,
@@ -2122,9 +2122,7 @@ impl BotnessApp {
                     format!("picker-{bot_id}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
                 self.picker_models = Some((request_id.clone(), None));
                 self.send(TuiToDaemon::ListBotModels { request_id, bot_id: bot_id.clone() });
-                if self.providers.items.is_empty() {
-                    self.send(TuiToDaemon::GetProviders { probe_bot_id: Some(bot_id), refresh_probe: false });
-                }
+                self.send(TuiToDaemon::GetProviders { probe_bot_id: Some(bot_id), refresh_probe: false });
             }
         }
         cx.notify();

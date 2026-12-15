@@ -796,6 +796,8 @@ const JA: &[(&str, &str)] = &[
     ("Base URL", "ベース URL"),
     ("Leave empty for official endpoint, or enter OpenRouter / local server URL", "公式エンドポイントは空欄、OpenRouter やローカル推論サーバーは URL を入力"),
     ("API key (.env)", "API キー (.env)"),
+    ("Available models", "利用可能なモデル"),
+    ("{n} models ready (click to switch active bot)", "{n} 件のモデル（クリックで現在の Bot を切替）"),
     ("Custom models", "カスタムモデル"),
     ("Comma or newline separated model IDs shown in the composer model picker", "カンマまたは改行区切りのモデル ID（コンポーザーのモデル選択に表示）"),
     ("Delete instance", "インスタンスを削除"),
@@ -807,6 +809,7 @@ const JA: &[(&str, &str)] = &[
     ("Anthropic API", "Anthropic API"),
     ("OpenAI API", "OpenAI API"),
     ("Gemini API", "Gemini API"),
+    ("xAI (Grok) API", "xAI (Grok) API"),
     ("Local OpenAI-compatible", "ローカル OpenAI 互換"),
 ];
 

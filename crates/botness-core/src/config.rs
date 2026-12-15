@@ -746,7 +746,7 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         bot_id: id,
         provider_name: provider_name.unwrap_or_else(|| "default".into()),
         provider,
-        model_id: bot.model_id.unwrap_or_else(|| "gpt-5".into()),
+        model_id: bot.model_id.unwrap_or_else(|| "gpt-6.3-astra".into()),
         context_window: bot.context_window.unwrap_or(200_000),
         docker_image: bot.docker_image.unwrap_or_else(|| "ubuntu:24.04".into()),
         max_steps_per_wake: bot.max_steps_per_wake.unwrap_or(150),

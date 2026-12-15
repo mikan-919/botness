@@ -362,7 +362,7 @@ impl BotnessApp {
                     .absolute()
                     .bottom(px(56.))
                     .left_0()
-                    .w(px(380.))
+                    .w(px(420.))
                     .p_2()
                     .rounded(px(12.))
                     .bg(c(pal::SIDEBAR))
@@ -399,7 +399,7 @@ impl BotnessApp {
                             )
                             .child(Input::new(&self.model_picker_input).text_xs())
                             .children(note.map(|n| div().px_1().text_xs().text_color(c(pal::FAINT)).child(n)))
-                            .child(div().max_h(px(260.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar())
+                            .child(div().max_h(px(340.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar())
                             .child(
                                 h_flex()
                                     .id("picker-manage-providers")

@@ -240,14 +240,19 @@ impl Llm {
         rb
     }
 
-    /// プロバイダのモデル一覧 API で、使えるモデルの id を返す（並びはプロバイダのまま）
+    /// プロバイダのモデル一覧 API で、使えるモデルの id を新しい世代順に返す
     pub async fn list_models(&self) -> Result<Vec<String>> {
+        self.list_models_with_timeout(Duration::from_secs(20)).await
+    }
+
+    /// タイムアウト指定付きのモデル一覧取得（設定画面・ピッカーのバックグラウンドプローブ用）
+    pub async fn list_models_with_timeout(&self, timeout: Duration) -> Result<Vec<String>> {
         let url = match self.kind {
             Kind::OpenAi => format!("{}/models", self.base_url),
             Kind::Anthropic => format!("{}/models?limit=1000", self.base_url),
             Kind::Gemini => format!("{}/models?pageSize=1000", self.base_url),
         };
-        let mut rb = self.http.get(url).timeout(Duration::from_secs(20));
+        let mut rb = self.http.get(url).timeout(timeout);
         if let Some(k) = &self.api_key {
             rb = match self.kind {
                 Kind::OpenAi => rb.bearer_auth(k),
@@ -956,15 +961,167 @@ fn gemini_body(req: &LlmRequest) -> Value {
     body
 }
 
-/// モデル一覧の応答から id を取り出す。Gemini は "models/" を外し、generateContent に対応するものだけ残す
+/// モデル一覧の応答から id を取り出し、新しい世代・上位ティアが先頭に来るよう整列する。
+/// Gemini は "models/" を外し、generateContent に対応するものだけ残す
 fn model_ids(kind: Kind, body: &Value) -> Vec<String> {
     let gemini = kind == Kind::Gemini;
     let list = body[if gemini { "models" } else { "data" }].as_array().cloned().unwrap_or_default();
-    list.iter()
+    let mut raw: Vec<(usize, String, Option<String>)> = list
+        .iter()
         .filter(|m| !gemini || m["supportedGenerationMethods"].as_array().is_some_and(|a| a.iter().any(|x| x == "generateContent")))
-        .filter_map(|m| m[if gemini { "name" } else { "id" }].as_str())
-        .map(|s| s.trim_start_matches("models/").to_string())
-        .collect()
+        .filter_map(|m| {
+            let id = m[if gemini { "name" } else { "id" }].as_str()?.trim_start_matches("models/").to_string();
+            let ts = m["created"]
+                .as_i64()
+                .filter(|&n| n > 0)
+                .map(|n| format!("n:{n:020}"))
+                .or_else(|| m["created_at"].as_str().filter(|s| !s.is_empty()).map(|s| format!("s:{s}")));
+            Some((id, ts))
+        })
+        .enumerate()
+        .map(|(i, (id, ts))| (i, id, ts))
+        .collect();
+
+    let first_ts = raw.first().and_then(|(_, _, t)| t.as_deref());
+    let varied_ts = raw.iter().any(|(_, _, t)| t.as_deref() != first_ts);
+
+    let mut fam_order: HashMap<String, usize> = HashMap::new();
+    for (_, id, _) in &raw {
+        let fam = model_family(id);
+        let next = fam_order.len();
+        fam_order.entry(fam).or_insert(next);
+    }
+
+    raw.sort_by(|(ai, a_id, a_ts), (bi, b_id, b_ts)| {
+        if varied_ts {
+            let ord = b_ts.cmp(a_ts);
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        let a_fam = model_family(a_id);
+        let b_fam = model_family(b_id);
+        family_tier(&a_fam)
+            .cmp(&family_tier(&b_fam))
+            .then_with(|| fam_order.get(&a_fam).cmp(&fam_order.get(&b_fam)))
+            .then_with(|| model_version_tuple(b_id).cmp(&model_version_tuple(a_id)))
+            .then_with(|| model_subtier_rank(a_id).cmp(&model_subtier_rank(b_id)))
+            .then_with(|| ai.cmp(bi))
+    });
+
+    raw.into_iter().map(|(_, id, _)| id).collect()
+}
+
+fn model_family(id: &str) -> String {
+    let base = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    let fam: String = base.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    if fam.is_empty() { base } else { fam }
+}
+
+fn family_tier(fam: &str) -> u8 {
+    match fam {
+        "claude" => 0,
+        "gpt" => 1,
+        "gemini" => 2,
+        "deepseek" => 3,
+        "qwen" => 4,
+        "grok" => 5,
+        "kimi" => 6,
+        "glm" => 7,
+        "minimax" => 8,
+        _ => 99,
+    }
+}
+
+/// パラメータ数トークン（`27b`, `550b`, `a3b`, `e4b`, `1m` など）かどうか判定する
+fn is_param_size_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 2 || !matches!(bytes.last(), Some(b'b' | b'm' | b'k')) {
+        return false;
+    }
+    let body = &tok[..tok.len() - 1];
+    let digits = body.strip_prefix(['a', 'e']).unwrap_or(body);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// モデル名から `(major, minor, patch, date_stamp)` を抽出し、同一ファミリー内で最新世代が先に来るようにする
+fn model_version_tuple(id: &str) -> (u32, u32, u32, u32) {
+    #[derive(PartialEq, Eq)]
+    enum State {
+        Empty,
+        SingleMajor,
+        Done,
+    }
+    let base = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    let mut major = 0u32;
+    let mut minor = 0u32;
+    let mut patch = 0u32;
+    let mut date_stamp = 0u32;
+    let mut state = State::Empty;
+
+    for tok in base.split(['-', '_', ':']) {
+        if tok.is_empty() || is_param_size_token(tok) {
+            continue;
+        }
+        if (tok.len() == 4 || tok.len() == 8) && tok.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(d) = tok.parse::<u32>() {
+                if d >= 100 {
+                    date_stamp = date_stamp.max(d);
+                    continue;
+                }
+            }
+        }
+        if state == State::SingleMajor {
+            if tok.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(v) = tok.parse::<u32>() {
+                    if v < 100 {
+                        minor = v;
+                    }
+                }
+            }
+            state = State::Done;
+            continue;
+        }
+        if state == State::Empty {
+            let trimmed = tok.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let num_part: String = trimmed.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+            let num_part = num_part.trim_matches('.');
+            if !num_part.is_empty() {
+                let nums: Vec<u32> = num_part.split('.').filter_map(|p| p.parse::<u32>().ok()).collect();
+                if let Some(&m0) = nums.first() {
+                    if m0 < 100 {
+                        major = m0;
+                        if nums.len() >= 2 {
+                            minor = nums[1];
+                            patch = nums.get(2).copied().unwrap_or(0);
+                            state = State::Done;
+                        } else {
+                            state = State::SingleMajor;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (major, minor, patch, date_stamp)
+}
+
+/// 同一バージョン内でのサブティア順（上位モデル → 標準 → 軽量、非推奨タグは後ろ）
+fn model_subtier_rank(id: &str) -> (u8, u8) {
+    let b = id.rsplit('/').next().unwrap_or(id).to_ascii_lowercase();
+    let deprecated = u8::from(b.contains("-argon") || b.contains("deprecated"));
+    let tier = if b.contains("fable") || b.contains("opus") || b.contains("astra") || b.contains("carbon") || b.contains("-max") || b.contains("-pro") {
+        0
+    } else if b.contains("sonnet") || b.contains("-sol") || b.contains("neon") || b.contains("-plus") {
+        1
+    } else if b.contains("terra") || b.contains("hydrogen") || b.contains("flash") {
+        2
+    } else if b.contains("haiku") || b.contains("luna") || b.contains("lite") || b.contains("mini") {
+        3
+    } else {
+        4
+    };
+    (deprecated, tier)
 }
 
 #[cfg(test)]
@@ -981,6 +1138,42 @@ mod tests {
         ]});
         assert_eq!(model_ids(Kind::Gemini, &g), ["gemini-x"]);
         assert!(model_ids(Kind::OpenAi, &json!({})).is_empty());
+
+        let gw = json!({"data": [
+            {"id": "qwen3.6-27b", "created": 1626777600},
+            {"id": "qwen4-max", "created": 1626777600},
+            {"id": "claude-opus-4-6", "created": 1626777600},
+            {"id": "claude-opus-5", "created": 1626777600},
+            {"id": "claude-opus-5-5", "created": 1626777600},
+            {"id": "gpt-5.6-sol", "created": 1626777600},
+            {"id": "gpt-6.2-sol", "created": 1626777600},
+            {"id": "gpt-6.3-astra", "created": 1626777600},
+            {"id": "gemini-3.8-flash", "created": 1626777600},
+            {"id": "gemini-4-argon", "created": 1626777600},
+            {"id": "gemini-4-carbon", "created": 1626777600},
+            {"id": "deepseek-v4-pro-0813", "created": 1626777600},
+            {"id": "deepseek-v4.1-flash-1017", "created": 1626777600},
+            {"id": "deepseek-v4.1-flash-1214", "created": 1626777600},
+        ]});
+        assert_eq!(
+            model_ids(Kind::OpenAi, &gw),
+            [
+                "claude-opus-5-5",
+                "claude-opus-5",
+                "claude-opus-4-6",
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-5.6-sol",
+                "gemini-4-carbon",
+                "gemini-4-argon",
+                "gemini-3.8-flash",
+                "deepseek-v4.1-flash-1214",
+                "deepseek-v4.1-flash-1017",
+                "deepseek-v4-pro-0813",
+                "qwen4-max",
+                "qwen3.6-27b",
+            ]
+        );
     }
 
     #[test]

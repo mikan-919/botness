@@ -122,6 +122,8 @@ struct Daemon {
     registering: Mutex<std::collections::HashSet<String>>,
     /// Bot コンテナごとのプロバイダー CLI / 認証プローブ結果キャッシュ
     provider_probes: Mutex<HashMap<String, providers::EnvProbe>>,
+    /// Direct API プロバイダーごとの `/v1/models` 取得結果キャッシュ
+    api_model_cache: Mutex<HashMap<String, Vec<String>>>,
 }
 
 #[tokio::main]
@@ -186,6 +188,7 @@ async fn run() -> Result<()> {
         scaled_at: Mutex::default(),
         registering: Mutex::default(),
         provider_probes: Mutex::default(),
+        api_model_cache: Mutex::default(),
     });
 
     let _ = std::fs::remove_file(home.daemon_sock());
@@ -2030,11 +2033,15 @@ impl Daemon {
                     return Ok(());
                 }
                 let custom = cfg.provider.custom_models.clone();
+                let prov_name = cfg.provider_name.clone();
                 let llm = Llm::from_provider(&cfg.provider, &config::load_env(&self.home));
-                let tx = tx.clone();
+                let (me, tx) = (self.clone(), tx.clone());
                 tokio::spawn(async move {
                     let _ = tx.send(match llm.list_models().await {
                         Ok(mut models) => {
+                            if !prov_name.is_empty() && !models.is_empty() {
+                                me.api_model_cache.lock().unwrap().insert(prov_name, models.clone());
+                            }
                             for m in custom {
                                 if !models.contains(&m) {
                                     models.insert(0, m);
@@ -2169,6 +2176,7 @@ impl Daemon {
                 }
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::GlobalConfig { toml: new_toml });
+                self.api_model_cache.lock().unwrap().remove(provider.id.trim());
                 let ev = self.collect_providers(probe_bot_id, true).await;
                 self.emit(ev.clone());
                 let _ = tx.send(ev);
@@ -2190,6 +2198,7 @@ impl Daemon {
                 }
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::GlobalConfig { toml: new_toml });
+                self.api_model_cache.lock().unwrap().remove(id.trim());
                 let ev = self.collect_providers(probe_bot_id, false).await;
                 self.emit(ev.clone());
                 let _ = tx.send(ev);
@@ -2333,7 +2342,35 @@ impl Daemon {
         };
 
         let global = config::load_global(&self.home).unwrap_or_default();
-        let summaries = providers::build_summaries(&self.home, &global, chosen.as_deref(), &probe);
+        let dotenv = config::load_env(&self.home);
+        let mut to_fetch = Vec::new();
+        {
+            let cache = self.api_model_cache.lock().unwrap();
+            for (id, p) in &global.providers {
+                if p.kind == "acp" || !p.enabled.unwrap_or(true) {
+                    continue;
+                }
+                let has_key =
+                    p.api_key_env.as_deref().map(str::trim).filter(|k| !k.is_empty()).is_some_and(|k| dotenv.get(k).is_some_and(|v| !v.is_empty()));
+                let ready = has_key || providers::is_local_url(p.base_url.as_deref());
+                if ready && (refresh_probe || !cache.contains_key(id)) {
+                    to_fetch.push((id.clone(), Llm::from_provider(p, &dotenv)));
+                }
+            }
+        }
+        if !to_fetch.is_empty() {
+            let mut set = tokio::task::JoinSet::new();
+            for (id, llm) in to_fetch {
+                set.spawn(async move { (id, llm.list_models_with_timeout(Duration::from_secs(4)).await) });
+            }
+            while let Some(Ok((id, Ok(models)))) = set.join_next().await {
+                if !models.is_empty() {
+                    self.api_model_cache.lock().unwrap().insert(id, models);
+                }
+            }
+        }
+        let live_api_models = self.api_model_cache.lock().unwrap().clone();
+        let summaries = providers::build_summaries(&self.home, &global, chosen.as_deref(), &probe, &live_api_models);
         DaemonToTui::Providers { providers: summaries, probed_bot_id: chosen }
     }
 

@@ -51,7 +51,7 @@ pub(super) const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "",
         key_env: "ANTHROPIC_AUTH_TOKEN",
         env_lines: "CLAUDE_CONFIG_DIR=/workspace/.botness-home/.claude_alt",
-        models: "default, claude-opus-4-6, claude-sonnet-4-6",
+        models: "default, opus, sonnet, fable, claude-opus-5-5, claude-sonnet-5-5",
     },
     ProviderTemplate {
         label: "Codex (Account / Router)",
@@ -62,7 +62,7 @@ pub(super) const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "",
         key_env: "OPENAI_API_KEY",
         env_lines: "CODEX_HOME=/workspace/.botness-home/.codex_alt",
-        models: "default, gpt-5.3-codex, o3",
+        models: "default, gpt-6.3-astra, gpt-6.2-sol, gpt-6-luna",
     },
     ProviderTemplate {
         label: "Local ACP command",
@@ -84,7 +84,7 @@ pub(super) const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "https://openrouter.ai/api/v1",
         key_env: "OPENROUTER_API_KEY",
         env_lines: "",
-        models: "anthropic/claude-sonnet-4-6, openai/gpt-5.2, deepseek/deepseek-v3.2",
+        models: "anthropic/claude-sonnet-5-5, openai/gpt-6.3-astra, google/gemini-4-neon, deepseek/deepseek-v4.1-flash",
     },
     ProviderTemplate {
         label: "Anthropic API",
@@ -95,7 +95,7 @@ pub(super) const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "",
         key_env: "ANTHROPIC_API_KEY",
         env_lines: "",
-        models: "claude-sonnet-4-6, claude-opus-4-6, claude-haiku-4-5",
+        models: "claude-sonnet-5-5, claude-opus-5-5, claude-fable-5-2, claude-haiku-5-5",
     },
     ProviderTemplate {
         label: "OpenAI API",
@@ -106,7 +106,7 @@ pub(super) const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "",
         key_env: "OPENAI_API_KEY",
         env_lines: "",
-        models: "gpt-5.2, o3, o4-mini",
+        models: "gpt-6.3-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna",
     },
     ProviderTemplate {
         label: "Gemini API",
@@ -117,7 +117,18 @@ pub(super) const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
         base_url: "",
         key_env: "GEMINI_API_KEY",
         env_lines: "",
-        models: "gemini-2.5-pro, gemini-2.5-flash",
+        models: "gemini-4-carbon, gemini-4-neon, gemini-4-hydrogen, gemini-3.8-flash",
+    },
+    ProviderTemplate {
+        label: "xAI (Grok) API",
+        suggested_id: "xai",
+        display_name: "xAI (Grok)",
+        kind: "openai_compat",
+        driver: "",
+        base_url: "https://api.x.ai/v1",
+        key_env: "XAI_API_KEY",
+        env_lines: "",
+        models: "grok-4.7, grok-4.6",
     },
     ProviderTemplate {
         label: "Local OpenAI-compatible",
@@ -217,7 +228,7 @@ impl ProviderStudio {
             binary_input: cx.new(|cx| InputState::new(window, cx).placeholder(t("Leave empty to use default CLI / adapter on PATH"))),
             args_input: cx.new(|cx| InputState::new(window, cx).placeholder("--no-chrome")),
             env_input: cx.new(|cx| InputState::new(window, cx).multi_line(true).placeholder("CLAUDE_CONFIG_DIR=/workspace/.botness-home/.claude_work")),
-            models_input: cx.new(|cx| InputState::new(window, cx).multi_line(true).placeholder("claude-opus-4-6, gpt-5.3-codex")),
+            models_input: cx.new(|cx| InputState::new(window, cx).multi_line(true).placeholder("claude-opus-5-5, gpt-6.3-astra, gemini-4-neon")),
         }
     }
 }
@@ -425,7 +436,7 @@ impl BotnessApp {
             let m = p.custom_models.first().cloned().unwrap_or_else(|| "default".into());
             (Some(format!("acp:{}", p.id)), None, m)
         } else {
-            let m = p.custom_models.first().or_else(|| p.cached_models.first()).cloned().unwrap_or_else(|| "gpt-5.2".into());
+            let m = p.custom_models.first().or_else(|| p.cached_models.first()).cloned().unwrap_or_else(|| "gpt-6.3-astra".into());
             (Some("builtin".into()), Some(p.id.clone()), m)
         };
         self.apply_provider_model_choice(bot_id, harness, api_prov, model, p.display_name, window, cx);
@@ -520,12 +531,12 @@ impl BotnessApp {
 
             let limit = if query.is_empty() {
                 if is_cur_prov {
-                    18
+                    300
                 } else {
-                    6
+                    80
                 }
             } else {
-                30
+                300
             };
             let mut count_for_p = 0usize;
             for m in models {
@@ -986,6 +997,58 @@ impl BotnessApp {
                         .child(div().flex_1().min_w_0().child(Input::new(&self.providers.key_val_input).text_xs()))
                         .into_any_element(),
                 ));
+        }
+
+        if let Some(p) = current.filter(|p| !p.cached_models.is_empty()) {
+            let total = p.cached_models.len();
+            let preview_cap = 18usize;
+            let pid = p.id.clone();
+            let plabel = p.display_name.clone();
+            let p_is_acp = p.kind == "acp";
+            let chips = p.cached_models.iter().take(preview_cap).enumerate().map(|(ix, m)| {
+                let m_id = m.clone();
+                let pid_c = pid.clone();
+                let plbl_c = plabel.clone();
+                div()
+                    .id(("prov-det-m", ix))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(5.))
+                    .bg(c(pal::BG))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(c(pal::TEXT))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT)))
+                    .child(m.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(bot_id) = this.model.selected.clone() {
+                            let harness = Some(if p_is_acp { format!("acp:{pid_c}") } else { "builtin".into() });
+                            let api_prov = (!p_is_acp).then(|| pid_c.clone());
+                            this.apply_provider_model_choice(bot_id, harness, api_prov, m_id.clone(), plbl_c.clone(), window, cx);
+                        }
+                    }))
+            });
+            let mut wrap = h_flex().flex_wrap().gap_1p5().children(chips);
+            if total > preview_cap {
+                wrap = wrap.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(5.))
+                        .font_family(mono.clone())
+                        .text_size(px(11.))
+                        .text_color(c(pal::FAINT))
+                        .child(format!("+{}", total - preview_cap)),
+                );
+            }
+            pane = pane.child(field_row(
+                t("Available models"),
+                Some(tf("{n} models ready (click to switch active bot)", &[("n", &total.to_string())]).into()),
+                wrap.into_any_element(),
+            ));
         }
 
         pane = pane.child(field_row(

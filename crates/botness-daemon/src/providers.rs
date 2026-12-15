@@ -32,7 +32,18 @@ pub const BUILTIN_ACP: &[BuiltinAcp] = &[
         auth_rel_paths: &[".claude/.credentials.json", ".claude.json"],
         login_cmd: "command -v claude >/dev/null 2>&1 || npm install -g @anthropic-ai/claude-code; claude auth login",
         default_enabled: true,
-        starter_models: &["default", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+        starter_models: &[
+            "default",
+            "opus",
+            "sonnet",
+            "fable",
+            "haiku",
+            "opusplan",
+            "claude-fable-5-2",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+        ],
     },
     BuiltinAcp {
         id: "codex",
@@ -44,7 +55,7 @@ pub const BUILTIN_ACP: &[BuiltinAcp] = &[
         auth_rel_paths: &[".codex/auth.json"],
         login_cmd: "command -v codex >/dev/null 2>&1 || npm install -g @openai/codex; codex login",
         default_enabled: true,
-        starter_models: &["default", "gpt-5.3-codex", "gpt-5.2", "o3", "o4-mini"],
+        starter_models: &["default", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
     },
     BuiltinAcp {
         id: "opencode",
@@ -68,7 +79,7 @@ pub const BUILTIN_ACP: &[BuiltinAcp] = &[
         auth_rel_paths: &[".gemini/oauth_creds.json"],
         login_cmd: "command -v gemini >/dev/null 2>&1 || npm install -g @google/gemini-cli; gemini",
         default_enabled: false,
-        starter_models: &["default", "gemini-2.5-pro", "gemini-2.5-flash"],
+        starter_models: &["default", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
     },
     BuiltinAcp {
         id: "pi",
@@ -163,7 +174,7 @@ done
     out
 }
 
-fn is_local_url(url: Option<&str>) -> bool {
+pub fn is_local_url(url: Option<&str>) -> bool {
     let Some(u) = url else { return false };
     let host = u.split("://").nth(1).unwrap_or(u).split(['/', ':']).next().unwrap_or("");
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "host.docker.internal" | "172.17.0.1")
@@ -201,8 +212,14 @@ fn check_custom_auth_dir(ws_home: Option<&Path>, env: &BTreeMap<String, String>,
     }
 }
 
-/// `config.toml`、`.env`、各 Bot のキャッシュ済みモデル、およびコンテナプローブ結果から `ProviderSummary` 一覧を組み立てる
-pub fn build_summaries(home: &Home, global: &GlobalConfig, probe_bot_id: Option<&str>, probe: &EnvProbe) -> Vec<ProviderSummary> {
+/// `config.toml`、`.env`、各 Bot のキャッシュ済みモデル、API `/v1/models` キャッシュ、およびコンテナプローブ結果から `ProviderSummary` 一覧を組み立てる
+pub fn build_summaries(
+    home: &Home,
+    global: &GlobalConfig,
+    probe_bot_id: Option<&str>,
+    probe: &EnvProbe,
+    live_api_models: &HashMap<String, Vec<String>>,
+) -> Vec<ProviderSummary> {
     let dotenv = config::load_env(home);
     let bots = home.list_bots();
     let bot_cfgs: Vec<(String, config::BotConfig)> = bots.iter().filter_map(|b| config::load_bot(home, Some(b)).ok().map(|c| (b.clone(), c))).collect();
@@ -425,11 +442,16 @@ pub fn build_summaries(home: &Home, global: &GlobalConfig, probe_bot_id: Option<
                 dedup_push(&mut cached_models, &bc.model_id);
             }
         }
+        if let Some(live) = live_api_models.get(&id) {
+            for m in live {
+                dedup_push(&mut cached_models, m);
+            }
+        }
         if cached_models.is_empty() {
             let fallbacks: &[&str] = match p.kind.as_str() {
-                "anthropic" => &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"],
-                "gemini" => &["gemini-2.5-pro", "gemini-2.5-flash"],
-                _ if !local_ok => &["gpt-5.2", "o3", "o4-mini"],
+                "anthropic" => &["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"],
+                "gemini" => &["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+                _ if !local_ok => &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"],
                 _ => &[],
             };
             for &m in fallbacks {
