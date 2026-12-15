@@ -493,6 +493,7 @@ impl Model {
             | DaemonToTui::FanoutStarted { .. }
             | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. }
+            | DaemonToTui::Providers { .. }
             | DaemonToTui::Found { .. } => {}
             DaemonToTui::Queue { bot_id, messages } => {
                 self.queue.insert(bot_id, messages);

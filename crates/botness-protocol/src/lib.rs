@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -256,14 +256,117 @@ pub struct BotSummary {
 }
 
 impl BotSummary {
-    /// 画面に出すモデル名。ACP の Bot は harness にエージェントのモデルを添える
-    pub fn model_label(&self) -> String {
-        match (self.harness.starts_with("acp:"), self.model_id.is_empty()) {
-            (true, true) => self.harness.clone(),
-            (true, false) => format!("{} · {}", self.harness, self.model_id),
-            _ => self.model_id.clone(),
+    /// ACP ハーネス識別子（`acp:claude` など）から人間向けのプロバイダー表示名を返す
+    pub fn acp_display_name(agent: &str) -> &str {
+        match agent {
+            "claude" => "Claude Code",
+            "codex" => "Codex",
+            "opencode" => "OpenCode",
+            "gemini" | "gemini-cli" => "Gemini CLI",
+            "pi" => "Pi",
+            "kiro" => "Kiro",
+            other => other,
         }
     }
+
+    /// 現在使用中のプロバイダー表示名（ACP エージェント名または Direct API の `[providers.<name>]`）
+    pub fn provider_display(&self) -> String {
+        if let Some(agent) = self.harness.strip_prefix("acp:") {
+            Self::acp_display_name(agent.trim()).to_string()
+        } else if !self.provider_name.is_empty() && self.provider_name != "default" {
+            self.provider_name.clone()
+        } else {
+            "API".to_string()
+        }
+    }
+
+    /// 画面に出すモデル名。ACP の Bot はエージェント表示名にモデルを添える
+    pub fn model_label(&self) -> String {
+        if let Some(agent) = self.harness.strip_prefix("acp:") {
+            let disp = Self::acp_display_name(agent.trim());
+            if self.model_id.is_empty() || self.model_id == "default" {
+                disp.to_string()
+            } else {
+                format!("{disp} · {}", self.model_id)
+            }
+        } else {
+            self.model_id.clone()
+        }
+    }
+}
+
+/// T3 Code 式の統合プロバイダー（ACP コーディングエージェント / Direct API プロバイダー）の 1 件
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderSummary {
+    pub id: String,
+    pub display_name: String,
+    /// `"acp"` | `"anthropic"` | `"openai_compat"` | `"gemini"`
+    pub kind: String,
+    /// `kind == "acp"` のときのドライバ種別（`"claude"` | `"codex"` | `"opencode"` | `"gemini"` | `"pi"` | `"kiro"` | `"custom"`）
+    #[serde(default)]
+    pub driver: String,
+    pub enabled: bool,
+    pub defined_in_config: bool,
+    pub is_default: bool,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    pub api_key_set: bool,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// `(環境変数名, .env に設定済みか)`（秘密値そのものは送らない）
+    #[serde(default)]
+    pub secret_envs: Vec<(String, bool)>,
+    #[serde(default)]
+    pub custom_models: Vec<String>,
+    #[serde(default)]
+    pub cached_models: Vec<String>,
+    /// `"ready"` | `"needs_auth"` | `"not_installed"` | `"disabled"`
+    pub status: String,
+    pub status_detail: String,
+    #[serde(default)]
+    pub login_cmd: Option<String>,
+}
+
+/// `Settings → Providers` からプロバイダーを追加・更新する要求ペイロード
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderUpsert {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub make_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    /// 空でないときだけ `~/.botness/.env`（0600）に書き込む
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub secret_env_names: Vec<String>,
+    /// 空でない値を持つ `(NAME, VALUE)` だけを `~/.botness/.env`（0600）へ保存する
+    #[serde(default)]
+    pub secret_values: Vec<(String, String)>,
+    #[serde(default)]
+    pub custom_models: Vec<String>,
 }
 
 /// `.botness/project.toml` で定義されたプロジェクト共通スクリプト
@@ -817,11 +920,32 @@ pub enum TuiToDaemon {
     CreateGuestLink {
         bot_id: String,
     },
-    /// bot.toml の model_id（と任意の model_provider）だけを安全に書き換えてリロードする
+    /// bot.toml の harness / model_provider / model_id（または agent_model）を安全に書き換えてリロードする
     SetBotModel {
         bot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
         provider: Option<String>,
         model_id: String,
+    },
+    /// T3 Code 式のプロバイダー一覧と CLI / API 認証ヘルスを取得する
+    GetProviders {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_bot_id: Option<String>,
+        #[serde(default)]
+        refresh_probe: bool,
+    },
+    /// プロバイダー（ACP エージェントまたは Direct API）を `config.toml` / `.env` に保存して全 Bot を再読込する
+    SaveProvider {
+        provider: Box<ProviderUpsert>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_bot_id: Option<String>,
+    },
+    /// カスタム追加したプロバイダーインスタンスを削除する（組み込みプリセットの場合は無効化する）
+    DeleteProvider {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_bot_id: Option<String>,
     },
     /// Bot の実行権限モード（"ask" | "auto" | "plan"）を切り替える（[policy] の範囲内）
     SetPermissionMode {
@@ -1099,6 +1223,12 @@ pub enum DaemonToTui {
         protocol_version: u32,
         uptime_secs: u64,
         bots: Vec<BotHealth>,
+    },
+    /// GetProviders / SaveProvider / DeleteProvider の結果
+    Providers {
+        providers: Vec<ProviderSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probed_bot_id: Option<String>,
     },
 }
 

@@ -218,7 +218,7 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
                 Some((p, m)) if !p.is_empty() && !m.is_empty() => (Some(p.to_string()), m.to_string()),
                 _ => (None, spec.to_string()),
             };
-            c.send(&TuiToDaemon::SetBotModel { bot_id: bot.to_string(), provider, model_id: model_id.clone() }).await?;
+            c.send(&TuiToDaemon::SetBotModel { bot_id: bot.to_string(), harness: None, provider, model_id: model_id.clone() }).await?;
             match c.recv().await? {
                 Some(DaemonToTui::BotConfig { .. }) | Some(DaemonToTui::Snapshot { .. }) => {
                     println!("{bot}: model = {spec}");

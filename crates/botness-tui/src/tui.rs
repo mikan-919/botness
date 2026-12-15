@@ -157,6 +157,7 @@ impl App {
             | DaemonToTui::Rewound { .. }
             | DaemonToTui::Found { .. }
             | DaemonToTui::MessageImages { .. }
+            | DaemonToTui::Providers { .. }
             | DaemonToTui::Health { .. } => {}
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::Secrets { .. }

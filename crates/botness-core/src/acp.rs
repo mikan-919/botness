@@ -15,7 +15,10 @@ pub fn agent_command(agent: &str) -> String {
     match agent {
         "claude" => "npx -y @agentclientprotocol/claude-agent-acp".into(),
         "codex" => "npx -y @agentclientprotocol/codex-acp".into(),
-        "gemini" => "gemini --experimental-acp".into(),
+        "opencode" => "opencode acp".into(),
+        "gemini" | "gemini-cli" => "gemini --experimental-acp".into(),
+        "pi" => "pi --acp".into(),
+        "kiro" => "kiro-cli acp".into(),
         other => other.into(),
     }
 }
@@ -23,6 +26,83 @@ pub fn agent_command(agent: &str) -> String {
 /// harness の値から ACP エージェントのコマンドを取り出す（"builtin" なら None）
 pub fn harness_agent(harness: &str) -> Option<String> {
     harness.strip_prefix("acp:").map(str::trim).filter(|s| !s.is_empty()).map(agent_command)
+}
+
+fn sh_arg(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | '@' | '+')) {
+        s.to_string()
+    } else {
+        crate::tools::sh_quote(s)
+    }
+}
+
+fn driver_default_env_keys(driver: &str) -> &'static [&'static str] {
+    match driver {
+        "claude" => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"],
+        "codex" => &["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        "opencode" => &["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"],
+        "gemini" | "gemini-cli" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "kiro" => &["KIRO_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// `config.toml` の `[providers.<id>]`（`kind = "acp"`）と `.env` を踏まえて、ACP 起動コマンドと追加環境変数を解決する
+pub fn resolve_acp_harness(
+    harness: &str,
+    providers: &std::collections::HashMap<String, crate::config::Provider>,
+    dotenv: &std::collections::HashMap<String, String>,
+) -> Option<(String, Vec<(String, String)>)> {
+    let instance = harness.strip_prefix("acp:")?.trim();
+    if instance.is_empty() {
+        return None;
+    }
+    let mut env_map = std::collections::BTreeMap::<String, String>::new();
+    let cmd = if let Some(p) = providers.get(instance).filter(|p| p.kind == "acp") {
+        let driver = p.driver.as_deref().map(str::trim).filter(|d| !d.is_empty()).unwrap_or(instance);
+        for &k in driver_default_env_keys(driver) {
+            if let Some(v) = dotenv.get(k).filter(|v| !v.is_empty()) {
+                env_map.insert(k.to_string(), v.clone());
+            }
+        }
+        if let Some(k) = p.api_key_env.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+            if let Some(v) = dotenv.get(k).filter(|v| !v.is_empty()) {
+                env_map.insert(k.to_string(), v.clone());
+            }
+        }
+        for k in &p.secret_envs {
+            let k = k.trim();
+            if let Some(v) = dotenv.get(k).filter(|v| !v.is_empty()) {
+                env_map.insert(k.to_string(), v.clone());
+            }
+        }
+        for (k, v) in &p.env {
+            let k = k.trim();
+            if !k.is_empty() {
+                // 明示的に空文字を指定した場合（例: OpenRouter 利用時の ANTHROPIC_API_KEY = ""）もそのまま渡す
+                env_map.insert(k.to_string(), v.clone());
+            }
+        }
+        let base = match p.binary_path.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(bin) if p.args.is_empty() && bin.contains(' ') => bin.to_string(),
+            Some(bin) => sh_arg(bin),
+            None => agent_command(driver),
+        };
+        if p.args.is_empty() {
+            base
+        } else {
+            let joined = p.args.iter().map(|a| sh_arg(a)).collect::<Vec<_>>().join(" ");
+            format!("{base} {joined}")
+        }
+    } else {
+        for &k in driver_default_env_keys(instance) {
+            if let Some(v) = dotenv.get(k).filter(|v| !v.is_empty()) {
+                env_map.insert(k.to_string(), v.clone());
+            }
+        }
+        agent_command(instance)
+    };
+    Some((cmd, env_map.into_iter().collect()))
 }
 
 pub struct Conn {
@@ -121,20 +201,35 @@ impl Conn {
                 }
             }
         });
-        let mut conn =
-            Conn { child, stdin, out, stderr, next_id: 0, session: String::new(), read_only, primed: false, has_tools: false, env: env.to_vec(), cmd: cmd.into(), models: None };
-        let init = conn.call(
-            "initialize",
-            json!({
-                "protocolVersion": 1,
-                "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-                "clientInfo": {"name": "botness", "version": env!("CARGO_PKG_VERSION")},
-            }),
-        )
-        .await?;
+        let mut conn = Conn {
+            child,
+            stdin,
+            out,
+            stderr,
+            next_id: 0,
+            session: String::new(),
+            read_only,
+            primed: false,
+            has_tools: false,
+            env: env.to_vec(),
+            cmd: cmd.into(),
+            models: None,
+        };
+        let init = conn
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                    "clientInfo": {"name": "botness", "version": env!("CARGO_PKG_VERSION")},
+                }),
+            )
+            .await?;
         // botness の協調ツールは HTTP の MCP サーバーとして渡す（エージェントが HTTP の MCP に対応しているときだけ）
         let servers = match mcp_url {
-            Some(url) if init["agentCapabilities"]["mcpCapabilities"]["http"] == true => json!([{"type": "http", "name": "botness", "url": url, "headers": []}]),
+            Some(url) if init["agentCapabilities"]["mcpCapabilities"]["http"] == true => {
+                json!([{"type": "http", "name": "botness", "url": url, "headers": []}])
+            }
             _ => json!([]),
         };
         conn.has_tools = servers.as_array().is_some_and(|a| !a.is_empty());
@@ -339,10 +434,7 @@ async fn bridge_secret(
     let names: Vec<String> = payload["fields"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(String::from)).collect();
     let env: Vec<(String, String)> = home.secrets(id).into_iter().filter(|(k, _)| names.contains(k)).collect();
     // 名前は A-Z 0-9 _ だけなのでコマンドにそのまま書ける。値は環境変数で渡し、コマンドには出さない
-    let cmd = format!(
-        "umask 077 && mkdir -p {SECRET_DIR} && for n in {}; do printenv \"$n\" | tr -d '\\n' > {SECRET_DIR}/\"$n\"; done",
-        names.join(" ")
-    );
+    let cmd = format!("umask 077 && mkdir -p {SECRET_DIR} && for n in {}; do printenv \"$n\" | tr -d '\\n' > {SECRET_DIR}/\"$n\"; done", names.join(" "));
     let cancel = tokio_util::sync::CancellationToken::new();
     let placed = bot.runner.exec(crate::runner::next_id(), &cmd, None, 30_000, false, env, |_, _| {}, &cancel).await;
     let paths: Vec<String> = names.iter().map(|n| format!("\"$(cat {SECRET_DIR}/{n})\"")).collect();
@@ -460,7 +552,10 @@ mod tests {
             {"id": "model", "category": "model", "type": "select", "currentValue": "default", "options": [
                 {"value": "default", "name": "Default"},
                 {"group": "older", "name": "Older", "options": [{"value": "opus", "name": "Opus"}]}]}]});
-        assert_eq!(agent_models(&r), Some(AgentModels { config_id: Some("model".into()), current: "default".into(), options: vec!["default".into(), "opus".into()] }));
+        assert_eq!(
+            agent_models(&r),
+            Some(AgentModels { config_id: Some("model".into()), current: "default".into(), options: vec!["default".into(), "opus".into()] })
+        );
         let old = json!({"models": {"currentModelId": "gpt-5", "availableModels": [{"modelId": "gpt-5", "name": "GPT-5"}, {"modelId": "o3", "name": "o3"}]}});
         assert_eq!(agent_models(&old), Some(AgentModels { config_id: None, current: "gpt-5".into(), options: vec!["gpt-5".into(), "o3".into()] }));
         assert_eq!(agent_models(&json!({"sessionId": "s"})), None);
@@ -472,7 +567,8 @@ mod tests {
             "content": [{"type": "content", "content": {"type": "text", "text": "ok 3 passed"}}]});
         assert_eq!(as_timeline_call(&run), json!({"id": "t1", "name": "bash", "arguments": {"cmd": "npm test"}}));
         assert_eq!(tool_output(&run), "ok 3 passed");
-        let bridged = json!({"toolCallId": "t2", "title": "mcp__botness__create_shared_task", "rawInput": {"target_bot": "arcade", "scope": "game: x", "prompt": "p"}});
+        let bridged =
+            json!({"toolCallId": "t2", "title": "mcp__botness__create_shared_task", "rawInput": {"target_bot": "arcade", "scope": "game: x", "prompt": "p"}});
         assert_eq!(as_timeline_call(&bridged)["name"], "create_shared_task");
         assert_eq!(as_timeline_call(&bridged)["arguments"]["target_bot"], "arcade");
         let edit = json!({"toolCallId": "t3", "title": "Edit", "kind": "edit", "locations": [{"path": "/workspace/a.js"}], "content": [{"type": "diff", "path": "/workspace/a.js", "newText": "x"}]});

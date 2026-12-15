@@ -156,7 +156,8 @@ const CONFIRM_STOP_MAX: usize = 3;
 
 /// 最後のツール呼び出し n 個（新しい順）。名前と、何に対してか（コマンドやパスなど、1 行目の 100 文字まで）
 pub fn recent_calls(entries: &[Entry], n: usize) -> Value {
-    let calls = entries.iter().rev().filter(|e| e.role == "assistant").flat_map(|e| e.payload["tool_calls"].as_array().cloned().unwrap_or_default().into_iter().rev());
+    let calls =
+        entries.iter().rev().filter(|e| e.role == "assistant").flat_map(|e| e.payload["tool_calls"].as_array().cloned().unwrap_or_default().into_iter().rev());
     let list: Vec<Value> = calls
         .take(n)
         .map(|c| {
@@ -244,8 +245,8 @@ impl Engine {
         self.store.with(|db| db.set_active_mode(&id, Some(mode.as_str())))?;
         self.set_status(&id, BotStatus::Running)?;
         let mut stats: Option<TurnStats> = None;
-        let r = match crate::acp::harness_agent(&bot.cfg.harness) {
-            Some(cmd) => self.wake_acp(bot, &cmd, mode, on_wait, cancel).await,
+        let r = match bot.cfg.acp_cmd.as_deref() {
+            Some(cmd) => self.wake_acp(bot, cmd, mode, on_wait, cancel).await,
             None => self.wake_inner(bot, mode, on_wait, cancel, &mut stats).await,
         };
         if let (Some(t), Some(s)) = (&self.tracer, stats.take()) {
@@ -274,17 +275,23 @@ impl Engine {
     /// 選べるモデルを bots/<id>/agent-models.json に覚える（モデルの切り替えに出す）
     pub async fn acp_conn<'a>(&self, bot: &'a BotRt, cmd: &str, read_only: bool) -> Result<tokio::sync::MutexGuard<'a, Option<crate::acp::Conn>>> {
         let id = bot.cfg.bot_id.as_str();
-        let secrets = self.home.secrets(id);
+        let mut merged_env = bot.cfg.acp_env.clone();
+        for (k, v) in self.home.secrets(id) {
+            if let Some((_, existing)) = merged_env.iter_mut().find(|(ek, _)| *ek == k) {
+                *existing = v;
+            } else {
+                merged_env.push((k, v));
+            }
+        }
         let mut guard = bot.acp.lock().await;
-        // 読取専用かどうかが変わったとき（plan モードの切り替え）や、エージェントが終わっていたとき、harness が変わったときは起動し直す
-        // request_secret で秘密が増えたときも、環境変数に入れるため起動し直す
-        if guard.as_mut().is_some_and(|c| c.read_only != read_only || !c.alive() || c.env != secrets || c.cmd != cmd) {
+        // 読取専用かどうかが変わったとき（plan モードの切り替え）や、エージェントが終わっていたとき、harness / env が変わったときは起動し直す
+        if guard.as_mut().is_some_and(|c| c.read_only != read_only || !c.alive() || c.env != merged_env || c.cmd != cmd) {
             *guard = None;
         }
         if guard.is_none() {
             let container = self.home.container_name(bot.cfg.container.as_deref().unwrap_or(id));
             let url = self.host.mcp_url(id);
-            *guard = Some(crate::acp::Conn::start(&container, cmd, &self.home.focus(id), read_only, &secrets, url.as_deref()).await?);
+            *guard = Some(crate::acp::Conn::start(&container, cmd, &self.home.focus(id), read_only, &merged_env, url.as_deref()).await?);
         }
         let conn = guard.as_mut().unwrap();
         // 選び直したモデルが通らなくても選択肢は残るように、切り替える前にも覚える
@@ -325,7 +332,9 @@ impl Engine {
             if conn.has_tools {
                 pre.push_str(" The MCP server `botness` gives you the tools for working with the other bots: create_shared_task (queue work for a bot or a worker group), mention, publish_fact, expand (read hand-off files in /artifacts), read_memory / update_memory, finish_task (call it when a shared task you were given is done), and request_secret (ask the human for an API key, token or password you do not have; never ask for it in chat).");
             }
-            for (title, file) in [("AGENTS.md (rules from the human)", "AGENTS.md"), ("SOUL.md (your role)", "SOUL.md"), ("MEMORY.md (your notes)", "MEMORY.md")] {
+            for (title, file) in
+                [("AGENTS.md (rules from the human)", "AGENTS.md"), ("SOUL.md (your role)", "SOUL.md"), ("MEMORY.md (your notes)", "MEMORY.md")]
+            {
                 let body = std::fs::read_to_string(dir.join(file)).unwrap_or_default();
                 if !body.trim().is_empty() {
                     pre.push_str(&format!("\n\n# {title}\n{}", body.trim()));
@@ -471,7 +480,8 @@ impl Engine {
         let call = crate::acp::permission_tool_call(params);
         let title = call["title"].as_str().or(params["title"].as_str()).unwrap_or("agent action").to_string();
         let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
-        let item = self.store.with(|db| db.create_item(id, "approval", true, &title, &json!({"tool_name": "acp", "args": call}), None, None, task.as_deref()))?;
+        let item =
+            self.store.with(|db| db.create_item(id, "approval", true, &title, &json!({"tool_name": "acp", "args": call}), None, None, task.as_deref()))?;
         self.emit(DaemonToTui::ItemCreated { item: item.summary() });
         loop {
             tokio::select! {
@@ -545,18 +555,7 @@ impl Engine {
                 if let Some(t) = task {
                     payload["task"] = json!(t);
                 }
-                let item = self.store.with(|db| {
-                    db.create_item(
-                        id,
-                        "ask",
-                        true,
-                        "max_steps_per_wake reached",
-                        &payload,
-                        None,
-                        None,
-                        None,
-                    )
-                })?;
+                let item = self.store.with(|db| db.create_item(id, "ask", true, "max_steps_per_wake reached", &payload, None, None, None))?;
                 self.emit(DaemonToTui::ItemCreated { item: item.summary() });
                 return Ok(WakeEnd::Fuse);
             }
@@ -728,7 +727,8 @@ impl Engine {
                         }
                     }
                     "commented" if name == "request_secret" => {
-                        let names: Vec<String> = tools::secret_fields(&args).unwrap_or_default().iter().filter_map(|f| f["name"].as_str().map(|n| format!("${n}"))).collect();
+                        let names: Vec<String> =
+                            tools::secret_fields(&args).unwrap_or_default().iter().filter_map(|f| f["name"].as_str().map(|n| format!("${n}"))).collect();
                         decided = Some(ToolOutput::text(format!(
                             "Stored. {} now set as environment variables in your bash commands. Use them by name; never print or echo them.",
                             names.join(", ")
@@ -824,7 +824,11 @@ impl Engine {
         let id = bot.cfg.bot_id.as_str();
         let task = bot.shared_task.lock().unwrap().clone().map(|(t, _)| t);
         let (kind, title, payload) = if call.name == "ask_user" {
-            ("ask", call.arguments["title"].as_str().unwrap_or("question").to_string(), json!({"question": call.arguments["question"], "tool_name": call.name, "options": call.arguments["options"], "multiple": call.arguments["multiple"]}))
+            (
+                "ask",
+                call.arguments["title"].as_str().unwrap_or("question").to_string(),
+                json!({"question": call.arguments["question"], "tool_name": call.name, "options": call.arguments["options"], "multiple": call.arguments["multiple"]}),
+            )
         } else if call.name == "request_secret" {
             let (title, payload) = tools::secret_item(&call.arguments).map_err(anyhow::Error::msg)?;
             ("secret", title, payload)
@@ -928,7 +932,8 @@ impl Engine {
         // shared task の作業中に、ツールを呼ばずに止まって確認を受けたところ。言葉だけで返す手を塞いで、ツールを必ず呼ばせる
         // （「次は push します」と予告して止まり続けるモデルがいる。諦めるときは finish_task に BLOCKED: で書く）
         let require_tool = entries.last().is_some_and(|e| e.role == "user" && e.payload["text"].as_str() == Some(CONFIRM_STOP_NOTE));
-        let req = LlmRequest { model: &bot.cfg.model_id, system: &system, messages: &proj.messages, tools: &defs, prefix_cache_until: proj.pinned, require_tool };
+        let req =
+            LlmRequest { model: &bot.cfg.model_id, system: &system, messages: &proj.messages, tools: &defs, prefix_cache_until: proj.pinned, require_tool };
         let host = self.host.clone();
         let bot_id = id.to_string();
         let mut on_delta = move |kind, chunk: &str| host.event(DaemonToTui::StreamDelta { bot_id: bot_id.clone(), kind, chunk: chunk.into() });
@@ -1269,11 +1274,8 @@ mod tests {
                         buf.extend_from_slice(&tmp[..n]);
                     }
                     let body = q.lock().unwrap().pop_front().unwrap_or_else(|| sse_response("done", &[]));
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
+                    let resp =
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
                     let _ = sock.write_all(resp.as_bytes()).await;
                     let _ = sock.shutdown().await;
                 });
@@ -1322,7 +1324,8 @@ mod tests {
                             // check-fail は秘密の確かめの失敗: 渡された環境変数の値を stderr に出して 1 で終える
                             HostToRunner::ExecStart { id, cmd, env, .. } if cmd == "check-fail" => {
                                 let chunk = format!("401 with {}", env.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(" "));
-                                let mut out = serde_json::to_vec(&RunnerToHost::ExecOutput { id, stream: botness_protocol::StreamKind::Stderr, chunk }).unwrap();
+                                let mut out =
+                                    serde_json::to_vec(&RunnerToHost::ExecOutput { id, stream: botness_protocol::StreamKind::Stderr, chunk }).unwrap();
                                 out.push(b'\n');
                                 let _ = w.lock().await.write_all(&out).await;
                                 RunnerToHost::ExecExit { id, exit_code: Some(1), timed_out: false }
@@ -1331,14 +1334,23 @@ mod tests {
                             HostToRunner::ExecStart { id, cmd, env, root, .. } if cmd.contains("playwright") || cmd.contains("BOTNESS_BROWSE_JS") => {
                                 let code = if cmd.contains("install-deps") {
                                     browser.store(root, Ordering::SeqCst);
-                                    if root { 0 } else { 1 }
+                                    if root {
+                                        0
+                                    } else {
+                                        1
+                                    }
                                 } else if cmd.contains("npm i") {
                                     0
                                 } else if !browser.load(Ordering::SeqCst) {
                                     5
                                 } else {
                                     let args = env.iter().find(|(k, _)| k == "BOTNESS_BROWSE_ARGS").map(|(_, v)| v.clone()).unwrap_or_default();
-                                    let mut out = serde_json::to_vec(&RunnerToHost::ExecOutput { id, stream: botness_protocol::StreamKind::Stdout, chunk: format!("title: ok {args}") }).unwrap();
+                                    let mut out = serde_json::to_vec(&RunnerToHost::ExecOutput {
+                                        id,
+                                        stream: botness_protocol::StreamKind::Stdout,
+                                        chunk: format!("title: ok {args}"),
+                                    })
+                                    .unwrap();
                                     out.push(b'\n');
                                     let _ = w.lock().await.write_all(&out).await;
                                     0
@@ -1370,16 +1382,7 @@ mod tests {
         let base_url = mock_llm_server(responses).await;
         let max_inflight = Arc::new(AtomicUsize::new(0));
         let runner = mock_runner(&dir.join("runner.sock"), slow_path, max_inflight.clone()).await;
-        let provider = Provider {
-            kind: "openai_compat".into(),
-            base_url: Some(base_url),
-            api_key_env: None,
-            tool_history_as_text: false,
-            max_tokens: None,
-            requests_per_minute: None,
-            thinking_budget: None,
-            stream_idle_timeout_secs: None,
-        };
+        let provider = Provider { base_url: Some(base_url), ..Default::default() };
         let cfg = BotConfig {
             bot_id: "alice".into(),
             name: "Alice".into(),
@@ -1404,6 +1407,8 @@ mod tests {
             mounts: vec![],
             allow_root: true,
             harness: "builtin".into(),
+            acp_cmd: None,
+            acp_env: vec![],
             agent_model: None,
             approval: Approval::default(),
             secret_checks: Default::default(),
@@ -1442,26 +1447,21 @@ mod tests {
             created_at: 0,
         };
         let entries = vec![
-            e(1, "assistant", json!({"tool_calls": [{"name": "fs_read", "arguments": {"path": "/workspace/a.js"}}, {"name": "bash", "arguments": "{\"cmd\": \"npm test\\nnpm run lint\"}"}]})),
+            e(
+                1,
+                "assistant",
+                json!({"tool_calls": [{"name": "fs_read", "arguments": {"path": "/workspace/a.js"}}, {"name": "bash", "arguments": "{\"cmd\": \"npm test\\nnpm run lint\"}"}]}),
+            ),
             e(2, "tool_result", json!({"content": "ok"})),
             e(3, "assistant", json!({"tool_calls": [{"name": "web_search", "arguments": {"query": "x"}}]})),
         ];
-        assert_eq!(
-            recent_calls(&entries, 2),
-            json!([{"name": "web_search", "arg": "x"}, {"name": "bash", "arg": "npm test"}])
-        );
+        assert_eq!(recent_calls(&entries, 2), json!([{"name": "web_search", "arg": "x"}, {"name": "bash", "arg": "npm test"}]));
         assert_eq!(recent_calls(&entries[1..2], 5), json!([]));
     }
 
     #[tokio::test]
     async fn parallel_readonly_tools_run_concurrently_and_commit_in_order() {
-        let r1 = sse_response(
-            "",
-            &[
-                ("c1", "fs_read", json!({"path": "a.txt"})),
-                ("c2", "fs_read", json!({"path": "b.txt"})),
-            ],
-        );
+        let r1 = sse_response("", &[("c1", "fs_read", json!({"path": "a.txt"})), ("c2", "fs_read", json!({"path": "b.txt"}))]);
         let r2 = sse_response("read both files", &[]);
         let (dir, engine, rt, max_inflight) = make_fixture(vec![r1, r2], Some("a.txt")).await;
         engine.ingest("alice", "req-1", "user", "read a and b").unwrap();
@@ -1567,7 +1567,11 @@ mod tests {
         assert_eq!(end, WakeEnd::Done("checked".into()));
         let entries = engine.store.with(|db| db.entries("alice")).unwrap();
         let outs: Vec<&str> = entries.iter().filter(|e| e.role == "tool_result").map(|e| e.payload["content"].as_str().unwrap_or("")).collect();
-        assert!(outs[0].starts_with("(installed Chromium") && outs[0].contains(r#""url":"file:///workspace/game/index.html""#) && outs[0].contains("ArrowLeft"), "{}", outs[0]);
+        assert!(
+            outs[0].starts_with("(installed Chromium") && outs[0].contains(r#""url":"file:///workspace/game/index.html""#) && outs[0].contains("ArrowLeft"),
+            "{}",
+            outs[0]
+        );
         assert!(outs[1].starts_with("title: ok"), "{}", outs[1]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1576,7 +1580,11 @@ mod tests {
     #[tokio::test]
     async fn submit_deliverable_keeps_the_images_it_can_read() {
         let call = |id: &str, images: Value| sse_response("", &[(id, "submit_deliverable", json!({"title": "game", "summary": "made it", "images": images}))]);
-        let (dir, engine, rt, _) = make_fixture(vec![call("c1", json!(["shot.png", "missing.png"])), call("c2", json!(["shot.png", "/shared/logo.png"])), sse_response("sent", &[])], None).await;
+        let (dir, engine, rt, _) = make_fixture(
+            vec![call("c1", json!(["shot.png", "missing.png"])), call("c2", json!(["shot.png", "/shared/logo.png"])), sse_response("sent", &[])],
+            None,
+        )
+        .await;
         let home = Home::new(&dir);
         std::fs::create_dir_all(home.workspace("alice")).unwrap();
         std::fs::create_dir_all(home.shared()).unwrap();

@@ -11,7 +11,8 @@ pub struct SlashCmd {
 
 pub const COMMANDS: &[SlashCmd] = &[
     SlashCmd { name: "/btw", usage: "/btw <question>", desc: "Ask a quick side question without changing the current plan", takes_arg: true },
-    SlashCmd { name: "/model", usage: "/model", desc: "Switch the bot's model inline", takes_arg: false },
+    SlashCmd { name: "/model", usage: "/model", desc: "Switch provider or model inline", takes_arg: false },
+    SlashCmd { name: "/providers", usage: "/providers", desc: "Configure coding agents (Claude, Codex, ACP) and API providers", takes_arg: false },
     SlashCmd { name: "/mode", usage: "/mode <ask|auto|plan>", desc: "Switch permission mode (plan is kernel read-only)", takes_arg: true },
     SlashCmd { name: "/checkpoint", usage: "/checkpoint [label]", desc: "Save a timeline + git snapshot checkpoint", takes_arg: true },
     SlashCmd { name: "/rewind", usage: "/rewind", desc: "Open Workspace checkpoints to rewind timeline or files", takes_arg: false },

@@ -31,6 +31,7 @@ mod helpers;
 mod markdown;
 mod overlays;
 mod pages;
+mod providers;
 mod routines;
 pub(crate) mod slash;
 mod split;
@@ -40,6 +41,7 @@ mod workspace;
 use ade::*;
 pub use helpers::bot_color;
 use helpers::*;
+use providers::*;
 use routines::*;
 use split::*;
 /// 色。地は深みのあるグラファイト、文字は陶器色、琥珀は判断待ちだけ
@@ -338,6 +340,8 @@ pub struct BotnessApp {
     /// ピッカーの一覧で選んでいる行と、前に選んだモデル（新しい順に 5 つ。次に開いたとき今のモデルの下に出す）
     picker_sel: usize,
     recent_models: Vec<String>,
+    /// T3 Code 式の統合プロバイダースタジオ（Settings → Providers）
+    providers: ProviderStudio,
     /// 二分木タイリング分割（アクティブなペインは selected / list / rows / prompt に直接持ち、他は extra_panes に持つ）
     pane_tree: SplitNode,
     active_pane: PaneId,
@@ -524,7 +528,7 @@ impl BotnessApp {
         // 保存してあったテーマを入力欄などの部品にも効かせる（main で塗った時点では既定のテーマ）
         crate::apply_theme(cx);
         let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Comment on this line (Enter to add)")));
-        let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Model id (Enter to switch)")));
+        let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter providers or models (Enter to switch)")));
         let repo_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter or enter a host git path…")));
         let repo_branch_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Task branch (blank: botness/<bot>)")));
         let race_prompt_input = cx.new(|cx| InputState::new(window, cx).multi_line(true).placeholder(t("Prompt to send to all selected bots…")));
@@ -570,7 +574,7 @@ impl BotnessApp {
                 }
             }),
         ];
-        let new_bot_modal = NewBotModal { open: false, template: "builder", id_input: nb_id_input, name_input: nb_name_input, _subs: nb_subs };
+        let new_bot_modal = NewBotModal { open: false, template: "builder", provider: None, id_input: nb_id_input, name_input: nb_name_input, _subs: nb_subs };
         let bot_file_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let routine_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("routine-name (a-z 0-9 _ -)")));
         let routine_body_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
@@ -584,6 +588,7 @@ impl BotnessApp {
             name_input: routine_name_input,
             body_input: routine_body_input,
         };
+        let providers = ProviderStudio::new(window, cx);
         let subs = vec![
             root_prompt_sub,
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -593,13 +598,16 @@ impl BotnessApp {
             }),
             cx.subscribe_in(&model_picker_input, window, |this, _, ev: &InputEvent, window, cx| {
                 match ev {
-                    // 一覧で選んでいるモデルにする。打った文字に当たるモデルが無ければ、打ったまま使う（provider/model も書ける）
+                    // 一覧で選んでいるプロバイダー＋モデルにする。打った文字に当たる候補が無ければ、打ったまま使う（provider/model も書ける）
                     InputEvent::PressEnter { .. } => {
-                        let list = this.picker_list(cx);
+                        let choices = this.build_picker_choices(cx);
                         let typed = this.model_picker_input.read(cx).value().trim().to_string();
-                        let m = list.get(this.picker_sel.min(list.len().saturating_sub(1))).cloned().unwrap_or(typed);
-                        if !m.is_empty() {
-                            this.apply_inline_model(m, window, cx);
+                        if let Some(ch) = choices.get(this.picker_sel.min(choices.len().saturating_sub(1))).cloned() {
+                            if let Some(bot_id) = this.model.selected.clone() {
+                                this.apply_provider_model_choice(bot_id, ch.harness, ch.api_provider, ch.model_id, ch.provider_label, window, cx);
+                            }
+                        } else if !typed.is_empty() {
+                            this.apply_inline_model(typed, window, cx);
                         }
                     }
                     // 打った文字で一覧を絞り込み、先頭を選ぶ
@@ -808,6 +816,7 @@ impl BotnessApp {
             bot_files: (String::new(), String::new(), String::new()),
             bot_file_input,
             routines,
+            providers,
             saving: false,
             settings_input,
             secret_names: Vec::new(),
@@ -816,7 +825,7 @@ impl BotnessApp {
             secret_saving: None,
             settings_scroll: ScrollHandle::new(),
             global_input,
-            app_tab: 0,
+            app_tab: 4,
             output_lines: saved("tool_output_lines").and_then(|s| s.parse().ok()).filter(|n| OUTPUT_LINE_CHOICES.contains(n)).unwrap_or(1),
             editor: crate::local::editor(),
             notify: match saved("notify").as_deref() {
@@ -978,9 +987,12 @@ impl BotnessApp {
             Incoming::Event(ev) => match *ev {
                 DaemonToTui::BotConfig { bot_id, toml } => {
                     if self.creating.as_ref() == Some(&bot_id) {
-                        // 作ったばかりの Bot を選び、そのまま設定（SOUL.md 等も読み込み済み）を開く
+                        // 作ったばかりの Bot を選び、初期プロバイダー指定があれば適用して、そのまま設定を開く
                         self.creating = None;
                         self.select_bot(bot_id.clone(), window, cx);
+                        if let Some(pid) = self.new_bot_modal.provider.take() {
+                            self.use_provider_on_selected_bot(&pid, window, cx);
+                        }
                         self.settings = Some(bot_id.clone());
                         self.settings_tab = 0;
                         self.bot_files = (String::new(), String::new(), String::new());
@@ -1010,9 +1022,12 @@ impl BotnessApp {
                 }
                 DaemonToTui::GlobalConfig { toml } => {
                     if std::mem::take(&mut self.saving) {
-                        self.model.set_status(t("Saved config.toml. All bots reloaded their settings.").into());
+                        self.model.set_status(t("Saved provider & global settings.").into());
                     }
                     self.global_input.update(cx, |s, cx| s.set_value(toml, window, cx));
+                }
+                DaemonToTui::Providers { providers, probed_bot_id } => {
+                    self.receive_providers(providers, probed_bot_id, window, cx);
                 }
                 DaemonToTui::Models { request_id, models, error } => {
                     if let Some((_, got)) = self.picker_models.as_mut().filter(|(id, _)| *id == request_id) {
@@ -1649,6 +1664,11 @@ impl BotnessApp {
         self.settings = None;
         self.action = None;
         self.send(TuiToDaemon::GetGlobalConfig);
+        if self.app_tab == 4 {
+            let probe_bot_id = self.providers.probed_bot_id.clone().or_else(|| self.model.selected.clone());
+            self.providers.probing = true;
+            self.send(TuiToDaemon::GetProviders { probe_bot_id, refresh_probe: true });
+        }
         if self.app_tab == 2 {
             self.send(TuiToDaemon::GetHealth);
         }
@@ -1744,6 +1764,10 @@ impl BotnessApp {
             }
             "/model" => {
                 self.toggle_model_picker(window, cx);
+                true
+            }
+            "/providers" => {
+                self.open_app_settings(Some(4), cx);
                 true
             }
             "/mode" => {
@@ -2092,24 +2116,47 @@ impl BotnessApp {
                 let request_id =
                     format!("picker-{bot_id}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
                 self.picker_models = Some((request_id.clone(), None));
-                self.send(TuiToDaemon::ListBotModels { request_id, bot_id });
+                self.send(TuiToDaemon::ListBotModels { request_id, bot_id: bot_id.clone() });
+                if self.providers.items.is_empty() {
+                    self.send(TuiToDaemon::GetProviders { probe_bot_id: Some(bot_id), refresh_probe: false });
+                }
             }
         }
         cx.notify();
     }
 
-    /// 選択中 Bot の `model_id`（および任意の `provider/model_id`）を daemon 側で原子的に書き換えてリロードする
+    /// 選択中 Bot の `model_id`（および任意の `provider/model_id` や `acp:<agent>`）を daemon 側で原子的に書き換えてリロードする
     fn apply_inline_model(&mut self, spec: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bot_id) = self.model.selected.clone() else { return };
         let spec = spec.trim().to_string();
         if spec.is_empty() {
             return;
         }
-        let (provider, model_id) = match spec.split_once('/') {
-            Some((p, m)) if !p.is_empty() && !m.is_empty() => (Some(p.to_string()), m.to_string()),
-            _ => (None, spec.clone()),
+        if let Some(agent) = spec.strip_prefix("acp:") {
+            let (id, m) = match agent.split_once('/') {
+                Some((a, m)) => (a.trim(), m.trim()),
+                None => (agent.trim(), "default"),
+            };
+            if !id.is_empty() {
+                self.apply_provider_model_choice(bot_id, Some(format!("acp:{id}")), None, m.to_string(), id.to_string(), window, cx);
+                return;
+            }
+        }
+        let (harness, provider, model_id) = match spec.split_once('/') {
+            Some((p, m)) if !p.is_empty() && !m.is_empty() => {
+                if let Some(ps) = self.providers.items.iter().find(|pr| pr.id == p) {
+                    if ps.kind == "acp" {
+                        (Some(format!("acp:{p}")), None, m.to_string())
+                    } else {
+                        (Some("builtin".into()), Some(p.to_string()), m.to_string())
+                    }
+                } else {
+                    (None, Some(p.to_string()), m.to_string())
+                }
+            }
+            _ => (None, None, spec.clone()),
         };
-        self.send(TuiToDaemon::SetBotModel { bot_id: bot_id.clone(), provider, model_id });
+        self.send(TuiToDaemon::SetBotModel { bot_id: bot_id.clone(), harness, provider, model_id });
         self.model_picker_open = false;
         // 前に選んだモデルとして覚える（次に開いたとき、今のモデルの下に出す）。ACP のエージェントのモデルは、そのエージェントでしか使えないので覚えない
         if !self.model.selected_bot().is_some_and(|b| b.harness.starts_with("acp:")) {
@@ -2754,6 +2801,7 @@ impl BotnessApp {
         v.push((t("Shared tasks").into(), String::new(), Cmd::Tasks));
         v.push((t("Usage").into(), String::new(), Cmd::Usage));
         v.push((t("Hire a new bot").into(), "/new".into(), Cmd::NewBot));
+        v.push((t("Configure providers").into(), "/providers".into(), Cmd::Providers));
         v.push((t("Settings").into(), String::new(), Cmd::Settings));
         v.push((t("Diagnostics").into(), "/health".into(), Cmd::Diagnostics));
         if !self.model.bots.is_empty() {
@@ -2870,6 +2918,7 @@ impl BotnessApp {
             Cmd::Inbox => self.open_inbox(cx),
             Cmd::Usage => self.open_usage(cx),
             Cmd::Tasks => self.open_tasks(cx),
+            Cmd::Providers => self.open_app_settings(Some(4), cx),
             Cmd::Settings => self.open_app_settings(None, cx),
             Cmd::ToggleWorkspace => self.toggle_ws(cx),
             Cmd::ToggleTerminal => self.toggle_term(window, cx),

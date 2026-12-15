@@ -297,7 +297,7 @@ impl BotnessApp {
                     .when_some(first_port, |d, port| d.child(div().flex_none().font_family(mono.clone()).text_color(c(pal::GREEN)).child(format!(":{port}"))))
                     .into_any_element()
             } else {
-                let model_hint = if b.harness.starts_with("acp:") { b.harness.clone() } else { b.model_label() };
+                let model_hint = b.model_label();
                 div().min_w_0().truncate().font_family(mono.clone()).text_color(c(pal::FAINT)).child(model_hint).into_any_element()
             };
 
@@ -1160,11 +1160,19 @@ impl BotnessApp {
                     .mt_4()
                     .border_b_1()
                     .border_color(c(pal::LINE))
+                    .child(tab("tab-providers", t("Providers"), 4))
                     .child(tab("tab-bots", t("Bots"), 0))
                     .child(tab("tab-config", "config.toml", 1))
                     .child(tab("tab-diag", t("Diagnostics"), 2))
                     .child(tab("tab-envs", t("Environments"), 3)),
             );
+        if self.app_tab == 4 {
+            return v_flex()
+                .size_full()
+                .child(head)
+                .child(div().flex_1().min_h_0().child(div().child(self.render_providers_tab(cx)).overflow_y_scrollbar()))
+                .into_any_element();
+        }
         if self.app_tab == 3 {
             return v_flex()
                 .size_full()
@@ -1417,6 +1425,22 @@ impl BotnessApp {
         let ws = self.bot_ws(&b.bot_id);
         let bot_id = b.bot_id.clone();
 
+        let composer_prov_label = if b.harness.starts_with("acp:") {
+            let acp_id = b.harness.strip_prefix("acp:").map(str::trim).unwrap_or("");
+            let p_name = self.providers.items.iter().find(|p| p.id == acp_id).map(|p| p.display_name.clone()).unwrap_or_else(|| b.provider_display());
+            if b.model_id.is_empty() || b.model_id == "default" {
+                p_name
+            } else {
+                format!("{p_name} · {}", b.model_id)
+            }
+        } else {
+            let p_name = self.providers.items.iter().find(|p| p.id == b.provider_name).map(|p| p.display_name.clone()).unwrap_or_else(|| b.provider_display());
+            if p_name == "API" || b.model_id.starts_with(&format!("{p_name}/")) {
+                b.model_id.clone()
+            } else {
+                format!("{p_name} · {}", b.model_id)
+            }
+        };
         let model_btn = h_flex()
             .id(("inline-model-btn", pane_id))
             .h(px(26.))
@@ -1429,7 +1453,7 @@ impl BotnessApp {
             .when(self.model_picker_open && self.active_pane == pane_id, |d| d.bg(c(pal::BG)).text_color(c(pal::TEXT)))
             .when(!(self.model_picker_open && self.active_pane == pane_id), |d| d.hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
             .child(Icon::from(Ico::Brain).size_3().text_color(c(pal::FAINT)))
-            .child(div().max_w(px(180.)).truncate().child(b.model_label()))
+            .child(div().max_w(px(220.)).truncate().child(composer_prov_label))
             .child(Icon::new(IconName::ChevronDown).size_3().text_color(c(pal::FAINT)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_pane(pane_id, false, window, cx);

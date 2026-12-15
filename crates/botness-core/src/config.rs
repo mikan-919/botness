@@ -177,8 +177,13 @@ impl Home {
     }
     /// groups/ 以下のワーカーグループ名
     pub fn groups(&self) -> Vec<String> {
-        let mut v: Vec<String> =
-            std::fs::read_dir(self.groups_dir()).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|g| self.group_size(g).is_some()).collect();
+        let mut v: Vec<String> = std::fs::read_dir(self.groups_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|g| self.group_size(g).is_some())
+            .collect();
         v.sort();
         v
     }
@@ -318,10 +323,34 @@ pub fn valid_bot_id(id: &str) -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Provider {
-    /// "openai_compat" | "anthropic" | "gemini"
+    /// "openai_compat" | "anthropic" | "gemini" | "acp"
     pub kind: String,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
+    /// T3 Code 式の表示名（例: "Claude Work", "Claude OpenRouter", "Local Qwenling"）
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// プロバイダーの有効・無効（省略時は true）
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// `kind = "acp"` のときのドライバ（"claude" | "codex" | "opencode" | "gemini" | "pi" | "kiro" | "custom"）
+    #[serde(default)]
+    pub driver: Option<String>,
+    /// `kind = "acp"` のバイナリパス上書き（PATH 外の CLI や任意ローカル ACP コマンド用）
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    /// `kind = "acp"` の追加起動引数
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// `kind = "acp"` に渡す非秘匿の環境変数（`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `ANTHROPIC_BASE_URL` など）
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    /// `~/.botness/.env` からこの ACP インスタンスに引き渡す秘匿環境変数名のリスト
+    #[serde(default)]
+    pub secret_envs: Vec<String>,
+    /// モデルピッカーに追加表示するカスタムモデル ID のリスト（T3 Code の Custom models 相当）
+    #[serde(default)]
+    pub custom_models: Vec<String>,
     /// openai_compat で、ツールの呼び出しと結果を普通の文として送る。
     /// role = "tool" や tool_calls の履歴をモデルに渡さないプロバイダ向け（渡らないとモデルは同じツールを呼び続ける）
     #[serde(default)]
@@ -335,6 +364,29 @@ pub struct Provider {
     pub thinking_budget: Option<u32>,
     /// LLM ストリームで次のチャンクが届かないまま打ち切って再試行するまでの秒数（既定 180 秒）
     pub stream_idle_timeout_secs: Option<u64>,
+}
+
+impl Default for Provider {
+    fn default() -> Self {
+        Provider {
+            kind: "openai_compat".into(),
+            base_url: None,
+            api_key_env: None,
+            display_name: None,
+            enabled: None,
+            driver: None,
+            binary_path: None,
+            args: vec![],
+            env: Default::default(),
+            secret_envs: vec![],
+            custom_models: vec![],
+            tool_history_as_text: false,
+            max_tokens: None,
+            requests_per_minute: None,
+            thinking_budget: None,
+            stream_idle_timeout_secs: None,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -510,6 +562,10 @@ pub struct BotConfig {
     pub mounts: Vec<String>,
     /// Bot を動かす仕組み: "builtin"（botness 自前のループ）か "acp:<agent>"（コンテナ内の ACP エージェント）
     pub harness: String,
+    /// ACP エージェントの起動コマンド（`harness` が `"acp:..."` のとき解決済み、`builtin` は `None`）
+    pub acp_cmd: Option<String>,
+    /// ACP エージェントに追加で渡す環境変数（`[providers.<id>]` と `.env` から解決）
+    pub acp_env: Vec<(String, String)>,
     /// ACP エージェントのモデル（bot.toml の agent_model）。None ならエージェントの既定
     pub agent_model: Option<String>,
     /// bash の root（apt など）を使えるか。[policy] forbid_root で false
@@ -554,12 +610,27 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         merge(&mut merged, own);
     }
     let bot: BotToml = merged.try_into().map_err(|e| format!("bot config: {e}"))?;
+    let harness = bot.harness.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "builtin".into());
+    let dotenv = load_env(home);
+    let (acp_cmd, acp_env) = if harness == "builtin" {
+        (None, vec![])
+    } else {
+        match crate::acp::resolve_acp_harness(&harness, &g.providers, &dotenv) {
+            Some((cmd, env)) => (Some(cmd), env),
+            None => return Err(format!("unknown harness `{harness}` (expected builtin or acp:<agent>, e.g. acp:claude)")),
+        }
+    };
     let provider_name = bot.model_provider;
     let provider = match &provider_name {
-        Some(n) => g.providers.get(n).cloned().ok_or_else(|| format!("provider `{n}` not defined in config.toml"))?,
-        None => Provider { kind: "openai_compat".into(), base_url: None, api_key_env: None, tool_history_as_text: false, thinking_budget: None, max_tokens: None, requests_per_minute: None, stream_idle_timeout_secs: None },
+        Some(n) => match g.providers.get(n).cloned() {
+            Some(pr) if pr.kind == "acp" && harness != "builtin" => Provider::default(),
+            Some(pr) => pr,
+            None if harness != "builtin" => Provider::default(),
+            None => return Err(format!("provider `{n}` not defined in config.toml")),
+        },
+        None => Provider::default(),
     };
-    if !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
+    if harness == "builtin" && !["openai_compat", "anthropic", "gemini"].contains(&provider.kind.as_str()) {
         return Err(format!("unknown provider kind `{}`", provider.kind));
     }
     let id = bot_id.unwrap_or("headless").to_string();
@@ -593,13 +664,15 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         }
         Some("plan") => "plan".to_string(),
         Some(other) => return Err(format!("unknown permission_mode `{other}` (expected ask, auto, or plan)")),
-        None => if bot.unattended == Some(true) { "auto".into() } else { "ask".into() },
+        None => {
+            if bot.unattended == Some(true) {
+                "auto".into()
+            } else {
+                "ask".into()
+            }
+        }
     };
     let idle_stop_minutes = bot.idle_stop_minutes.filter(|&m| m > 0);
-    let harness = bot.harness.map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).unwrap_or_else(|| "builtin".into());
-    if harness != "builtin" && crate::acp::harness_agent(&harness).is_none() {
-        return Err(format!("unknown harness `{harness}` (expected builtin or acp:<agent>, e.g. acp:claude)"));
-    }
     let network = match (p.forbid_network, bot.network) {
         (true, Some(n)) if n != "none" => return Err(format!("network `{n}` is forbidden by [policy] forbid_network in config.toml")),
         (true, _) => Some("none".into()),
@@ -691,6 +764,8 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
         idle_stop_minutes,
         mounts: bot.mounts,
         harness,
+        acp_cmd,
+        acp_env,
         agent_model: bot.agent_model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()),
         allow_root: !p.forbid_root,
         approval,

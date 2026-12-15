@@ -138,6 +138,7 @@ pub(crate) struct RepoModal {
 pub(crate) struct NewBotModal {
     pub open: bool,
     pub template: &'static str,
+    pub provider: Option<String>,
     pub id_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
     pub _subs: Vec<Subscription>,
@@ -2357,6 +2358,28 @@ impl BotnessApp {
     pub(super) fn render_new_bot_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let cur_tpl = self.new_bot_modal.template;
+        let enabled_provs: Vec<(Option<String>, String)> = std::iter::once((None, t("Default").to_string()))
+            .chain(self.providers.items.iter().filter(|p| p.enabled).map(|p| (Some(p.id.clone()), p.display_name.clone())))
+            .collect();
+        let prov_pills = enabled_provs.into_iter().enumerate().map(|(ix, (pid, lbl))| {
+            let on = self.new_bot_modal.provider == pid;
+            div()
+                .id(("nb-prov", ix))
+                .px_2p5()
+                .py_1()
+                .rounded(px(6.))
+                .text_xs()
+                .cursor_pointer()
+                .border_1()
+                .when(on, |d| d.bg(c(pal::SURFACE)).border_color(c(pal::FAINT)).text_color(c(pal::TEXT)))
+                .when(!on, |d| d.bg(c(pal::BG)).border_color(c(pal::LINE)).text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
+                .child(lbl)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.new_bot_modal.provider = pid.clone();
+                    cx.notify();
+                }))
+        });
+
         let ready = !self.new_bot_modal.id_input.read(cx).value().trim().is_empty();
 
         let cards = v_flex().gap_1p5().children(BOT_TEMPLATES.chunks(2).enumerate().map(|(rix, pair)| {
@@ -2447,6 +2470,12 @@ impl BotnessApp {
                                         .child(t("Pick a specialist role template (pre-configured SOUL.md & starter routines) or start blank.")),
                                 )
                                 .child(cards)
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Provider")))
+                                        .child(h_flex().flex_wrap().gap_1p5().children(prov_pills)),
+                                )
                                 .child(
                                     h_flex()
                                         .gap_2p5()

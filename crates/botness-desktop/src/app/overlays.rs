@@ -33,6 +33,7 @@ impl BotnessApp {
             Cmd::Inbox => IconName::Inbox.into(),
             Cmd::Usage => IconName::ChartPie.into(),
             Cmd::Tasks => Ico::Package.into(),
+            Cmd::Providers => Ico::Brain.into(),
             Cmd::Settings => IconName::Settings.into(),
             Cmd::Diagnostics => IconName::Info.into(),
             Cmd::ToggleWorkspace => IconName::PanelRight.into(),
@@ -250,73 +251,104 @@ impl BotnessApp {
         )
     }
 
-    /// モデルを切り替えるポップオーバーに並べるモデル。今のモデル、前に選んだモデル（新しい順）、その Bot のプロバイダが返した一覧の順で、
-    /// 打った文字で絞り込む。打った文字と同じものがあれば先頭に置く（Enter でそれを選ぶ）
-    pub(super) fn picker_list(&self, cx: &App) -> Vec<String> {
-        let cur = self.model.selected_bot().map(|b| b.model_id.clone()).unwrap_or_default();
-        let fetched = match &self.picker_models {
-            Some((_, Some(Ok(list)))) => list.as_slice(),
-            _ => &[],
-        };
-        // 前に選んだモデルは builtin のもの。ACP の Bot にはエージェントが返したものだけを出す
-        let acp = self.model.selected_bot().is_some_and(|b| b.harness.starts_with("acp:"));
-        pick_models(&cur, if acp { &[] } else { &self.recent_models }, fetched, self.model_picker_input.read(cx).value().trim())
-    }
-
-    /// T3 Code 式のインライン・モデル切替ポップオーバー。↑↓ で選び、Enter で選んだモデルにする（一覧に無い名前は打ったまま使う）
+    /// T3 Code 式のプロバイダー横断モデル切替ポップオーバー。
+    /// 有効な全プロバイダー（Claude Code / Codex / OpenCode / Direct API）ごとにモデルをグループ表示し、↑↓ と Enter でプロバイダー＋モデルを一括切替できる
     pub(super) fn render_model_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.model_picker_open {
             return None;
         }
-        let cur = self.model.selected_bot().map(|b| b.model_id.clone()).unwrap_or_default();
         let fetched = self.picker_models.as_ref().and_then(|(_, r)| r.as_ref());
-        let models = self.picker_list(cx);
-        let sel = self.picker_sel.min(models.len().saturating_sub(1));
-        let n = models.len();
+        let choices = self.build_picker_choices(cx);
+        let sel = self.picker_sel.min(choices.len().saturating_sub(1));
+        let n = choices.len();
         let note = match fetched {
             None => Some(t("Loading models…").to_string()),
-            Some(Err(e)) => Some(tf("Couldn't list models ({e}). Type the model id.", &[("e", e)])),
-            Some(Ok(_)) => None,
+            Some(Err(e)) if choices.is_empty() => Some(tf("Couldn't list models ({e}). Type the model id.", &[("e", e)])),
+            _ => None,
         };
         let mono = cx.theme().mono_font_family.clone();
-        let list = models.into_iter().enumerate().map(|(i, m)| {
-            let active = m == cur;
-            let pick = m.clone();
-            h_flex()
-                .id(("model-pick", i))
-                .px_2p5()
-                .py_1()
-                .gap_2()
-                .items_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(i == sel, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                .when(i != sel, |d| d.text_color(if active { c(pal::TEXT) } else { c(pal::MUTED) }).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                .child(Icon::new(Ico::Brain).size_3p5().text_color(if active { c(pal::TEXT) } else { c(pal::FAINT) }))
-                .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_xs().child(m))
-                .when(active, |d| d.child(Icon::new(IconName::Check).size_3p5().text_color(c(pal::GREEN))))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| {
-                        this.apply_inline_model(pick.clone(), window, cx);
-                        cx.stop_propagation();
-                    }),
-                )
-        });
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last_prov = String::new();
+        for (i, ch) in choices.into_iter().enumerate() {
+            if ch.provider_id != last_prov {
+                last_prov = ch.provider_id.clone();
+                let dot_col = match ch.provider_status.as_str() {
+                    "ready" => c(pal::GREEN),
+                    "needs_auth" => c(pal::AMBER),
+                    _ => c(pal::FAINT),
+                };
+                rows.push(
+                    h_flex()
+                        .pt(px(if i == 0 { 2. } else { 8. }))
+                        .pb_0p5()
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .child(div().size(px(6.)).rounded_full().bg(dot_col))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(pal::MUTED))
+                                .child(ch.provider_label.clone()),
+                        )
+                        .child(div().text_size(px(10.)).font_family(mono.clone()).text_color(c(pal::FAINT)).child(if ch.is_acp { "ACP" } else { "API" }))
+                        .into_any_element(),
+                );
+            }
+            let active = ch.is_active;
+            let harness = ch.harness.clone();
+            let api_prov = ch.api_provider.clone();
+            let mod_id = ch.model_id.clone();
+            let prov_lbl = ch.provider_label.clone();
+            rows.push(
+                h_flex()
+                    .id(("model-pick", i))
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(i == sel, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                    .when(i != sel, |d| d.text_color(if active { c(pal::TEXT) } else { c(pal::MUTED) }).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                    .child(Icon::new(Ico::Brain).size_3p5().text_color(if active { c(pal::TEXT) } else { c(pal::FAINT) }))
+                    .child(div().flex_1().min_w_0().truncate().font_family(mono.clone()).text_xs().child(ch.display_model))
+                    .when(active, |d| d.child(Icon::new(IconName::Check).size_3p5().text_color(c(pal::GREEN))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            if let Some(bot_id) = this.model.selected.clone() {
+                                this.apply_provider_model_choice(bot_id, harness.clone(), api_prov.clone(), mod_id.clone(), prov_lbl.clone(), window, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         Some(
             div()
                 .occlude()
                 .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
-                    this.picker_sel = this.picker_sel.min(n.saturating_sub(1)).checked_sub(1).unwrap_or(n.saturating_sub(1));
-                    cx.notify();
+                    if n > 0 {
+                        this.picker_sel = this.picker_sel.min(n.saturating_sub(1)).checked_sub(1).unwrap_or(n.saturating_sub(1));
+                        cx.notify();
+                    }
                     cx.stop_propagation();
                 }))
                 .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
-                    this.picker_sel = if this.picker_sel + 1 >= n { 0 } else { this.picker_sel + 1 };
-                    cx.notify();
+                    if n > 0 {
+                        this.picker_sel = if this.picker_sel + 1 >= n { 0 } else { this.picker_sel + 1 };
+                        cx.notify();
+                    }
                     cx.stop_propagation();
                 }))
-                // 絞り込みの欄で Esc を押したら閉じて、入力欄に戻る
                 .capture_action(cx.listener(|this, _: &Escape, window, cx| {
                     this.model_picker_open = false;
                     this.prompt.update(cx, |s, cx| s.focus(window, cx));
@@ -326,7 +358,7 @@ impl BotnessApp {
                 .absolute()
                 .bottom(px(56.))
                 .left_0()
-                .w(px(340.))
+                .w(px(380.))
                 .p_2()
                 .rounded(px(12.))
                 .bg(c(pal::SIDEBAR))
@@ -340,7 +372,7 @@ impl BotnessApp {
                             h_flex()
                                 .px_1()
                                 .items_center()
-                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Switch model")))
+                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Provider & model")))
                                 .child(
                                     div()
                                         .id("model-picker-close")
@@ -362,7 +394,33 @@ impl BotnessApp {
                         )
                         .child(Input::new(&self.model_picker_input).text_xs())
                         .children(note.map(|n| div().px_1().text_xs().text_color(c(pal::FAINT)).child(n)))
-                        .child(div().max_h(px(220.)).child(v_flex().gap_0p5().children(list)).overflow_y_scrollbar()),
+                        .child(div().max_h(px(260.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar())
+                        .child(
+                            h_flex()
+                                .id("picker-manage-providers")
+                                .pt_1()
+                                .px_2()
+                                .py_1()
+                                .border_t_1()
+                                .border_color(c(pal::LINE))
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(px(5.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(c(pal::MUTED))
+                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                .child(Icon::new(IconName::Settings).size_3())
+                                .child(t("Manage providers…"))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.model_picker_open = false;
+                                        this.open_app_settings(Some(4), cx);
+                                        cx.stop_propagation();
+                                    }),
+                                ),
+                        ),
                 )
                 .into_any_element(),
         )

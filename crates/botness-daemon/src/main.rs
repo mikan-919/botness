@@ -2,6 +2,7 @@
 
 mod attach;
 mod ports;
+mod providers;
 mod push;
 mod relay;
 mod setup;
@@ -119,6 +120,8 @@ struct Daemon {
     scaled_at: Mutex<HashMap<String, std::time::Instant>>,
     /// 登録中のグループのメンバー（同じメンバーを二重に登録しないため）
     registering: Mutex<std::collections::HashSet<String>>,
+    /// Bot コンテナごとのプロバイダー CLI / 認証プローブ結果キャッシュ
+    provider_probes: Mutex<HashMap<String, providers::EnvProbe>>,
 }
 
 #[tokio::main]
@@ -182,6 +185,7 @@ async fn run() -> Result<()> {
         started_at: std::time::Instant::now(),
         scaled_at: Mutex::default(),
         registering: Mutex::default(),
+        provider_probes: Mutex::default(),
     });
 
     let _ = std::fs::remove_file(home.daemon_sock());
@@ -1322,6 +1326,12 @@ impl Daemon {
                     version: env!("CARGO_PKG_VERSION").into(),
                     protocol_version: botness_protocol::PROTOCOL_VERSION,
                 });
+                if guest.is_none() {
+                    let (me_p, tx_p) = (self.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let _ = tx_p.send(me_p.collect_providers(None, false).await);
+                    });
+                }
                 if let Some(f) = forward.take() {
                     f.abort();
                 }
@@ -1489,6 +1499,9 @@ impl Daemon {
                 }
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::GlobalConfig { toml });
+                let prov_ev = self.collect_providers(None, false).await;
+                self.emit(prov_ev.clone());
+                let _ = tx.send(prov_ev);
             }
             TuiToDaemon::ListWorkspaceFiles { bot_id } => {
                 known(&bot_id)?;
@@ -1975,11 +1988,7 @@ impl Daemon {
                     kind: kind.into(),
                     base_url: base_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
                     api_key_env: Some(key_env.into()),
-                    tool_history_as_text: false,
-                    max_tokens: None,
-                    requests_per_minute: None,
-                    thinking_budget: None,
-                    stream_idle_timeout_secs: None,
+                    ..Default::default()
                 };
                 let llm = Llm::from_provider(&p, &HashMap::from([(key_env.to_string(), api_key.trim().to_string())]));
                 // 返事に数秒かかるので、ほかの要求を待たせない
@@ -1994,8 +2003,11 @@ impl Daemon {
             TuiToDaemon::ListBotModels { request_id, bot_id } => {
                 let slot = known(&bot_id)?;
                 let cfg = config::load_bot(&self.home, Some(&bot_id)).map_err(anyhow::Error::msg)?;
-                // ACP の Bot は、エージェントが返したモデル。まだ聞いていなければエージェントを起動して聞く（休んでいれば起こす）
-                if let Some(cmd) = botness_core::acp::harness_agent(&cfg.harness) {
+                let global = config::load_global(&self.home).unwrap_or_default();
+                // ACP の Bot は、エージェントが返したモデル + custom_models。まだ聞いていなければエージェントを起動して聞く
+                if let Some(cmd) = cfg.acp_cmd.clone() {
+                    let instance = cfg.harness.strip_prefix("acp:").map(str::trim).unwrap_or("").to_string();
+                    let custom = global.providers.get(&instance).map(|p| p.custom_models.clone()).unwrap_or_default();
                     let (me, tx) = (self.clone(), tx.clone());
                     tokio::spawn(async move {
                         let mut err = None;
@@ -2006,17 +2018,31 @@ impl Daemon {
                                 Err(e) => Some(format!("{e:#}")),
                             };
                         }
-                        let models = botness_core::acp::cached_models(&me.home, &bot_id).map(|m| m.options).unwrap_or_default();
+                        let mut models = custom;
+                        for m in botness_core::acp::cached_models(&me.home, &bot_id).map(|m| m.options).unwrap_or_default() {
+                            if !models.contains(&m) {
+                                models.push(m);
+                            }
+                        }
                         let error = if models.is_empty() { Some(err.unwrap_or_else(|| "the agent offers no choice of models".into())) } else { None };
                         let _ = tx.send(DaemonToTui::Models { request_id, models, error });
                     });
                     return Ok(());
                 }
+                let custom = cfg.provider.custom_models.clone();
                 let llm = Llm::from_provider(&cfg.provider, &config::load_env(&self.home));
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     let _ = tx.send(match llm.list_models().await {
-                        Ok(models) => DaemonToTui::Models { request_id, models, error: None },
+                        Ok(mut models) => {
+                            for m in custom {
+                                if !models.contains(&m) {
+                                    models.insert(0, m);
+                                }
+                            }
+                            DaemonToTui::Models { request_id, models, error: None }
+                        }
+                        Err(_) if !custom.is_empty() => DaemonToTui::Models { request_id, models: custom, error: None },
                         Err(e) => DaemonToTui::Models { request_id, models: vec![], error: Some(format!("{e:#}")) },
                     });
                 });
@@ -2045,27 +2071,51 @@ impl Daemon {
                 self.create_bot(&bot_id, if name.is_empty() { &bot_id } else { name }, None, true).await?;
                 let _ = tx.send(self.snapshot());
             }
-            TuiToDaemon::SetBotModel { bot_id, provider, model_id } => {
+            TuiToDaemon::SetBotModel { bot_id, harness, provider, model_id } => {
                 known(&bot_id)?;
                 let model_id = model_id.trim().to_string();
-                anyhow::ensure!(!model_id.is_empty(), "model_id cannot be empty");
-                // 「provider/model」の provider は、config.toml に定義されたプロバイダ名のときだけそう読む。
-                // それ以外は名前に / を含むモデル（deepseek-ai/deepseek-v4.1-flash など）の一部なので、元に戻す
+                let target_harness = match harness.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(h) => Some(h.to_string()),
+                    None => match provider.as_deref().map(str::trim).and_then(|p| p.strip_prefix("acp:")) {
+                        Some(agent) if !agent.trim().is_empty() => Some(format!("acp:{}", agent.trim())),
+                        _ => None,
+                    },
+                };
+                let cur_harness = config::load_bot(&self.home, Some(&bot_id)).map(|c| c.harness).unwrap_or_else(|_| "builtin".into());
+                let effective_harness = target_harness.clone().unwrap_or(cur_harness);
+                let is_acp = effective_harness != "builtin";
+                if !is_acp {
+                    anyhow::ensure!(!model_id.is_empty(), "model_id cannot be empty");
+                }
                 let defined = config::load_global(&self.home).map(|g| g.providers).unwrap_or_default();
-                let (provider, model_id) = match provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(p) if defined.contains_key(p) => (Some(p.to_string()), model_id),
-                    Some(p) => (None, format!("{p}/{model_id}")),
-                    None => (None, model_id),
+                let (provider, model_id) = if is_acp {
+                    (None, model_id)
+                } else {
+                    match provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(p) if defined.contains_key(p) && defined[p].kind != "acp" => (Some(p.to_string()), model_id),
+                        Some(p) if defined.contains_key(p) && defined[p].kind == "acp" => {
+                            // `[providers.<id>]` が ACP インスタンスなら `harness = "acp:<id>"` への切替として扱う
+                            return Box::pin(self.handle(TuiToDaemon::SetBotModel { bot_id, harness: Some(format!("acp:{p}")), provider: None, model_id }, tx))
+                                .await;
+                        }
+                        Some(p) => (None, format!("{p}/{model_id}")),
+                        None => (None, model_id),
+                    }
                 };
                 let path = self.home.bot_dir(&bot_id).join("bot.toml");
                 let old = std::fs::read_to_string(&path)?;
                 let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
-                // ACP の Bot はエージェントのモデルとして残し、次の wake の前に会話を続けたまま切り替える
-                let acp = config::load_bot(&self.home, Some(&bot_id)).is_ok_and(|c| c.harness != "builtin");
-                if acp {
-                    let spec = provider.map(|p| format!("{p}/{model_id}")).unwrap_or(model_id);
-                    doc["agent_model"] = toml_edit::value(spec);
+                if let Some(h) = &target_harness {
+                    doc["harness"] = toml_edit::value(h);
+                }
+                if is_acp {
+                    if model_id.is_empty() || model_id == "default" {
+                        doc.remove("agent_model");
+                    } else {
+                        doc["agent_model"] = toml_edit::value(&model_id);
+                    }
                 } else {
+                    doc.remove("agent_model");
                     if let Some(p) = &provider {
                         doc["model_provider"] = toml_edit::value(p);
                     }
@@ -2080,6 +2130,69 @@ impl Daemon {
                 }
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::GetProviders { probe_bot_id, refresh_probe } => {
+                let (me, tx) = (self.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let ev = me.collect_providers(probe_bot_id, refresh_probe).await;
+                    let _ = tx.send(ev);
+                });
+            }
+            TuiToDaemon::SaveProvider { provider, probe_bot_id } => {
+                let cfg_path = self.home.config_toml();
+                let old_cfg = std::fs::read_to_string(&cfg_path).ok();
+                let env_path = self.home.env_file();
+                let old_env = std::fs::read_to_string(&env_path).unwrap_or_default();
+
+                let (new_toml, new_env) = providers::apply_upsert(old_cfg.as_deref().unwrap_or(""), &old_env, &provider)?;
+                if let Some(env_text) = &new_env {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&env_path)?;
+                    std::io::Write::write_all(&mut f, env_text.as_bytes())?;
+                }
+                std::fs::write(&cfg_path, &new_toml)?;
+
+                let bad = config::load_global(&self.home)
+                    .err()
+                    .or_else(|| self.home.list_bots().iter().find_map(|id| config::load_bot(&self.home, Some(id)).err().map(|e| format!("{id}: {e}"))));
+                if let Some(e) = bad {
+                    match old_cfg {
+                        Some(old) => std::fs::write(&cfg_path, old)?,
+                        None => {
+                            let _ = std::fs::remove_file(&cfg_path);
+                        }
+                    }
+                    anyhow::bail!("provider settings were not saved: {e}");
+                }
+                for id in self.home.list_bots() {
+                    self.reload(&id).await?;
+                }
+                self.emit(self.snapshot());
+                let _ = tx.send(DaemonToTui::GlobalConfig { toml: new_toml });
+                let ev = self.collect_providers(probe_bot_id, true).await;
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
+            }
+            TuiToDaemon::DeleteProvider { id, probe_bot_id } => {
+                let cfg_path = self.home.config_toml();
+                let old_cfg = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+                let new_toml = providers::apply_delete(&old_cfg, &id)?;
+                std::fs::write(&cfg_path, &new_toml)?;
+                let bad = config::load_global(&self.home)
+                    .err()
+                    .or_else(|| self.home.list_bots().iter().find_map(|bid| config::load_bot(&self.home, Some(bid)).err().map(|e| format!("{bid}: {e}"))));
+                if let Some(e) = bad {
+                    std::fs::write(&cfg_path, old_cfg)?;
+                    anyhow::bail!("cannot remove provider `{id}` while it is in use ({e})");
+                }
+                for bid in self.home.list_bots() {
+                    self.reload(&bid).await?;
+                }
+                self.emit(self.snapshot());
+                let _ = tx.send(DaemonToTui::GlobalConfig { toml: new_toml });
+                let ev = self.collect_providers(probe_bot_id, false).await;
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
             }
             TuiToDaemon::SetPermissionMode { bot_id, mode } => {
                 known(&bot_id)?;
@@ -2177,6 +2290,51 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+
+    async fn collect_providers(&self, probe_bot_id: Option<String>, refresh_probe: bool) -> DaemonToTui {
+        let all_bots = self.home.list_bots();
+        let mut chosen = probe_bot_id.filter(|b| all_bots.contains(b));
+        if chosen.is_none() {
+            for b in &all_bots {
+                if let Some(slot) = self.slot(b) {
+                    if slot.rt.lock().await.is_some() {
+                        chosen = Some(b.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if chosen.is_none() {
+            chosen = all_bots.first().cloned();
+        }
+
+        let container_running = match &chosen {
+            Some(b) => match self.slot(b) {
+                Some(slot) => slot.rt.lock().await.is_some(),
+                None => false,
+            },
+            None => false,
+        };
+
+        let probe = match &chosen {
+            Some(b) => {
+                let cached = self.provider_probes.lock().unwrap().get(b).cloned();
+                match cached {
+                    Some(c) if !refresh_probe && (c.container_probed || !container_running) => c,
+                    _ => {
+                        let fresh = providers::probe_bot_env(&self.home, Some(b), container_running).await;
+                        self.provider_probes.lock().unwrap().insert(b.clone(), fresh.clone());
+                        fresh
+                    }
+                }
+            }
+            None => providers::EnvProbe::default(),
+        };
+
+        let global = config::load_global(&self.home).unwrap_or_default();
+        let summaries = providers::build_summaries(&self.home, &global, chosen.as_deref(), &probe);
+        DaemonToTui::Providers { providers: summaries, probed_bot_id: chosen }
     }
 
     fn checkpoint_summaries(&self, bot_id: &str, limit: usize) -> Result<Vec<botness_protocol::CheckpointSummary>> {

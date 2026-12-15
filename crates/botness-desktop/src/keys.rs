@@ -68,6 +68,7 @@ pub enum Cmd {
     Inbox,
     Usage,
     Tasks,
+    Providers,
     Settings,
     ToggleWorkspace,
     ToggleTerminal,
