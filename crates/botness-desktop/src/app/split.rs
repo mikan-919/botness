@@ -1690,7 +1690,7 @@ impl BotnessApp {
                     )
                     .children(activity_el.map(centered))
                     .children(self.render_queue(&bot_id_str, cx).map(centered))
-                    .child(centered(
+                    .child(centered_unclipped(
                         v_flex()
                             .w_full()
                             .min_w_0()

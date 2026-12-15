@@ -230,24 +230,27 @@ impl BotnessApp {
         });
         // 全部並べると会話を覆うので、8 行ほどの高さで中を送る
         Some(
-            v_flex()
-                .id("slash-list")
-                .occlude()
-                .absolute()
-                .bottom(px(56.))
-                .left_0()
-                .right_0()
-                .max_h(px(8. * 30. + 12.))
-                .p_1p5()
-                .rounded(px(12.))
-                .bg(c(pal::SIDEBAR))
-                .border_1()
-                .border_color(c(pal::LINE))
-                .shadow_lg()
-                .overflow_y_scroll()
-                .track_scroll(&self.slash_scroll)
-                .children(rows)
-                .into_any_element(),
+            deferred(
+                v_flex()
+                    .id("slash-list")
+                    .occlude()
+                    .absolute()
+                    .bottom(px(56.))
+                    .left_0()
+                    .right_0()
+                    .max_h(px(8. * 30. + 12.))
+                    .p_1p5()
+                    .rounded(px(12.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .shadow_lg()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.slash_scroll)
+                    .children(rows),
+            )
+            .with_priority(2)
+            .into_any_element(),
         )
     }
 
@@ -333,96 +336,100 @@ impl BotnessApp {
         }
 
         Some(
-            div()
-                .occlude()
-                .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
-                    if n > 0 {
-                        this.picker_sel = this.picker_sel.min(n.saturating_sub(1)).checked_sub(1).unwrap_or(n.saturating_sub(1));
+            deferred(
+                div()
+                    .occlude()
+                    .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+                        if n > 0 {
+                            this.picker_sel = this.picker_sel.min(n.saturating_sub(1)).checked_sub(1).unwrap_or(n.saturating_sub(1));
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+                        if n > 0 {
+                            this.picker_sel = if this.picker_sel + 1 >= n { 0 } else { this.picker_sel + 1 };
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }))
+                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                        this.model_picker_open = false;
+                        this.prompt.update(cx, |s, cx| s.focus(window, cx));
                         cx.notify();
-                    }
-                    cx.stop_propagation();
-                }))
-                .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
-                    if n > 0 {
-                        this.picker_sel = if this.picker_sel + 1 >= n { 0 } else { this.picker_sel + 1 };
-                        cx.notify();
-                    }
-                    cx.stop_propagation();
-                }))
-                .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                    this.model_picker_open = false;
-                    this.prompt.update(cx, |s, cx| s.focus(window, cx));
-                    cx.notify();
-                    cx.stop_propagation();
-                }))
-                .absolute()
-                .bottom(px(56.))
-                .left_0()
-                .w(px(380.))
-                .p_2()
-                .rounded(px(12.))
-                .bg(c(pal::SIDEBAR))
-                .border_1()
-                .border_color(c(pal::LINE))
-                .shadow_lg()
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .px_1()
-                                .items_center()
-                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Provider & model")))
-                                .child(
-                                    div()
-                                        .id("model-picker-close")
-                                        .p_0p5()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .text_color(c(pal::FAINT))
-                                        .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                        .child(Icon::new(IconName::Close).size_3p5())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.model_picker_open = false;
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                ),
-                        )
-                        .child(Input::new(&self.model_picker_input).text_xs())
-                        .children(note.map(|n| div().px_1().text_xs().text_color(c(pal::FAINT)).child(n)))
-                        .child(div().max_h(px(260.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar())
-                        .child(
-                            h_flex()
-                                .id("picker-manage-providers")
-                                .pt_1()
-                                .px_2()
-                                .py_1()
-                                .border_t_1()
-                                .border_color(c(pal::LINE))
-                                .gap_1p5()
-                                .items_center()
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .text_xs()
-                                .text_color(c(pal::MUTED))
-                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                .child(Icon::new(IconName::Settings).size_3())
-                                .child(t("Manage providers…"))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.model_picker_open = false;
-                                        this.open_app_settings(Some(4), cx);
-                                        cx.stop_propagation();
-                                    }),
-                                ),
-                        ),
-                )
-                .into_any_element(),
+                        cx.stop_propagation();
+                    }))
+                    .absolute()
+                    .bottom(px(56.))
+                    .left_0()
+                    .w(px(380.))
+                    .p_2()
+                    .rounded(px(12.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .px_1()
+                                    .items_center()
+                                    .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Provider & model")))
+                                    .child(
+                                        div()
+                                            .id("model-picker-close")
+                                            .p_0p5()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_color(c(pal::FAINT))
+                                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                            .child(Icon::new(IconName::Close).size_3p5())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.model_picker_open = false;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(Input::new(&self.model_picker_input).text_xs())
+                            .children(note.map(|n| div().px_1().text_xs().text_color(c(pal::FAINT)).child(n)))
+                            .child(div().max_h(px(260.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar())
+                            .child(
+                                h_flex()
+                                    .id("picker-manage-providers")
+                                    .pt_1()
+                                    .px_2()
+                                    .py_1()
+                                    .border_t_1()
+                                    .border_color(c(pal::LINE))
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(c(pal::MUTED))
+                                    .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                    .child(Icon::new(IconName::Settings).size_3())
+                                    .child(t("Manage providers…"))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.model_picker_open = false;
+                                            this.open_app_settings(Some(4), cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
         )
     }
 
@@ -468,49 +475,55 @@ impl BotnessApp {
                 )
         });
         Some(
-            div()
-                .occlude()
-                .absolute()
-                .bottom(px(56.))
-                .right_0()
-                .w(px(360.))
-                .p_2()
-                .rounded(px(12.))
-                .bg(c(pal::SIDEBAR))
-                .border_1()
-                .border_color(c(pal::LINE))
-                .shadow_lg()
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .px_1()
-                                .items_center()
-                                .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Stashed drafts")))
-                                .child(
-                                    div()
-                                        .id("stash-close")
-                                        .p_0p5()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .text_color(c(pal::FAINT))
-                                        .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                        .child(Icon::new(IconName::Close).size_3p5())
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.stash_open = false;
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        ),
-                                ),
-                        )
-                        .when(self.prompt_stash.is_empty(), |d| d.child(div().px_2().py_1().text_xs().text_color(c(pal::FAINT)).child(t("No stashed drafts"))))
-                        .child(div().max_h(px(220.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar()),
-                )
-                .into_any_element(),
+            deferred(
+                div()
+                    .occlude()
+                    .absolute()
+                    .bottom(px(56.))
+                    .right_0()
+                    .w(px(360.))
+                    .p_2()
+                    .rounded(px(12.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .px_1()
+                                    .items_center()
+                                    .child(div().flex_1().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(t("Stashed drafts")))
+                                    .child(
+                                        div()
+                                            .id("stash-close")
+                                            .p_0p5()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_color(c(pal::FAINT))
+                                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                            .child(Icon::new(IconName::Close).size_3p5())
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.stash_open = false;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .when(self.prompt_stash.is_empty(), |d| {
+                                d.child(div().px_2().py_1().text_xs().text_color(c(pal::FAINT)).child(t("No stashed drafts")))
+                            })
+                            .child(div().max_h(px(220.)).child(v_flex().gap_0p5().children(rows)).overflow_y_scrollbar()),
+                    ),
+            )
+            .with_priority(2)
+            .into_any_element(),
         )
     }
 }

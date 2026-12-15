@@ -84,6 +84,11 @@ fn centered(child: impl IntoElement) -> Div {
     h_flex().w_full().min_w_0().justify_center().child(div().w_full().max_w(px(LANE + 2. * LANE_PAD)).min_w_0().overflow_x_hidden().child(child))
 }
 
+/// コンポーザー列用の中央寄せ（`overflow_x_hidden` の矩形マスクを掛けず、ポップオーバーや浮遊影が欠けないようにする）
+fn centered_unclipped(child: impl IntoElement) -> Div {
+    h_flex().w_full().min_w_0().justify_center().child(div().w_full().max_w(px(LANE + 2. * LANE_PAD)).min_w_0().child(child))
+}
+
 /// 秘密の n 番目の欄に出す名前と入力例（2 欄以上なら何欄目か）
 fn secret_prompt(fields: &[Value], n: usize) -> String {
     let f = &fields[n];
@@ -2372,23 +2377,27 @@ impl BotnessApp {
             row.on_mouse_down(MouseButton::Left, cx.listener(move |this, _, window, cx| this.accept_mention(Some(i), window, cx)))
         });
         Some(
-            v_flex()
-                // 重なっている下の要素（タイムライン）にホイールやクリックを渡さない
-                .id("mention-popover")
-                .occlude()
-                .absolute()
-                .bottom_full()
-                .left_0()
-                .mb_1()
-                .min_w(px(240.))
-                .max_w(px(560.))
-                .p_1()
-                .rounded(px(8.))
-                .bg(c(pal::SURFACE))
-                .border_1()
-                .border_color(c(pal::LINE))
-                .children(rows)
-                .into_any_element(),
+            deferred(
+                v_flex()
+                    // 重なっている下の要素（タイムライン）にホイールやクリックを渡さない
+                    .id("mention-popover")
+                    .occlude()
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .mb_1()
+                    .min_w(px(240.))
+                    .max_w(px(560.))
+                    .p_1()
+                    .rounded(px(8.))
+                    .bg(c(pal::SURFACE))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .shadow_lg()
+                    .children(rows),
+            )
+            .with_priority(2)
+            .into_any_element(),
         )
     }
 

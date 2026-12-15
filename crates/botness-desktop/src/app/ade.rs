@@ -2514,6 +2514,7 @@ impl BotnessApp {
                 )
                 .into_any_element(),
         )
+        .with_priority(3)
         .into_any_element()
     }
 
@@ -2822,6 +2823,7 @@ impl BotnessApp {
                 )
                 .into_any_element(),
         )
+        .with_priority(3)
         .into_any_element()
     }
 }
