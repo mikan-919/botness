@@ -1667,9 +1667,9 @@ impl BotnessApp {
         // 前のフレームで描いた枠から桁数と行数を出し、変わったら botnessd に伝える
         let b = tv.bounds.get();
         let mut resize = None;
+        let font_id = window.text_system().resolve_font(&font(mono.clone()));
+        let cw = window.text_system().advance(font_id, px(TERM_FONT), 'm').map_or(7.8, |s| f32::from(s.width));
         if f32::from(b.size.width) > 0. {
-            let font_id = window.text_system().resolve_font(&font(mono.clone()));
-            let cw = window.text_system().advance(font_id, px(TERM_FONT), 'm').map_or(7.8, |s| f32::from(s.width));
             let cols = ((f32::from(b.size.width) - 2. * TERM_PAD) / cw).floor().max(2.) as u16;
             let rows = ((f32::from(b.size.height) - 2. * TERM_PAD) / TERM_LINE).floor().max(2.) as u16;
             if (cols, rows) != tv.size {
@@ -1678,24 +1678,56 @@ impl BotnessApp {
                 resize = Some(TuiToDaemon::TermResize { term_id: tv.id.clone(), cols, rows });
             }
         }
-        let screen = tv.parser.screen();
-        let (rows, cols) = screen.size();
-        let (cr, cc) = screen.cursor_position();
-        let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited;
+        {
+            let cnt = tv.ime.read(cx).sent_counter.get();
+            if cnt != tv.last_sent_counter {
+                tv.last_sent_counter = cnt;
+                tv.parser.set_scrollback(0);
+            }
+        }
         let (fg, bg) = (c(pal::TEXT), c(pal::SIDEBAR));
         let height = self.term_height;
-        let lines: Vec<AnyElement> = (0..rows)
-            .map(|r| {
-                let (text, runs) = crate::term::row(screen, r, cols, (show_cursor && r == cr).then_some(cc), fg, bg);
-                div().h(px(TERM_LINE)).whitespace_nowrap().child(StyledText::new(text).with_highlights(runs)).into_any_element()
-            })
+        let (raw_rows, cr, cc, app_cursor, bounds, focus, ime_entity, preedit, cursor_rect_cell, exited, draw_tid) = {
+            let screen = tv.parser.screen();
+            let (rows, cols) = screen.size();
+            let (cr, cc) = screen.cursor_position();
+            let ime_r = tv.ime.read(cx);
+            let pre = ime_r.preedit.clone();
+            let crect = ime_r.cursor_rect.clone();
+            let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited && pre.is_empty();
+            let raw_rows: Vec<_> = (0..rows)
+                .map(|r| {
+                    let (text, runs) = crate::term::row(screen, r, cols, (show_cursor && r == cr).then_some(cc), fg, bg);
+                    (r, text, runs)
+                })
+                .collect();
+            (raw_rows, cr, cc, screen.application_cursor(), tv.bounds.clone(), tv.focus.clone(), tv.ime.clone(), pre, crect, tv.exited, tv.id.clone())
+        };
+        let active_pane = self.active_pane;
+        let lines: Vec<AnyElement> = raw_rows
+            .into_iter()
+            .map(|(r, text, runs)| Self::build_terminal_row_el(format!("term-ln-{draw_tid}-r{r}"), text, runs, Some(active_pane), &sel, cx))
             .collect();
-        let app_cursor = screen.application_cursor();
-        let (bounds, focus, exited) = (tv.bounds.clone(), tv.focus.clone(), tv.exited);
         if let Some(m) = resize {
             self.send(m);
         }
         let click_focus = focus.clone();
+        let focus_for_ime = focus.clone();
+        let ime_for_key = ime_entity.clone();
+        let ime_for_paint = ime_entity;
+        let preedit_overlay = (!preedit.is_empty()).then(|| {
+            div()
+                .absolute()
+                .left(px(TERM_PAD + cc as f32 * cw))
+                .top(px(TERM_PAD + cr as f32 * TERM_LINE))
+                .px_1()
+                .bg(c(pal::SURFACE))
+                .border_b_2()
+                .border_color(c(pal::AMBER))
+                .text_color(c(pal::TEXT))
+                .whitespace_nowrap()
+                .child(preedit)
+        });
         let active_tid = cur_id.clone();
         let bot_hide = sel.clone();
         let weak = cx.entity().downgrade();
@@ -1837,17 +1869,26 @@ impl BotnessApp {
                         .text_color(fg)
                         .cursor_text()
                         .on_mouse_down(MouseButton::Left, move |_, window, _| window.focus(&click_focus))
-                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                            if ime_for_key.read(cx).has_preedit() {
+                                return;
+                            }
                             let k = &ev.keystroke;
+                            if k.key == "`" && (k.modifiers.control || k.modifiers.platform) {
+                                return;
+                            }
                             // 貼り付けは Ctrl+Shift+V（mac は Cmd+V）
                             if k.key == "v" && ((k.modifiers.control && k.modifiers.shift) || k.modifiers.platform) {
                                 if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
                                     this.term_send(s.as_bytes());
                                 }
-                            } else if let Some(b) = crate::term::key_bytes(k, app_cursor) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            } else if let Some(b) = crate::term::non_text_key_bytes(k, app_cursor) {
                                 this.term_send(&b);
+                                window.prevent_default();
+                                cx.stop_propagation();
                             }
-                            cx.stop_propagation();
                         }))
                         .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, window, cx| {
                             let id = this.model.selected.as_ref().and_then(|b| this.term_tab.get(b)).cloned();
@@ -1859,8 +1900,25 @@ impl BotnessApp {
                             }
                         }))
                         .children(lines)
+                        .children(preedit_overlay)
                         .when(exited, |d| d.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
-                        .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full()),
+                        .child(
+                            canvas(
+                                move |b, _, _| bounds.set(b),
+                                move |b, _, window, cx| {
+                                    let caret = Bounds::new(
+                                        b.origin + point(px(TERM_PAD + cc as f32 * cw), px(TERM_PAD + cr as f32 * TERM_LINE)),
+                                        size(px(cw.max(8.)), px(TERM_LINE)),
+                                    );
+                                    cursor_rect_cell.set(caret);
+                                    window.handle_input(&focus_for_ime, ElementInputHandler::new(b, ime_for_paint.clone()), cx);
+                                },
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        ),
                 )
                 // 開いたときは高さを 0 から伸ばし、会話もそれに合わせて押し上がる（中の端末の大きさは変えない）
                 .with_animation(

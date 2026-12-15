@@ -735,6 +735,13 @@ const JA: &[(&str, &str)] = &[
         "Ctrl+S to save · Changes sync to the scheduler immediately",
         "Ctrl+S で保存 · 保存するとスケジューラへ即時反映されます",
     ),
+    ("Discard hunk", "ハンクを破棄"),
+    ("Adopt", "採用"),
+    (
+        "Adopt this bot's result: stop rivals, close their panes & open Changes",
+        "この Bot の結果を採用（他を止めて閉じ、差分を開く）",
+    ),
+    ("Adopted {bot}'s changes", "{bot} の変更を採用しました"),
 ];
 
 #[cfg(test)]

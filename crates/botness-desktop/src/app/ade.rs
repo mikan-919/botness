@@ -119,6 +119,7 @@ pub(crate) struct FilesTile {
     pub binary: bool,
     pub loading: bool,
     pub sel_range: Option<(usize, usize)>,
+    pub pending_jump_line: Option<usize>,
     pub code_list: ListState,
 }
 
@@ -264,6 +265,7 @@ impl BotnessApp {
                     binary: false,
                     loading,
                     sel_range: None,
+                    pending_jump_line: None,
                     code_list: ListState::new(0, ListAlignment::Top, px(800.)),
                 })
             }
@@ -311,6 +313,9 @@ impl BotnessApp {
         self.send(TuiToDaemon::TermOpen { bot_id: bot_id.clone(), term_id: id.clone(), cols, rows });
         let focus = cx.focus_handle();
         window.focus(&focus);
+        let tid_ime = id.clone();
+        let tx_ime = self.cmd.clone();
+        let ime = cx.new(|_| crate::term::TermIme::new(tid_ime, tx_ime));
         self.term_closing = None;
         self.term_hidden_at = None;
         self.term_tab.insert(bot_id.clone(), id.clone());
@@ -323,6 +328,8 @@ impl BotnessApp {
             parser: vt100::Parser::new(rows, cols, TERM_SCROLLBACK),
             size: (cols, rows),
             focus,
+            ime,
+            last_sent_counter: 0,
             bounds: Default::default(),
             exited: false,
         });
@@ -532,9 +539,138 @@ impl BotnessApp {
                     if tile.lines.len() != prev_len {
                         tile.code_list.reset(tile.lines.len());
                     }
+                    if let Some(target_ln) = tile.pending_jump_line.take() {
+                        if !tile.lines.is_empty() {
+                            let clamped = target_ln.clamp(1, tile.lines.len());
+                            tile.md_preview = false;
+                            tile.sel_range = Some((clamped, clamped));
+                            tile.code_list.scroll_to_reveal_item(clamped - 1);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    /// ターミナル出力中の `path/to/file.rs:42` をクリックしたとき、Files タイルを開いて該当行へスクロール＆ハイライトする
+    pub(super) fn open_terminal_path(
+        &mut self,
+        from_pane: Option<PaneId>,
+        bot_id: String,
+        raw_path: String,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_dir =
+            self.bot_ws(&bot_id).map(|w| w.focus.trim_end_matches('/').to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "/workspace".into());
+        let rel_path = if let Some(rest) = raw_path.strip_prefix(&format!("{focus_dir}/")) {
+            rest.to_string()
+        } else if let Some(rest) = raw_path.strip_prefix("/workspace/") {
+            rest.to_string()
+        } else {
+            raw_path.trim_start_matches('/').to_string()
+        };
+        if rel_path.is_empty() {
+            return;
+        }
+        self.open_or_focus_tool_pane(from_pane, bot_id.clone(), AdeToolSpec::Files { path: Some(rel_path.clone()) }, SplitAxis::Horizontal, window, cx);
+        for pid in self.pane_tree.leaf_ids() {
+            if self.bot_of_pane(pid).as_deref() != Some(bot_id.as_str()) {
+                continue;
+            }
+            if let Some(ToolPane::Files(tile)) = self.tool_panes.get_mut(&pid) {
+                if tile.current_path.as_deref() == Some(rel_path.as_str()) {
+                    if let Some(ln) = line {
+                        tile.md_preview = false;
+                        if !tile.loading && !tile.lines.is_empty() {
+                            let clamped = ln.clamp(1, tile.lines.len());
+                            tile.sel_range = Some((clamped, clamped));
+                            tile.code_list.scroll_to_reveal_item(clamped - 1);
+                            tile.pending_jump_line = None;
+                        } else {
+                            tile.pending_jump_line = Some(ln);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// `/race` 並列競走で選んだ勝者 Bot の結果を採用する（他 Bot の実行を止めてペインを閉じ、勝者の Changes 差分を横に開く）
+    pub(super) fn adopt_race_winner(&mut self, winner_pane: PaneId, winner_bot: String, window: &mut Window, cx: &mut Context<Self>) {
+        let rivals: Vec<String> = std::mem::take(&mut self.active_race_bots).into_iter().filter(|b| b != &winner_bot).collect();
+        for rb in &rivals {
+            if self.model.bots.iter().any(|b| &b.bot_id == rb && b.status == BotStatus::Running) {
+                self.send(TuiToDaemon::CancelBot { bot_id: rb.clone() });
+            }
+        }
+        let rival_panes: Vec<PaneId> =
+            self.pane_tree.leaf_ids().into_iter().filter(|&pid| pid != winner_pane && self.bot_of_pane(pid).is_some_and(|b| rivals.contains(&b))).collect();
+        for pid in rival_panes {
+            if self.pane_tree.leaf_ids().len() > 1 {
+                self.close_pane(pid, window, cx);
+            }
+        }
+        if self.pane_tree.leaf_ids().contains(&winner_pane) {
+            self.activate_pane(winner_pane, false, window, cx);
+        } else {
+            self.select_bot(winner_bot.clone(), window, cx);
+        }
+        let spec = self.default_diff_spec(&winner_bot, None);
+        self.open_or_focus_tool_pane(Some(self.active_pane), winner_bot.clone(), spec, SplitAxis::Horizontal, window, cx);
+        let who = self.model.name_of(&winner_bot);
+        self.model.set_status(tf("Adopted {bot}'s changes", &[("bot", &who)]));
+        cx.notify();
+    }
+
+    /// ターミナルの 1 行を描画する（`src/foo.rs:42` などのパスが含まれていれば下線付きのクリックリンクにする）
+    pub(super) fn build_terminal_row_el(
+        row_id: String,
+        text: String,
+        runs: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+        from_pane: Option<PaneId>,
+        bot_id: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let spans = crate::term::find_path_spans(&text);
+        if spans.is_empty() {
+            return div().h(px(TERM_LINE)).whitespace_nowrap().child(StyledText::new(text).with_highlights(runs)).into_any_element();
+        }
+        let underlines: Vec<(std::ops::Range<usize>, HighlightStyle)> = spans
+            .iter()
+            .map(|sp| {
+                (
+                    sp.byte_range.clone(),
+                    HighlightStyle {
+                        underline: Some(UnderlineStyle { thickness: px(1.), color: Some(c(pal::MUTED).opacity(0.75)), wavy: false }),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let merged: Vec<(std::ops::Range<usize>, HighlightStyle)> = gpui::combine_highlights(runs, underlines).collect();
+        let ranges: Vec<std::ops::Range<usize>> = spans.iter().map(|s| s.byte_range.clone()).collect();
+        let targets: Vec<(String, Option<usize>)> = spans.into_iter().map(|s| (s.path, s.line)).collect();
+        let weak = cx.entity().downgrade();
+        let bot = bot_id.to_string();
+        div()
+            .h(px(TERM_LINE))
+            .whitespace_nowrap()
+            .child(InteractiveText::new(SharedString::from(row_id), StyledText::new(text).with_highlights(merged)).on_click(
+                ranges,
+                move |range_ix, window, cx| {
+                    if let Some((path, line)) = targets.get(range_ix).cloned() {
+                        let bot_cl = bot.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_terminal_path(from_pane, bot_cl, path, line, window, cx);
+                        });
+                    }
+                },
+            ))
+            .into_any_element()
     }
 
     fn save_files_tile_edit(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
@@ -1166,12 +1302,62 @@ impl BotnessApp {
             if open {
                 let parsed = diff::parse_unified(&f.lines[..f.lines.len().min(DIFF_FILE_LINES)]);
                 let mut lines_el = v_flex().border_t_1().border_color(c(pal::LINE)).font_family(mono.clone()).text_xs();
+                let can_discard_hunk = is_working && f.status == "M";
+
+                let render_hunk_row = |hdr_text: String, hunk_ix: Option<usize>, cx: &mut Context<Self>| -> AnyElement {
+                    let Some(hix) = hunk_ix.filter(|_| can_discard_hunk) else {
+                        return div().px_3().py_1().bg(c(pal::HUNK_BG)).text_color(c(pal::FAINT)).truncate().child(hdr_text).into_any_element();
+                    };
+                    let hunk_key = format!("{}#hunk-{hix}", f.path);
+                    let confirming = confirm_discard.as_deref() == Some(hunk_key.as_str());
+                    let grp = SharedString::from(format!("df-hunk-{pane_id}-{ix}-{hix}"));
+                    let (b_hk, r_hk, p_hk, raw_hk) = (bot.clone(), repo.clone(), f.path.clone(), f.lines.clone());
+                    h_flex()
+                        .id(("diff-hunk-bar", (pane_id as usize) * 65536 + ix * 256 + hix))
+                        .group(grp.clone())
+                        .w_full()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .bg(c(pal::HUNK_BG))
+                        .child(div().flex_1().min_w_0().truncate().text_color(c(pal::FAINT)).child(hdr_text))
+                        .child(
+                            div()
+                                .id(("diff-hunk-disc", (pane_id as usize) * 65536 + ix * 256 + hix))
+                                .flex_none()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .when(confirming, |d| d.bg(c(pal::DEL_BG)).text_color(c(pal::ROSE)).font_weight(FontWeight::SEMIBOLD))
+                                .when(!confirming, |d| {
+                                    d.text_color(c(pal::FAINT)).opacity(0.).group_hover(grp, |s| s.opacity(1.)).hover(|s| s.text_color(c(pal::ROSE)))
+                                })
+                                .child(if confirming { t("Confirm discard") } else { t("Discard hunk") })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(ToolPane::Diff(t)) = this.tool_panes.get_mut(&pane_id) {
+                                        if t.confirm_discard.as_deref() == Some(hunk_key.as_str()) {
+                                            t.confirm_discard = None;
+                                            if let Some(patch) = diff::extract_hunk_patch(&p_hk, &raw_hk, hix) {
+                                                this.send(TuiToDaemon::GitDiscardHunk { bot_id: b_hk.clone(), repo: r_hk.clone(), path: p_hk.clone(), patch });
+                                            }
+                                        } else {
+                                            t.confirm_discard = Some(hunk_key.clone());
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                };
 
                 if self.diff_split {
                     for (ri, srow) in diff::to_split_rows(&parsed).into_iter().enumerate() {
                         match srow {
-                            diff::SplitRow::Hunk(h) => {
-                                lines_el = lines_el.child(div().px_3().py_1().bg(c(pal::HUNK_BG)).text_color(c(pal::FAINT)).truncate().child(h));
+                            diff::SplitRow::Hunk(h, hix) => {
+                                lines_el = lines_el.child(render_hunk_row(h, hix, cx));
                             }
                             diff::SplitRow::Pair { left, right } => {
                                 let render_cell = |side: Option<&diff::ParsedLine>| {
@@ -1221,7 +1407,7 @@ impl BotnessApp {
                 } else {
                     for (li, l) in parsed.iter().enumerate() {
                         if matches!(l.kind, diff::LineKind::Hunk | diff::LineKind::Meta) {
-                            lines_el = lines_el.child(div().px_3().py_1().bg(c(pal::HUNK_BG)).text_color(c(pal::FAINT)).truncate().child(l.text.clone()));
+                            lines_el = lines_el.child(render_hunk_row(l.text.clone(), l.hunk_ix, cx));
                             continue;
                         }
                         let is_add = l.kind == diff::LineKind::Add;
@@ -1800,11 +1986,11 @@ impl BotnessApp {
         let Some(tv_ix) = self.terms.iter().position(|t| t.id == active_id) else {
             return div().into_any_element();
         };
+        let font_id = window.text_system().resolve_font(&font(mono.clone()));
+        let cw = window.text_system().advance(font_id, px(TERM_FONT), 'm').map_or(7.8, |s| f32::from(s.width));
         let b = self.terms[tv_ix].bounds.get();
         let mut resize = None;
         if f32::from(b.size.width) > 0. && f32::from(b.size.height) > 0. {
-            let font_id = window.text_system().resolve_font(&font(mono.clone()));
-            let cw = window.text_system().advance(font_id, px(TERM_FONT), 'm').map_or(7.8, |s| f32::from(s.width));
             let cols = ((f32::from(b.size.width) - 2. * TERM_PAD) / cw).floor().max(2.) as u16;
             let rows = ((f32::from(b.size.height) - 2. * TERM_PAD) / TERM_LINE).floor().max(2.) as u16;
             if (cols, rows) != self.terms[tv_ix].size {
@@ -1813,21 +1999,35 @@ impl BotnessApp {
                 resize = Some(TuiToDaemon::TermResize { term_id: active_id.clone(), cols, rows });
             }
         }
+        {
+            let cnt = self.terms[tv_ix].ime.read(cx).sent_counter.get();
+            if cnt != self.terms[tv_ix].last_sent_counter {
+                self.terms[tv_ix].last_sent_counter = cnt;
+                self.terms[tv_ix].parser.set_scrollback(0);
+            }
+        }
         let (fg, bg) = (c(pal::TEXT), c(pal::SIDEBAR));
-        let (lines, app_cursor, bounds, focus, exited) = {
+        let (raw_rows, cr, cc, app_cursor, bounds, focus, ime_entity, preedit, cursor_rect_cell, exited) = {
             let tv = &self.terms[tv_ix];
             let screen = tv.parser.screen();
             let (rows, cols) = screen.size();
             let (cr, cc) = screen.cursor_position();
-            let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited;
-            let lines: Vec<AnyElement> = (0..rows)
+            let ime_r = tv.ime.read(cx);
+            let pre = ime_r.preedit.clone();
+            let crect = ime_r.cursor_rect.clone();
+            let show_cursor = tv.focus.is_focused(window) && !screen.hide_cursor() && screen.scrollback() == 0 && !tv.exited && pre.is_empty();
+            let raw_rows: Vec<_> = (0..rows)
                 .map(|r| {
                     let (text, runs) = crate::term::row(screen, r, cols, (show_cursor && r == cr).then_some(cc), fg, bg);
-                    div().h(px(TERM_LINE)).whitespace_nowrap().child(StyledText::new(text).with_highlights(runs)).into_any_element()
+                    (r, text, runs)
                 })
                 .collect();
-            (lines, screen.application_cursor(), tv.bounds.clone(), tv.focus.clone(), tv.exited)
+            (raw_rows, cr, cc, screen.application_cursor(), tv.bounds.clone(), tv.focus.clone(), tv.ime.clone(), pre, crect, tv.exited)
         };
+        let lines: Vec<AnyElement> = raw_rows
+            .into_iter()
+            .map(|(r, text, runs)| Self::build_terminal_row_el(format!("tt-ln-{pane_id}-{active_id}-r{r}"), text, runs, Some(pane_id), &bot, cx))
+            .collect();
         if let Some(m) = resize {
             self.send(m);
         }
@@ -1949,8 +2149,24 @@ impl BotnessApp {
             );
 
         let click_focus = focus.clone();
+        let focus_for_ime = focus.clone();
+        let ime_for_key = ime_entity.clone();
+        let ime_for_paint = ime_entity;
         let key_tid = active_id.clone();
         let wheel_tid = active_id;
+        let preedit_overlay = (!preedit.is_empty()).then(|| {
+            div()
+                .absolute()
+                .left(px(TERM_PAD + cc as f32 * cw))
+                .top(px(TERM_PAD + cr as f32 * TERM_LINE))
+                .px_1()
+                .bg(c(pal::SURFACE))
+                .border_b_2()
+                .border_color(c(pal::AMBER))
+                .text_color(c(pal::TEXT))
+                .whitespace_nowrap()
+                .child(preedit)
+        });
 
         v_flex()
             .size_full()
@@ -1981,16 +2197,25 @@ impl BotnessApp {
                             window.focus(&click_focus);
                         }),
                     )
-                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                        if ime_for_key.read(cx).has_preedit() {
+                            return;
+                        }
                         let k = &ev.keystroke;
+                        if k.key == "`" && (k.modifiers.control || k.modifiers.platform) {
+                            return;
+                        }
                         if k.key == "v" && ((k.modifiers.control && k.modifiers.shift) || k.modifiers.platform) {
                             if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
                                 this.term_send_id(&key_tid, s.as_bytes());
                             }
-                        } else if let Some(b) = crate::term::key_bytes(k, app_cursor) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        } else if let Some(b) = crate::term::non_text_key_bytes(k, app_cursor) {
                             this.term_send_id(&key_tid, &b);
+                            window.prevent_default();
+                            cx.stop_propagation();
                         }
-                        cx.stop_propagation();
                     }))
                     .on_scroll_wheel(cx.listener(move |this, ev: &ScrollWheelEvent, window, cx| {
                         if let Some(tv) = this.terms.iter_mut().find(|t| t.id == wheel_tid) {
@@ -2001,8 +2226,25 @@ impl BotnessApp {
                         }
                     }))
                     .children(lines)
+                    .children(preedit_overlay)
                     .when(exited, |el| el.child(div().text_color(c(pal::FAINT)).child(t("[exited]"))))
-                    .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full()),
+                    .child(
+                        canvas(
+                            move |b, _, _| bounds.set(b),
+                            move |b, _, window, cx| {
+                                let caret = Bounds::new(
+                                    b.origin + point(px(TERM_PAD + cc as f32 * cw), px(TERM_PAD + cr as f32 * TERM_LINE)),
+                                    size(px(cw.max(8.)), px(TERM_LINE)),
+                                );
+                                cursor_rect_cell.set(caret);
+                                window.handle_input(&focus_for_ime, ElementInputHandler::new(b, ime_for_paint.clone()), cx);
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
             )
             .into_any_element()
     }

@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -710,6 +710,13 @@ pub enum TuiToDaemon {
         bot_id: String,
         repo: String,
         path: String,
+    },
+    /// 指定した 1 ハンク（unified diff パッチ）だけを `git apply --reverse` で元に戻す
+    GitDiscardHunk {
+        bot_id: String,
+        repo: String,
+        path: String,
+        patch: String,
     },
     /// ワークスペース（focus 配下）のテキストファイルを保存する（ADE のインライン編集用）
     WriteWorkspaceFile {

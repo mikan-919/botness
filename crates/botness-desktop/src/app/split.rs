@@ -2442,6 +2442,37 @@ impl BotnessApp {
 
                 actions = actions.child(dock);
 
+                if multi && self.active_race_bots.len() >= 2 && self.active_race_bots.contains(&b.bot_id) && !self.tool_panes.contains_key(&pane_id) {
+                    let id_adopt = b.bot_id.clone();
+                    actions = actions.child(
+                        h_flex()
+                            .id(("tb-adopt", pane_id))
+                            .occlude()
+                            .h(px(24.))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .rounded(px(6.))
+                            .bg(c(pal::GREEN).opacity(0.16))
+                            .border_1()
+                            .border_color(c(pal::GREEN).opacity(0.45))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(pal::GREEN))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(pal::GREEN).opacity(0.28)))
+                            .child(Icon::new(IconName::Star).size_3())
+                            .child(t("Adopt"))
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new(t("Adopt this bot's result: stop rivals, close their panes & open Changes"))
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.adopt_race_winner(pane_id, id_adopt.clone(), window, cx);
+                            })),
+                    );
+                }
+
                 let id_run = b.bot_id.clone();
                 match b.status {
                     BotStatus::Running => {

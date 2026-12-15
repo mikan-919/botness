@@ -326,6 +326,42 @@ pub fn discard_file(root: &Path, rel: &str, file_path: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// 指定した 1 ハンク（単一ハンクの unified diff パッチ文字列）を作業ツリーから逆適用して破棄する
+pub fn discard_hunk(root: &Path, rel: &str, file_path: &str, patch: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = if rel == "." { root.to_path_buf() } else { root.join(rel) };
+    let _ = safe_subpath(&dir, file_path)?;
+    anyhow::ensure!(patch.contains("@@ "), "patch does not contain a unified diff hunk");
+
+    let mut payload = patch.replace("\r\n", "\n");
+    if !payload.ends_with('\n') {
+        payload.push('\n');
+    }
+
+    let run_apply = |extra_flag: Option<&str>| -> anyhow::Result<std::process::Output> {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "safe.directory=*"]).arg("-C").arg(&dir).args(["apply", "--reverse", "--recount", "--whitespace=nowarn"]);
+        if let Some(flag) = extra_flag {
+            cmd.arg(flag);
+        }
+        let mut child = cmd.arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(payload.as_bytes())?;
+        }
+        Ok(child.wait_with_output()?)
+    };
+
+    let out = run_apply(None)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let out_zero = run_apply(Some("--unidiff-zero"))?;
+    anyhow::ensure!(out_zero.status.success(), "git apply --reverse failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(())
+}
+
 /// リポジトリの変更をすべてステージしてコミット（`push == true` なら続けて push）する
 pub fn commit_all(root: &Path, rel: &str, message: &str, push: bool) -> anyhow::Result<String> {
     let msg = message.trim();
@@ -973,6 +1009,26 @@ mod tests {
         assert_eq!(parse_github_slug("git@github.com:mikan-919/botness.git").as_deref(), Some("mikan-919/botness"));
         assert_eq!(parse_github_slug("https://github.com/mikan-919/botness").as_deref(), Some("mikan-919/botness"));
         assert_eq!(parse_github_slug("https://gitlab.com/foo/bar.git"), None);
+
+        // 同一ファイル内の 2 ハンクのうち 1 ハンクだけを逆適用して破棄できることを検証
+        let base_ten: String = (1..=12).map(|i| format!("line-{i}\n")).collect();
+        std::fs::write(repo.join("multi.txt"), &base_ten).unwrap();
+        let _ = commit_all(&root, "proj", "add multi.txt", false).unwrap();
+        let edited_ten: String = (1..=12)
+            .map(|i| match i {
+                2 => "line-2-edited\n".to_string(),
+                11 => "line-11-edited\n".to_string(),
+                _ => format!("line-{i}\n"),
+            })
+            .collect();
+        std::fs::write(repo.join("multi.txt"), &edited_ten).unwrap();
+        let full_multi_diff = diff(&root, "proj");
+        let second_at = full_multi_diff.match_indices("\n@@ ").nth(1).map(|(i, _)| i + 1).unwrap();
+        let first_hunk_patch = &full_multi_diff[..second_at];
+        discard_hunk(&root, "proj", "multi.txt", first_hunk_patch).unwrap();
+        let after_hunk_discard = std::fs::read_to_string(repo.join("multi.txt")).unwrap();
+        assert!(after_hunk_discard.contains("line-2\n") && !after_hunk_discard.contains("line-2-edited"));
+        assert!(after_hunk_discard.contains("line-11-edited\n"));
 
         std::fs::remove_dir_all(&root).unwrap();
     }

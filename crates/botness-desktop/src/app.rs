@@ -202,6 +202,8 @@ pub struct TermView {
     /// (cols, rows)。botnessd に伝えた大きさ
     size: (u16, u16),
     focus: FocusHandle,
+    ime: Entity<crate::term::TermIme>,
+    last_sent_counter: u64,
     /// 前のフレームで描いた枠。ここから桁数と行数を出す
     bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     exited: bool,
@@ -343,6 +345,7 @@ pub struct BotnessApp {
     tool_panes: HashMap<PaneId, ToolPane>,
     repo_modal: RepoModal,
     new_bot_modal: NewBotModal,
+    active_race_bots: Vec<String>,
     next_pane_id: PaneId,
     next_split_id: SplitId,
     split_bounds: std::rc::Rc<std::cell::RefCell<HashMap<SplitId, Bounds<Pixels>>>>,
@@ -847,6 +850,7 @@ impl BotnessApp {
             tool_panes: HashMap::new(),
             repo_modal,
             new_bot_modal,
+            active_race_bots: vec![],
             next_pane_id,
             next_split_id,
             split_bounds: Default::default(),
@@ -1125,6 +1129,7 @@ impl BotnessApp {
                 DaemonToTui::TermExit { term_id } => {
                     if let Some(t) = self.terms.iter_mut().find(|t| t.id == term_id) {
                         t.exited = true;
+                        t.ime.update(cx, |ime, _| ime.exited = true);
                     }
                 }
                 DaemonToTui::TermSessions { terms } => {
@@ -1169,6 +1174,7 @@ impl BotnessApp {
                 }
                 DaemonToTui::FanoutStarted { bots, summary } => {
                     self.model.set_status(summary);
+                    self.active_race_bots = bots.clone();
                     for b in &bots {
                         self.send(TuiToDaemon::GetWorkspace { bot_id: b.clone() });
                         self.refresh_bot_ade_panes(b);
@@ -2502,6 +2508,7 @@ impl BotnessApp {
             let raw = base64::engine::general_purpose::STANDARD.decode(st.buffer.as_bytes()).unwrap_or_default();
             if let Some(mut existing) = old_by_id.remove(&st.term_id) {
                 existing.exited = st.exited;
+                existing.ime.update(cx, |ime, _| ime.exited = st.exited);
                 if rehydrate_all {
                     let mut parser = vt100::Parser::new(rows, cols, TERM_SCROLLBACK);
                     parser.process(&raw);
@@ -2512,14 +2519,24 @@ impl BotnessApp {
             } else {
                 let mut parser = vt100::Parser::new(rows, cols, TERM_SCROLLBACK);
                 parser.process(&raw);
+                let tid = st.term_id.clone();
+                let tx = self.cmd.clone();
+                let exited = st.exited;
+                let ime = cx.new(|_| {
+                    let mut h = crate::term::TermIme::new(tid, tx);
+                    h.exited = exited;
+                    h
+                });
                 next_terms.push(TermView {
                     id: st.term_id,
                     bot_id: st.bot_id,
                     parser,
                     size: (cols, rows),
                     focus: cx.focus_handle(),
+                    ime,
+                    last_sent_counter: 0,
                     bounds: Default::default(),
-                    exited: st.exited,
+                    exited,
                 });
             }
         }

@@ -1835,6 +1835,19 @@ impl Daemon {
                 let _ = tx.send(DaemonToTui::RepoDiff { bot_id: bot_id.clone(), repo: repo.clone(), scope: "working".into(), diff });
                 let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo, summary: format!("Discarded {path}") });
             }
+            TuiToDaemon::GitDiscardHunk { bot_id, repo, path, patch } => {
+                known(&bot_id)?;
+                let root = self.home.focus_host(&bot_id);
+                anyhow::ensure!(workspace::find_repos(&root).contains(&repo), "`{repo}` is not a repository in {bot_id}'s workspace");
+                let (r, p) = (repo.clone(), path.clone());
+                let diff = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+                    workspace::discard_hunk(&root, &r, &p, &patch)?;
+                    Ok(workspace::diff(&root, &r))
+                })
+                .await??;
+                let _ = tx.send(DaemonToTui::RepoDiff { bot_id: bot_id.clone(), repo: repo.clone(), scope: "working".into(), diff });
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo, summary: format!("Discarded hunk in {path}") });
+            }
             TuiToDaemon::GitCommit { bot_id, repo, message, push } => {
                 known(&bot_id)?;
                 let root = self.home.focus_host(&bot_id);

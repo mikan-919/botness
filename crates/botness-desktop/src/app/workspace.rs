@@ -606,7 +606,7 @@ impl BotnessApp {
                 if self.diff_split {
                     for (ri, srow) in diff::to_split_rows(&parsed).into_iter().enumerate() {
                         match srow {
-                            diff::SplitRow::Hunk(h) => {
+                            diff::SplitRow::Hunk(h, _) => {
                                 lines_el = lines_el.child(div().px_3().py_1().bg(c(pal::HUNK_BG)).text_color(c(pal::FAINT)).truncate().child(h));
                             }
                             diff::SplitRow::Pair { left, right } => {
