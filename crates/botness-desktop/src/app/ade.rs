@@ -316,6 +316,7 @@ impl BotnessApp {
         let tid_ime = id.clone();
         let tx_ime = self.cmd.clone();
         let ime = cx.new(|_| crate::term::TermIme::new(tid_ime, tx_ime));
+        cx.observe(&ime, |_, _, cx| cx.notify()).detach();
         self.term_closing = None;
         self.term_hidden_at = None;
         self.term_tab.insert(bot_id.clone(), id.clone());

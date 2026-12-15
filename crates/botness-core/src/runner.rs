@@ -364,7 +364,9 @@ fn docker_run_args(spec: &ContainerSpec, uid: u32, gid: u32, compat_uid: bool) -
         args.push("--rm".into());
     }
     if !spec.as_root {
-        args.extend(["--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=KILL"].map(String::from));
+        args.extend(
+            ["--cap-drop=ALL", "--cap-add=SETUID", "--cap-add=SETGID", "--cap-add=CHOWN", "--cap-add=DAC_OVERRIDE", "--cap-add=KILL"].map(String::from),
+        );
     } else {
         args.extend(["-e", "BOTNESS_EXEC_ROOT=1"].map(String::from));
     }
@@ -387,19 +389,8 @@ fn docker_run_args(spec: &ContainerSpec, uid: u32, gid: u32, compat_uid: bool) -
         args.push("--network".into());
         args.push(n.clone());
     }
-    args.extend(
-        [
-            "--init",
-            "--user",
-            "0:0",
-            "--label",
-            "botness=1",
-            "--entrypoint",
-            "/usr/local/bin/botness-runner",
-        ]
-        .map(String::from),
-    );
-    for (k, v) in [("BOTNESS_HOST_UID", uid), ("BOTNESS_HOST_GID", gid)] {
+    args.extend(["--init", "--user", "0:0", "--label", "botness=1", "--entrypoint", "/usr/local/bin/botness-runner"].map(String::from));
+    for (k, v) in [("BOTNESS_HOST_UID", uid.to_string()), ("BOTNESS_HOST_GID", gid.to_string()), ("LANG", "C.UTF-8".into()), ("LC_CTYPE", "C.UTF-8".into())] {
         args.push("-e".into());
         args.push(format!("{k}={v}"));
     }

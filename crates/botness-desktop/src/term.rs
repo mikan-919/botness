@@ -273,7 +273,11 @@ const KNOWN_EXTS: &[&str] = &[
 ];
 
 fn is_token_delim(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | ';' | '|' | '│' | '┃')
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | '`' | '<' | '>' | '[' | ']' | '{' | '}' | ';' | '|' | '│' | '┃' | '「' | '」' | '『' | '』' | '（' | '）' | '【' | '】' | '、' | '。'
+        )
 }
 
 /// `src/foo.rs:42:9`、`src/arbit.ts(108,5)`、`./crates/app.rs:12`、`/workspace/arbit/src/index.ts:15` などを抽出する

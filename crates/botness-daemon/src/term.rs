@@ -105,12 +105,35 @@ impl Terms {
         if unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) } != 0 {
             bail!("openpty: {}", std::io::Error::last_os_error());
         }
+        // カノニカル入力（cat / read 等）でもマルチバイト UTF-8 文字単位で Backspace が効くよう IUTF8 を立てる
+        unsafe {
+            let mut tio: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(s, &mut tio) == 0 {
+                tio.c_iflag |= libc::IUTF8;
+                let _ = libc::tcsetattr(s, libc::TCSANOW, &tio);
+            }
+        }
         let (master, slave) = unsafe { (File::from_raw_fd(m), File::from_raw_fd(s)) };
         let mut cmd = Command::new("docker");
         cmd.args(["exec", "-it", "-u", &exec_user(), "-w", cwd])
-            .args(["-e", "TERM=xterm-256color", "-e", "HOME=/workspace/.botness-home", "-e", "USER=bot"])
-            // EXEC_UID は passwd に無いので、bashrc の PS1 だと「I have no name!」になる。毎回のプロンプトの前に上書きする
-            .args(["-e", r"PROMPT_COMMAND=PS1='\[\e[32m\]bot\[\e[0m\]:\[\e[34m\]\w\[\e[0m\]\$ '"])
+            // コンテナ内の既定ロケールが POSIX のままだと GNU Readline が 8-bit UTF-8（日本語 IME 確定文字など）を Meta エスケープ扱いして握り潰すため、UTF-8 ロケールと Readline フラグを明示する
+            .args([
+                "-e",
+                "TERM=xterm-256color",
+                "-e",
+                "LANG=C.UTF-8",
+                "-e",
+                "LC_CTYPE=C.UTF-8",
+                "-e",
+                "HOME=/workspace/.botness-home",
+                "-e",
+                "USER=bot",
+            ])
+            // EXEC_UID は passwd に無いので、bashrc の PS1 だと「I have no name!」になる。初回に Readline の 8bit 通過も保証しつつ PS1 を上書きする
+            .args([
+                "-e",
+                r#"PROMPT_COMMAND=if [ -z "${__BOTNESS_UTF8:-}" ]; then __BOTNESS_UTF8=1; bind "set input-meta on" "set output-meta on" "set convert-meta off" >/dev/null 2>&1; fi; PS1='\[\e[32m\]bot\[\e[0m\]:\[\e[34m\]\w\[\e[0m\]\$ '"#,
+            ])
             .args([container, "bash", "-l"])
             .stdin(slave.try_clone()?)
             .stdout(slave.try_clone()?)

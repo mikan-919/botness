@@ -2527,6 +2527,7 @@ impl BotnessApp {
                     h.exited = exited;
                     h
                 });
+                cx.observe(&ime, |_, _, cx| cx.notify()).detach();
                 next_terms.push(TermView {
                     id: st.term_id,
                     bot_id: st.bot_id,
