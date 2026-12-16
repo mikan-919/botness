@@ -159,14 +159,79 @@ impl Home {
         let max = t.get("max_workers").and_then(|m| m.as_integer()).map_or(min, |m| (m.max(0) as usize).max(min));
         Some((min, max))
     }
-    /// ワーカーグループのメンバー `<g>-1`〜`<g>-N`。N は workers と、自動で増やしてできた分（max_workers まで）。グループでなければ None
+    /// `bots/` 内に現存する `<group>-<i>` メンバーの番号一覧（昇順）
+    fn existing_group_member_indices(&self, group: &str) -> Vec<usize> {
+        let prefix = format!("{group}-");
+        let mut idx: Vec<usize> = std::fs::read_dir(self.bots_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let bt = e.path().join("bot.toml");
+                bt.is_file() || bt.symlink_metadata().is_ok()
+            })
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|name| name.strip_prefix(&prefix)?.parse::<usize>().ok())
+            .filter(|&i| i >= 1)
+            .collect();
+        idx.sort_unstable();
+        idx.dedup();
+        idx
+    }
+    /// ワーカーグループのメンバー一覧。現存する `bots/<g>-<i>` を優先しつつ、`workers` 台に満たない分だけ空き番号を補う。グループでなければ None
     pub fn group_members(&self, group: &str) -> Option<Vec<String>> {
-        let (min, max) = self.group_size(group)?;
-        let mut n = min;
-        while n < max && self.bot_dir(&format!("{group}-{}", n + 1)).join("bot.toml").is_file() {
-            n += 1;
+        let (min, _max) = self.group_size(group)?;
+        let mut idx = self.existing_group_member_indices(group);
+        let mut next_i = 1usize;
+        while idx.len() < min {
+            if !idx.contains(&next_i) {
+                idx.push(next_i);
+            }
+            next_i += 1;
         }
-        Some((1..=n).map(|i| format!("{group}-{i}")).collect())
+        idx.sort_unstable();
+        Some(idx.into_iter().map(|i| format!("{group}-{i}")).collect())
+    }
+    /// グループメンバー削除後の後始末。残りメンバーが 0 台なら `groups/<group>` ごと `trash_dir/group` へ退避し `true` を返す。
+    /// 残りメンバーがいれば、`workers` が残り台数を上回って再生成されないよう `groups/<group>/bot.toml` の `workers` を残り台数へ切り下げる
+    pub fn on_group_member_deleted(&self, group: &str, trash_dir: &Path) -> std::io::Result<bool> {
+        let g_dir = self.groups_dir().join(group);
+        if !g_dir.exists() {
+            return Ok(false);
+        }
+        let remaining = self.existing_group_member_indices(group).len();
+        if remaining == 0 {
+            std::fs::rename(&g_dir, trash_dir.join("group"))?;
+            return Ok(true);
+        }
+        if let Some((min, _)) = self.group_size(group) {
+            if min > remaining {
+                let toml_path = g_dir.join("bot.toml");
+                if let Ok(src) = std::fs::read_to_string(&toml_path) {
+                    let updated: Vec<String> = src
+                        .lines()
+                        .map(|line| {
+                            let trimmed = line.trim_start();
+                            if !trimmed.starts_with('#') {
+                                if let Some((k, rest)) = trimmed.split_once('=') {
+                                    if k.trim() == "workers" {
+                                        let comment = rest.find('#').map(|idx| format!(" {}", &rest[idx..])).unwrap_or_default();
+                                        return format!("workers = {remaining}{comment}");
+                                    }
+                                }
+                            }
+                            line.to_string()
+                        })
+                        .collect();
+                    let mut out = updated.join("\n");
+                    if src.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    std::fs::write(&toml_path, out)?;
+                }
+            }
+        }
+        Ok(false)
     }
     /// bot_id がワーカーグループのメンバーなら (グループ名, 番号, workers)
     pub fn group_of(&self, bot_id: &str) -> Option<(String, usize, usize)> {
@@ -233,7 +298,9 @@ impl Home {
         if members.len() >= max {
             return Ok(None);
         }
-        let id = format!("{group}-{}", members.len() + 1);
+        let next_i = (1..=max).find(|i| !members.iter().any(|m| m == &format!("{group}-{i}")));
+        let Some(i) = next_i else { return Ok(None) };
+        let id = format!("{group}-{i}");
         self.link_member(group, &id)?;
         Ok(Some(id))
     }
@@ -1164,6 +1231,26 @@ mod policy_tests {
         assert!(m[0].ends_with("/groups/web/auth/.claude:/workspace/.botness-home/.claude"), "{m:?}");
         assert!(home.groups_dir().join("web/auth/.config/gh").is_dir());
         assert!(home.group_auth_mounts("solo").is_empty());
+
+        // メンバーを 1 台ずつ削除: 残り 1 台になると workers が 1 に縮み、最後の 1 台を消すと groups/web ごと trash へ移って復活しない
+        let trash1 = home.root.join("trash/t1");
+        let trash2 = home.root.join("trash/t2");
+        let trash3 = home.root.join("trash/t3");
+        for td in [&trash1, &trash2, &trash3] {
+            std::fs::create_dir_all(td).unwrap();
+        }
+        std::fs::remove_dir_all(home.bot_dir("web-3")).unwrap();
+        assert!(!home.on_group_member_deleted("web", &trash1).unwrap());
+        std::fs::remove_dir_all(home.bot_dir("web-1")).unwrap();
+        assert!(!home.on_group_member_deleted("web", &trash2).unwrap());
+        home.sync_groups().unwrap();
+        assert_eq!(home.list_bots(), vec!["web-2"]);
+        std::fs::remove_dir_all(home.bot_dir("web-2")).unwrap();
+        assert!(home.on_group_member_deleted("web", &trash3).unwrap());
+        assert!(trash3.join("group/bot.toml").is_file());
+        home.sync_groups().unwrap();
+        assert!(home.list_bots().is_empty());
+        assert!(home.groups().is_empty());
         std::fs::remove_dir_all(&home.root).unwrap();
     }
 }

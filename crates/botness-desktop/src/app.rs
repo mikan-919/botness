@@ -1291,8 +1291,20 @@ impl BotnessApp {
                     for m in self.model.apply(ev) {
                         self.send(m);
                     }
-                    // 接続時・再接続時の Snapshot で、他の分割ペインに出ている Bot の記録・ワークスペース状態・ADE タイルもまとめて取り寄せる
+                    // 接続時・再接続時・Bot 削除後の Snapshot で、消えた Bot のペインや設定画面を片付け、残っているペインを取り寄せる
                     if is_snapshot {
+                        if self.settings.as_ref().is_some_and(|s| !self.model.bots.iter().any(|b| &b.bot_id == s)) {
+                            self.settings = None;
+                        }
+                        if self.model.selected.is_none() {
+                            self.tool_panes.remove(&self.active_pane);
+                        }
+                        for (&pid, ep) in self.extra_panes.iter_mut() {
+                            if ep.bot_id.as_ref().is_some_and(|id| !self.model.bots.iter().any(|b| &b.bot_id == id)) {
+                                ep.bot_id = None;
+                                self.tool_panes.remove(&pid);
+                            }
+                        }
                         let extra_bots: Vec<String> =
                             self.extra_panes.values().filter_map(|p| p.bot_id.clone()).filter(|id| self.model.bots.iter().any(|b| &b.bot_id == id)).collect();
                         for bot_id in extra_bots {

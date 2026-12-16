@@ -165,6 +165,10 @@ impl BotnessApp {
             .when(unread, |m| m.item(item(t("Mark as read"), Icon::new(IconName::Check), |this, id, _, _| this.mark_bot_read(&id))))
             .separator()
             .item(item(t("Copy the bot id"), Icon::new(IconName::Copy), |_, id, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id))))
+            .item(item(t("Delete bot…"), Icon::from(Ico::Trash), |this, id, _, cx| {
+                this.open_app_settings(Some(0), cx);
+                this.confirm_delete = Some(id);
+            }))
         }
     }
 
@@ -181,6 +185,8 @@ impl BotnessApp {
         let group_in_split = !open && self.is_split() && bots.iter().any(|b| self.pane_of_bot(&b.bot_id).is_some());
         let key = format!("group-{name}");
         let toggle = name.clone();
+        let grp_menu_name = name.clone();
+        let weak = cx.entity().downgrade();
         let member_ids: Vec<String> = bots.iter().map(|b| b.bot_id.clone()).collect();
         let group_drag = DragBot {
             bots: member_ids.clone(),
@@ -238,6 +244,16 @@ impl BotnessApp {
                 }
                 cx.notify();
             }))
+            .context_menu(move |menu, _, _| {
+                let (weak_del, g_del) = (weak.clone(), grp_menu_name.clone());
+                menu.item(PopupMenuItem::new(t("Delete group…")).icon(Icon::from(Ico::Trash)).on_click(move |_, _, cx| {
+                    let _ = weak_del.update(cx, |this, cx| {
+                        this.open_app_settings(Some(0), cx);
+                        this.confirm_delete = Some(format!("group:{g_del}"));
+                        cx.notify();
+                    });
+                }))
+            })
             .into_any_element()
     }
 
@@ -974,7 +990,12 @@ impl BotnessApp {
         let rows = self.model.bots.iter().enumerate().map(|(ix, b)| {
             let id = b.bot_id.clone();
             let open_id = id.clone();
-            let confirming = self.confirm_delete.as_deref() == Some(id.as_str());
+            let grp = b.group.clone();
+            let is_first_in_grp = !grp.is_empty() && self.model.bots[..ix].iter().all(|prev| prev.group != grp);
+            let grp_confirm_key = format!("group:{grp}");
+            let confirming_bot = self.confirm_delete.as_deref() == Some(id.as_str());
+            let confirming_grp = is_first_in_grp && self.confirm_delete.as_deref() == Some(grp_confirm_key.as_str());
+            let confirming = confirming_bot || confirming_grp;
             let model = b.model_label();
             let row = h_flex()
                 .id(("settings-bot", ix))
@@ -990,7 +1011,16 @@ impl BotnessApp {
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(h_flex().gap_2().child(div().text_sm().child(b.name.clone())).when(b.name != b.bot_id, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id)))))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().text_sm().child(b.name.clone()))
+                                .when(b.name != b.bot_id, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id))))
+                                .when(!grp.is_empty(), |d| {
+                                    d.child(div().px_1p5().py_0p5().rounded(px(4.)).bg(c(pal::BG)).text_size(px(10.)).text_color(c(pal::MUTED)).child(grp.clone()))
+                                }),
+                        )
                         .child(
                             h_flex()
                                 .gap_1()
@@ -1006,7 +1036,26 @@ impl BotnessApp {
                     this.select_bot(open_id.clone(), window, cx);
                     this.open_settings(open_id.clone(), window, cx);
                 }));
-            let row = if confirming {
+            let row = if confirming_grp {
+                let g_del = grp.clone();
+                row.child(
+                    button(("delete-grp-confirm", ix), t("Delete group"), Kind::Primary).bg(c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| {
+                        let members: Vec<String> = this.model.bots.iter().filter(|x| x.group == g_del).map(|x| x.bot_id.clone()).collect();
+                        for m in members {
+                            this.send(TuiToDaemon::DeleteBot { bot_id: m });
+                        }
+                        this.model.set_status(tf("Deleting group {group}…", &[("group", &g_del)]));
+                        this.confirm_delete = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+                )
+                .child(button(("delete-grp-cancel", ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_delete = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                })))
+            } else if confirming_bot {
                 let del = id.clone();
                 row.child(
                     button(("delete-confirm", ix), t("Delete"), Kind::Primary).bg(c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| {
@@ -1023,7 +1072,27 @@ impl BotnessApp {
                     cx.notify();
                 })))
             } else {
-                row.child(
+                let gk = grp_confirm_key.clone();
+                row.when(is_first_in_grp, |r| {
+                    r.child(
+                        div()
+                            .id(("delete-grp", ix))
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(6.))
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(c(pal::FAINT))
+                            .hover(|s| s.bg(c(pal::DEL_BG)).text_color(c(pal::ROSE)))
+                            .child(t("Delete group"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_delete = Some(gk.clone());
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
                     div()
                         .id(("delete", ix))
                         .px_3()
@@ -1045,10 +1114,18 @@ impl BotnessApp {
                 .when(ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
                 .child(row)
                 .when(confirming, |d| {
-                    d.child(div().px_4().pb_3().pl(px(50.)).text_xs().text_color(c(pal::ROSE)).child(tf(
-                        "Delete {bot}? Its conversation, memory and container are removed, and unfinished shared tasks for it are dropped. Its settings and workspace are moved to ~/.botness/trash/.",
-                        &[("bot", &b.bot_id)],
-                    )))
+                    let warn_txt = if confirming_grp {
+                        tf(
+                            "Delete all bots in group {group}? Their conversations, containers, and group config move to ~/.botness/trash/.",
+                            &[("group", &grp)],
+                        )
+                    } else {
+                        tf(
+                            "Delete {bot}? Its conversation, memory and container are removed, and unfinished shared tasks for it are dropped. Its settings and workspace are moved to ~/.botness/trash/.",
+                            &[("bot", &b.bot_id)],
+                        )
+                    };
+                    d.child(div().px_4().pb_3().pl(px(50.)).text_xs().text_color(c(pal::ROSE)).child(warn_txt))
                 })
         });
         // 下線で今のタブを示す（上の選択肢のボタンと見分ける）
@@ -1343,10 +1420,37 @@ impl BotnessApp {
         )
     }
 
-    /// Bot が 1 つも無いとき、プロバイダと API キーを入れて最初の Bot を作る
+    /// Bot が 1 つも無いとき、プロバイダ未設定なら初回ウィザードを、設定済みなら新しい Bot 作成カードを出す
     pub(super) fn render_setup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !(self.model.conn == Conn::Connected && self.model.bots.is_empty() && self.model.distros.is_none()) {
             return None;
+        }
+        let has_configured_provider = self.providers.items.iter().any(|p| p.defined_in_config || p.status == "ready");
+        if has_configured_provider {
+            return Some(
+                v_flex()
+                    .px(px(LANE_PAD))
+                    .gap_4()
+                    .max_w(px(520. + 2. * LANE_PAD))
+                    .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("No bots yet")))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(c(pal::MUTED))
+                            .child(t("Create a new bot from a role template using your configured providers.")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(button("empty-hire-bot", t("Hire a new bot"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_bot_modal(window, cx);
+                            })))
+                            .child(button("empty-cfg-prov", t("Configure providers"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                                this.open_app_settings(Some(4), cx);
+                            }))),
+                    )
+                    .into_any_element(),
+            );
         }
         let s = &self.setup;
         let row = |label: &'static str, control: AnyElement| {

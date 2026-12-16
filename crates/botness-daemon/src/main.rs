@@ -1915,28 +1915,46 @@ impl Daemon {
                 let _ = tx.send(DaemonToTui::Attached { bot_id, request_id, path: format!("{}/{file}", attach::UPLOAD_DIR) });
             }
             TuiToDaemon::DeleteBot { bot_id } => {
-                // 先に表から外して、メンションや shared task で起こされないようにする
-                let slot = self.slots.lock().unwrap().remove(&bot_id).with_context(|| format!("unknown bot `{bot_id}`"))?;
-                self.stop(&slot).await?;
-                // 止めた wake が DB に書き終えるまで待ってから消す
-                for _ in 0..300 {
-                    if !slot.worker.lock().unwrap().running {
-                        break;
+                let group_name = self.home.group_of(&bot_id).map(|(g, _, _)| g);
+                // 停止中に autoscale が同名のグループメンバーを再生成しないよう、削除完了まで registering でロックする
+                self.registering.lock().unwrap().insert(bot_id.clone());
+                let res: Result<()> = async {
+                    let slot = self.slots.lock().unwrap().remove(&bot_id).with_context(|| format!("unknown bot `{bot_id}`"))?;
+                    self.terms.close_for_bot(&bot_id);
+                    self.provider_probes.lock().unwrap().remove(&bot_id);
+                    self.stop(&slot).await?;
+                    // 止めた wake が DB に書き終えるまで待ってから消す
+                    for _ in 0..300 {
+                        if !slot.worker.lock().unwrap().running {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                let _ = runner::remove_container(&self.home.container_name(&bot_id)).await;
-                self.store.tx(|db| db.delete_bot(&bot_id))?;
-                // 設定とワークスペースは消さずに trash/ へ（戻したければ移し直して ReloadBot）
-                let trash = self.home.root.join("trash").join(format!("{bot_id}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-                std::fs::create_dir_all(&trash)?;
-                for (src, name) in [(self.home.bot_dir(&bot_id), "bot"), (self.home.workspace(&bot_id), "workspace"), (self.home.run_dir(&bot_id), "run")] {
-                    if src.exists() {
-                        std::fs::rename(&src, trash.join(name)).with_context(|| format!("move {} to trash", src.display()))?;
+                    let _ = runner::remove_container(&self.home.container_name(&bot_id)).await;
+                    self.store.tx(|db| db.delete_bot(&bot_id))?;
+                    // 設定とワークスペースは消さずに trash/ へ（戻したければ移し直して ReloadBot）
+                    let trash = self.home.root.join("trash").join(format!("{bot_id}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                    std::fs::create_dir_all(&trash)?;
+                    for (src, name) in [(self.home.bot_dir(&bot_id), "bot"), (self.home.workspace(&bot_id), "workspace"), (self.home.run_dir(&bot_id), "run")] {
+                        if src.exists() {
+                            std::fs::rename(&src, trash.join(name)).with_context(|| format!("move {} to trash", src.display()))?;
+                        }
                     }
+                    if let Some(g) = &group_name {
+                        if self.home.on_group_member_deleted(g, &trash)? {
+                            self.scaled_at.lock().unwrap().remove(g);
+                            eprintln!("botnessd: group {g} deleted (moved to {}/group)", trash.display());
+                        }
+                    }
+                    eprintln!("botnessd: {bot_id} deleted (files moved to {})", trash.display());
+                    Ok(())
                 }
-                eprintln!("botnessd: {bot_id} deleted (files moved to {})", trash.display());
-                self.emit(self.snapshot());
+                .await;
+                self.registering.lock().unwrap().remove(&bot_id);
+                res?;
+                let snap = self.snapshot();
+                self.emit(snap.clone());
+                let _ = tx.send(snap);
             }
             TuiToDaemon::CreateBot { bot_id, name, template } => {
                 let display = name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&bot_id);
