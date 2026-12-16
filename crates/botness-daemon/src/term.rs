@@ -237,6 +237,41 @@ impl Terms {
         items.into_iter().map(|(_, s)| s).collect()
     }
 
+    /// 指定した Bot の最新端末バッファから ANSI エスケープを除去した末尾 `max_bytes` のプレーンテキストを返す（`@term` 添付用）
+    pub fn latest_plain_output(&self, bot_id: &str, max_bytes: usize) -> Option<String> {
+        let raw = {
+            let g = self.0.lock().unwrap();
+            let best = g
+                .1
+                .values()
+                .filter(|t| t.bot_id == bot_id && !t.buffer.is_empty())
+                .max_by_key(|t| (!t.exited, t.seq))?;
+            let mut v = Vec::with_capacity(best.buffer.len());
+            let (a, b) = best.buffer.as_slices();
+            v.extend_from_slice(a);
+            v.extend_from_slice(b);
+            v
+        };
+        let plain = strip_ansi_bytes(&raw);
+        let trimmed = plain.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.len() <= max_bytes {
+            return Some(trimmed.to_string());
+        }
+        let mut start = trimmed.len() - max_bytes;
+        while !trimmed.is_char_boundary(start) {
+            start += 1;
+        }
+        if let Some(nl) = trimmed[start..].find('\n') {
+            if start + nl + 1 < trimmed.len() {
+                start += nl + 1;
+            }
+        }
+        Some(trimmed[start..].to_string())
+    }
+
     /// 明示的に端末セッションを終了して破棄する
     pub fn close(&self, id: &str) {
         let proc = self.0.lock().unwrap().1.remove(id).and_then(|t| t.proc);
@@ -260,9 +295,59 @@ impl Terms {
     }
 }
 
+/// PTY の生バイト列から ANSI エスケープシーケンス（CSI / OSC / 単文字 ESC）とキャリッジリターン制御を除去する
+fn strip_ansi_bytes(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev_esc = false;
+                    for c in chars.by_ref() {
+                        if c == '\x07' || (prev_esc && c == '\\') {
+                            break;
+                        }
+                        prev_esc = c == '\x1b';
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\r' {
+            if chars.peek() != Some(&'\n') {
+                if let Some(nl) = out.rfind('\n') {
+                    out.truncate(nl + 1);
+                } else {
+                    out.clear();
+                }
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::push_ring;
+    use super::{push_ring, strip_ansi_bytes};
     use std::collections::VecDeque;
 
     #[test]
@@ -271,5 +356,11 @@ mod tests {
         push_ring(&mut buf, b"first line\nsecond line\nthird line\n", 26);
         let s = String::from_utf8(buf.into_iter().collect()).unwrap();
         assert_eq!(s, "second line\nthird line\n");
+    }
+
+    #[test]
+    fn strips_ansi_colors_osc_and_cr_progress() {
+        let raw = b"\x1b]0;user@container:~/app\x07\x1b[1;31merror[E0308]\x1b[0m: mismatched types\r\nbuilding 10%\rbuilding 100%\r\n";
+        assert_eq!(strip_ansi_bytes(raw), "error[E0308]: mismatched types\nbuilding 100%\n");
     }
 }

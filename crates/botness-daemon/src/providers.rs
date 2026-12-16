@@ -183,6 +183,100 @@ pub fn is_local_url(url: Option<&str>) -> bool {
         || host.starts_with("100.")
 }
 
+/// ローカル URL から `(host, port)` を抽出する
+pub fn parse_local_host_port(url: Option<&str>) -> Option<(String, u16)> {
+    if !is_local_url(url) {
+        return None;
+    }
+    let u = url?;
+    let after_scheme = u.split("://").nth(1).unwrap_or(u);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let (host, port_s) = authority.rsplit_once(':')?;
+    let port = port_s.parse::<u16>().ok()?;
+    let connect_host = if matches!(host, "localhost" | "host.docker.internal") { "127.0.0.1" } else { host };
+    Some((connect_host.to_string(), port))
+}
+
+/// 自動検出プロバイダー ID（`local-<port>` または `ollama`）からポート番号を復元する
+pub fn auto_local_port(id: &str) -> Option<u16> {
+    if id == "ollama" {
+        return Some(11434);
+    }
+    id.strip_prefix("local-")?.parse::<u16>().ok()
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredLocal {
+    pub id: String,
+    pub display_name: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
+const LOCAL_SCAN_PORTS: &[(u16, &str)] = &[
+    (8080, "Local Server"),
+    (8081, "Local Server"),
+    (8082, "Local Server"),
+    (11434, "Ollama"),
+    (1234, "LM Studio"),
+    (8000, "vLLM"),
+];
+
+/// ホスト上で起動中の未登録ローカル OpenAI 互換推論サーバー（Qwenling / Octoling / Ollama / LM Studio / vLLM 等）を高速検出する
+pub async fn discover_local_servers(global: &GlobalConfig) -> Vec<DiscoveredLocal> {
+    let configured_ports: BTreeSet<u16> = global.providers.values().filter_map(|p| parse_local_host_port(p.base_url.as_deref()).map(|(_, port)| port)).collect();
+    let mut set = tokio::task::JoinSet::new();
+    for &(port, default_label) in LOCAL_SCAN_PORTS {
+        if configured_ports.contains(&port) {
+            continue;
+        }
+        let id = if port == 11434 && !global.providers.contains_key("ollama") {
+            "ollama".to_string()
+        } else {
+            format!("local-{port}")
+        };
+        if global.providers.contains_key(&id) {
+            continue;
+        }
+        set.spawn(async move {
+            let ok = tokio::time::timeout(Duration::from_millis(150), tokio::net::TcpStream::connect(("127.0.0.1", port))).await.is_ok_and(|r| r.is_ok());
+            if !ok {
+                return None;
+            }
+            let base_url = format!("http://127.0.0.1:{port}/v1");
+            let llm = botness_core::llm::Llm::new(botness_core::llm::Kind::OpenAi, base_url.clone(), None);
+            let models = llm.list_models_with_timeout(Duration::from_millis(1200)).await.ok()?;
+            if models.is_empty() {
+                return None;
+            }
+            let lower_joined = models.iter().map(|m| m.to_ascii_lowercase()).collect::<Vec<_>>().join(" ");
+            let engine = if lower_joined.contains("inkling") || lower_joined.contains("octoling") {
+                "Octoling"
+            } else if lower_joined.contains("qwen4") || lower_joined.contains("qwenling") {
+                "Qwenling"
+            } else if lower_joined.contains("galois") {
+                "Galois"
+            } else {
+                default_label
+            };
+            Some(DiscoveredLocal {
+                id,
+                display_name: format!("{engine} (:{port})"),
+                base_url,
+                models,
+            })
+        });
+    }
+    let mut found = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(d)) = res {
+            found.push(d);
+        }
+    }
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
+}
+
 fn dedup_push(vec: &mut Vec<String>, item: impl Into<String>) {
     let s = item.into();
     let s = s.trim();
@@ -219,6 +313,8 @@ pub fn build_summaries(
     probe_bot_id: Option<&str>,
     probe: &EnvProbe,
     live_api_models: &HashMap<String, Vec<String>>,
+    local_online: &HashMap<String, bool>,
+    discovered_local: &[DiscoveredLocal],
 ) -> Vec<ProviderSummary> {
     let dotenv = config::load_env(home);
     let bots = home.list_bots();
@@ -413,8 +509,11 @@ pub fn build_summaries(
         let key_env = p.api_key_env.clone().filter(|s| !s.trim().is_empty());
         let api_key_set = key_env.as_deref().is_some_and(|k| dotenv.get(k).is_some_and(|v| !v.is_empty()));
         let local_ok = is_local_url(p.base_url.as_deref());
+        let local_up = local_online.get(&id).copied().unwrap_or(true);
         let (status, status_detail) = if !enabled {
             ("disabled".into(), "Disabled".into())
+        } else if local_ok && !local_up {
+            ("not_installed".into(), format!("Local server offline · {}", p.base_url.as_deref().unwrap_or("localhost")))
         } else if api_key_set {
             let endpoint = p.base_url.as_deref().unwrap_or(match p.kind.as_str() {
                 "anthropic" => "api.anthropic.com",
@@ -423,7 +522,7 @@ pub fn build_summaries(
             });
             ("ready".into(), format!("{} set · {endpoint}", key_env.as_deref().unwrap_or("API key")))
         } else if local_ok {
-            ("ready".into(), format!("Local endpoint · {}", p.base_url.as_deref().unwrap_or("localhost")))
+            ("ready".into(), format!("Local endpoint online · {}", p.base_url.as_deref().unwrap_or("localhost")))
         } else if let Some(k) = &key_env {
             ("needs_auth".into(), format!("Missing {k} in ~/.botness/.env"))
         } else {
@@ -478,6 +577,34 @@ pub fn build_summaries(
             cached_models,
             status,
             status_detail,
+            login_cmd: None,
+        });
+    }
+
+    // 4. ホスト上で自動検出されたローカル OpenAI 互換サーバー（Qwenling / Octoling / Ollama / vLLM 等）
+    for d in discovered_local {
+        if seen_ids.contains(&d.id) || global.providers.contains_key(&d.id) {
+            continue;
+        }
+        out.push(ProviderSummary {
+            id: d.id.clone(),
+            display_name: d.display_name.clone(),
+            kind: "openai_compat".into(),
+            driver: String::new(),
+            enabled: true,
+            defined_in_config: false,
+            is_default: false,
+            base_url: Some(d.base_url.clone()),
+            api_key_env: None,
+            api_key_set: false,
+            binary_path: None,
+            args: vec![],
+            env: vec![],
+            secret_envs: vec![],
+            custom_models: vec![],
+            cached_models: d.models.clone(),
+            status: "ready".into(),
+            status_detail: format!("Auto-detected · {} ({} models)", d.base_url, d.models.len()),
             login_cmd: None,
         });
     }

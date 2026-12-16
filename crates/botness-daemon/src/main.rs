@@ -1383,7 +1383,7 @@ impl Daemon {
                 known(&bot_id)?;
                 // 人の新しい指示の前で、タイムラインが進んでいれば自動でチェックポイントを刻む
                 let _ = self.auto_checkpoint(&bot_id, &content).await;
-                let expanded = attach::expand(&self.home.workspace(&bot_id), &self.home.list_bots(), &content);
+                let expanded = self.expand_prompt(&bot_id, &content).await;
                 self.store.with(|db| db.push_pending(&bot_id, &request_id, "user", &expanded))?;
                 // 作業中なら次に起きるまで待つので、送信待ちとして見せる（手が空いていればすぐ読むので出さない）
                 if self.slot(&bot_id).is_some_and(|s| s.worker.lock().unwrap().running) {
@@ -1828,7 +1828,7 @@ impl Daemon {
                         self.store.with(|db| db.push_pending(bid, &format!("race-focus:{}:{bid}", now_ms()), "system", &sys))?;
                     }
                     let _ = self.auto_checkpoint(bid, &text).await;
-                    let expanded = attach::expand(&self.home.workspace(bid), &self.home.list_bots(), &text);
+                    let expanded = self.expand_prompt(bid, &text).await;
                     self.store.with(|db| db.push_pending(bid, &format!("race:{}:{bid}", now_ms()), "user", &expanded))?;
                     if self.slot(bid).is_some_and(|s| s.worker.lock().unwrap().running) {
                         self.emit_queue(bid);
@@ -2094,6 +2094,38 @@ impl Daemon {
                 if !is_acp {
                     anyhow::ensure!(!model_id.is_empty(), "model_id cannot be empty");
                 }
+                if !is_acp {
+                    if let Some(p_id) = provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        let cur_global = config::load_global(&self.home).unwrap_or_default();
+                        if !cur_global.providers.contains_key(p_id) {
+                            if let Some(port) = providers::auto_local_port(p_id) {
+                                let cfg_path = self.home.config_toml();
+                                let old_cfg = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+                                let u = botness_protocol::ProviderUpsert {
+                                    id: p_id.to_string(),
+                                    display_name: Some(if port == 11434 { "Ollama (:11434)".into() } else { format!("Local Server (:{port})") }),
+                                    kind: "openai_compat".into(),
+                                    driver: None,
+                                    enabled: true,
+                                    make_default: false,
+                                    default_model: None,
+                                    base_url: Some(format!("http://127.0.0.1:{port}/v1")),
+                                    api_key_env: None,
+                                    api_key_value: None,
+                                    binary_path: None,
+                                    args: vec![],
+                                    env: vec![],
+                                    secret_env_names: vec![],
+                                    secret_values: vec![],
+                                    custom_models: vec![],
+                                };
+                                if let Ok((new_toml, _)) = providers::apply_upsert(&old_cfg, "", &u) {
+                                    let _ = std::fs::write(&cfg_path, new_toml);
+                                }
+                            }
+                        }
+                    }
+                }
                 let defined = config::load_global(&self.home).map(|g| g.providers).unwrap_or_default();
                 let (provider, model_id) = if is_acp {
                     (None, model_id)
@@ -2343,11 +2375,36 @@ impl Daemon {
 
         let global = config::load_global(&self.home).unwrap_or_default();
         let dotenv = config::load_env(&self.home);
+
+        // 設定済みローカル URL の TCP 疎通確認（150ms 以内）
+        let mut local_online: HashMap<String, bool> = HashMap::new();
+        {
+            let mut lset = tokio::task::JoinSet::new();
+            for (id, p) in &global.providers {
+                if p.kind != "acp" && p.enabled.unwrap_or(true) {
+                    if let Some((host, port)) = providers::parse_local_host_port(p.base_url.as_deref()) {
+                        let id_c = id.clone();
+                        lset.spawn(async move {
+                            let up =
+                                tokio::time::timeout(Duration::from_millis(150), tokio::net::TcpStream::connect((host.as_str(), port))).await.is_ok_and(|r| r.is_ok());
+                            (id_c, up)
+                        });
+                    }
+                }
+            }
+            while let Some(Ok((id, up))) = lset.join_next().await {
+                local_online.insert(id, up);
+            }
+        }
+
         let mut to_fetch = Vec::new();
         {
             let cache = self.api_model_cache.lock().unwrap();
             for (id, p) in &global.providers {
                 if p.kind == "acp" || !p.enabled.unwrap_or(true) {
+                    continue;
+                }
+                if local_online.get(id) == Some(&false) {
                     continue;
                 }
                 let has_key =
@@ -2369,9 +2426,60 @@ impl Daemon {
                 }
             }
         }
+        let discovered_local = providers::discover_local_servers(&global).await;
         let live_api_models = self.api_model_cache.lock().unwrap().clone();
-        let summaries = providers::build_summaries(&self.home, &global, chosen.as_deref(), &probe, &live_api_models);
+        let summaries = providers::build_summaries(&self.home, &global, chosen.as_deref(), &probe, &live_api_models, &local_online, &discovered_local);
         DaemonToTui::Providers { providers: summaries, probed_bot_id: chosen }
+    }
+
+    /// `@path` のファイル添付に加え、`@term`（直近のコンテナ端末出力）と `@diff`（未コミット Git 差分）を展開する
+    async fn expand_prompt(&self, bot_id: &str, text: &str) -> String {
+        let bots = self.home.list_bots();
+        let mut out = attach::expand(&self.home.workspace(bot_id), &bots, text);
+        let (wants_term, wants_diff) = attach::has_context_mentions(&bots, text);
+        if wants_term {
+            let body = self
+                .terms
+                .latest_plain_output(bot_id, 16 * 1024)
+                .unwrap_or_else(|| "(no terminal output recorded yet for this bot)".to_string());
+            out.push_str(&format!("\n\n<attached_file path=\"@term (recent terminal output)\">\n{body}\n</attached_file>"));
+        }
+        if wants_diff {
+            let focus_root = self.home.focus_host(bot_id);
+            let diff_text = tokio::task::spawn_blocking(move || {
+                let repos = workspace::find_repos(&focus_root);
+                let mut combined = String::new();
+                for repo in repos {
+                    let d = workspace::diff(&focus_root, &repo);
+                    if !d.trim().is_empty() {
+                        if !combined.is_empty() {
+                            combined.push('\n');
+                        }
+                        if repo != "." {
+                            combined.push_str(&format!("# repo: {repo}\n"));
+                        }
+                        combined.push_str(&d);
+                    }
+                }
+                combined
+            })
+            .await
+            .unwrap_or_default();
+            const MAX_DIFF_BYTES: usize = 48 * 1024;
+            let body = if diff_text.trim().is_empty() {
+                "(no uncommitted git changes in workspace)".to_string()
+            } else if diff_text.len() > MAX_DIFF_BYTES {
+                let mut cut = MAX_DIFF_BYTES;
+                while !diff_text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                format!("{}\n[truncated: {} of {} bytes shown]", &diff_text[..cut], cut, diff_text.len())
+            } else {
+                diff_text
+            };
+            out.push_str(&format!("\n\n<attached_file path=\"@diff (uncommitted git diff)\">\n{body}\n</attached_file>"));
+        }
+        out
     }
 
     fn checkpoint_summaries(&self, bot_id: &str, limit: usize) -> Result<Vec<botness_protocol::CheckpointSummary>> {

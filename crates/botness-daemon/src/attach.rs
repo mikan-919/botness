@@ -57,6 +57,32 @@ pub fn safe_name(name: &str) -> String {
     }
 }
 
+/// 本文中に `@term`（または `@terminal`）と `@diff` のコンテキストメンションが含まれるかを返す（同名 Bot がいる場合は Bot 宛てを優先）
+pub fn has_context_mentions(bots: &[String], text: &str) -> (bool, bool) {
+    let mut wants_term = false;
+    let mut wants_diff = false;
+    let mut prev: Option<char> = None;
+    for (i, ch) in text.char_indices() {
+        let ok_before = prev.is_none_or(|p| !(p.is_alphanumeric() || p == '_'));
+        prev = Some(ch);
+        if ch != '@' || !ok_before {
+            continue;
+        }
+        let rest = &text[i + 1..];
+        let end = rest.find(|c: char| c.is_whitespace() || "`\"'()<>[]{},;".contains(c)).unwrap_or(rest.len());
+        let token = rest[..end].trim_end_matches(['.', ':', '!', '?', '。', '、']);
+        if token.is_empty() || bots.iter().any(|b| b == token) {
+            continue;
+        }
+        if matches!(token, "term" | "terminal") {
+            wants_term = true;
+        } else if token == "diff" {
+            wants_diff = true;
+        }
+    }
+    (wants_term, wants_diff)
+}
+
 /// 本文中の `@<path>`（ワークスペースにあるファイルで、Bot 名でないもの）を本文の後ろに添える
 pub fn expand(root: &Path, bots: &[String], text: &str) -> String {
     let mut seen: Vec<String> = Vec::new();
@@ -129,6 +155,9 @@ mod tests {
         assert_eq!(expand(&root, &bots, "no files @nope"), "no files @nope");
         assert_eq!(safe_name("C:\\Users\\me\\my report (1).pdf"), "my_report__1_.pdf");
         assert_eq!(safe_name("..."), "file");
+        assert_eq!(has_context_mentions(&bots, "fix @term and check @diff."), (true, true));
+        assert_eq!(has_context_mentions(&bots, "email foo@term or @coder"), (false, false));
+        assert_eq!(has_context_mentions(&["term".into()], "ping @term"), (false, false));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

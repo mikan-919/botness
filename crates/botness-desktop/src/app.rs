@@ -333,9 +333,10 @@ pub struct BotnessApp {
     diff_pane: Option<DiffPane>,
     /// Zed 風の差分表示: true で Split（左右 2 列）、false で Unified
     diff_split: bool,
-    /// Orca 風の差分インライン行コメント: 編集中 (path, line) と入力欄、送信待ちコメント群
+    /// Orca 風の差分インライン行コメント: 編集中 (path, line) と入力欄、全体のレビュー補足欄、送信待ちコメント群
     diff_comment_target: Option<(String, usize)>,
     diff_comment_input: Entity<InputState>,
+    diff_review_note_input: Entity<InputState>,
     diff_draft_comments: Vec<(String, usize, String)>,
     /// T3 Code 風のインライン・モデル切替ピッカー
     model_picker_open: bool,
@@ -533,6 +534,7 @@ impl BotnessApp {
         // 保存してあったテーマを入力欄などの部品にも効かせる（main で塗った時点では既定のテーマ）
         crate::apply_theme(cx);
         let diff_comment_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Comment on this line (Enter to add)")));
+        let diff_review_note_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Overall review summary (optional, Enter to submit)")));
         let model_picker_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter providers or models (Enter to switch)")));
         let repo_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Filter or enter a host git path…")));
         let repo_branch_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("Task branch (blank: botness/<bot>)")));
@@ -599,6 +601,28 @@ impl BotnessApp {
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.commit_diff_comment(false, window, cx);
+                }
+            }),
+            cx.subscribe_in(&diff_review_note_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    let target = this
+                        .tool_panes
+                        .iter()
+                        .find_map(|(&pid, tp)| match tp {
+                            ToolPane::Diff(_) => {
+                                if pid == this.active_pane {
+                                    this.model.selected.clone()
+                                } else {
+                                    this.extra_panes.get(&pid).and_then(|ep| ep.bot_id.clone())
+                                }
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| this.diff_pane.as_ref().map(|p| p.bot_id.clone()))
+                        .or_else(|| this.model.selected.clone());
+                    if let Some(bot) = target {
+                        this.submit_diff_review(&bot, window, cx);
+                    }
                 }
             }),
             cx.subscribe_in(&model_picker_input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -852,6 +876,7 @@ impl BotnessApp {
             diff_split: false,
             diff_comment_target: None,
             diff_comment_input,
+            diff_review_note_input,
             diff_draft_comments: vec![],
             model_picker_open: false,
             model_picker_input,
@@ -2356,7 +2381,12 @@ impl BotnessApp {
         let mono = cx.theme().mono_font_family.clone();
         let rows = m.candidates.iter().enumerate().skip(first).take(SHOWN).map(|(i, cand)| {
             let row = h_flex().id(("mention", i)).px_3().py_1p5().gap_2p5().rounded(px(6.)).cursor_pointer().when(i == m.selected, |d| d.bg(c(pal::HOVER)));
-            let row = if cand.is_file {
+            let row = if let Some(desc) = cand.context_desc {
+                let icon = if cand.text == "term" { Icon::new(IconName::SquareTerminal) } else { Icon::from(Ico::FileDiff) };
+                row.child(icon.size_4().text_color(c(pal::AMBER)))
+                    .child(div().font_family(mono.clone()).text_sm().font_weight(FontWeight::MEDIUM).child(format!("@{}", cand.text)))
+                    .child(div().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(t(desc)))
+            } else if cand.is_file {
                 let (dir, name) = cand.text.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), cand.text.clone()));
                 row.child(ico(IconName::File, c(pal::FAINT)))
                     .child(div().font_family(mono.clone()).text_sm().child(name))

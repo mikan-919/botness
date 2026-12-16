@@ -543,25 +543,32 @@ pub fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     Some((at, &before[start..]))
 }
 
-/// @ の候補。`@` の後ろに入れる文字列と、ファイルかどうか
+/// @ の候補。`@` の後ろに入れる文字列、ファイルかどうか、および組み込みコンテキスト添付（`@term` / `@diff`）の説明
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub text: String,
     pub is_file: bool,
+    pub context_desc: Option<&'static str>,
 }
 
 /// 候補に出すファイルの数
 const FILE_CANDIDATES: usize = 30;
 
-/// Bot（前方一致、次に部分一致）の後にファイル（ファイル名の前方一致、次にパスの部分一致。大文字小文字は区別しない）
+/// コンテキスト添付（`@term`, `@diff`）→ Bot（前方一致、次に部分一致）→ ファイル（ファイル名の前方一致、次にパスの部分一致）
 pub fn mention_candidates(bots: &[BotSummary], files: &[String], query: &str, exclude: Option<&str>) -> Vec<Candidate> {
-    let ids = || bots.iter().map(|b| b.bot_id.as_str()).filter(|id| Some(*id) != exclude);
-    let bot = |s: &str| Candidate { text: s.into(), is_file: false };
-    let mut v: Vec<Candidate> = ids().filter(|id| id.starts_with(query)).map(bot).collect();
-    v.extend(ids().filter(|id| !id.starts_with(query) && id.contains(query)).map(bot));
     let q = query.to_lowercase();
+    let mut v: Vec<Candidate> = Vec::new();
+    for (tok, desc) in [("term", "Attach recent terminal output"), ("diff", "Attach current uncommitted git diff")] {
+        if tok.starts_with(&q) && !bots.iter().any(|b| b.bot_id == tok) {
+            v.push(Candidate { text: tok.into(), is_file: false, context_desc: Some(desc) });
+        }
+    }
+    let ids = || bots.iter().map(|b| b.bot_id.as_str()).filter(|id| Some(*id) != exclude);
+    let bot = |s: &str| Candidate { text: s.into(), is_file: false, context_desc: None };
+    v.extend(ids().filter(|id| id.starts_with(query)).map(bot));
+    v.extend(ids().filter(|id| !id.starts_with(query) && id.contains(query)).map(bot));
     let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_lowercase();
-    let file = |s: &String| Candidate { text: s.clone(), is_file: true };
+    let file = |s: &String| Candidate { text: s.clone(), is_file: true, context_desc: None };
     let first: Vec<&String> = files.iter().filter(|p| name(p).starts_with(&q) || p.to_lowercase().starts_with(&q)).collect();
     let rest = files.iter().filter(|p| !first.contains(p) && p.to_lowercase().contains(&q));
     v.extend(first.iter().copied().chain(rest).take(FILE_CANDIDATES).map(file));
@@ -633,6 +640,8 @@ mod tests {
         );
         assert_eq!(texts(mention_candidates(&[], &files, "src/m", None)), vec![("src/main.rs".into(), true)]);
         assert_eq!(texts(mention_candidates(&[], &files, "fig", None)).len(), 2, "substring of the path");
+        assert_eq!(texts(mention_candidates(&[], &[], "te", None)), vec![("term".into(), false)]);
+        assert_eq!(texts(mention_candidates(&[], &[], "di", None)), vec![("diff".into(), false)]);
     }
 
     use super::*;

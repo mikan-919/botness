@@ -987,7 +987,7 @@ impl BotnessApp {
             .when(draft_n > 0, |el| {
                 el.child(
                     button(SharedString::from(format!("diff-send-{pane_id}")), tf("Send {n}", &[("n", &draft_n)]), Kind::Primary)
-                        .on_click(cx.listener(move |this, _, _, cx| this.send_diff_comments_to(&b_send_comments, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| this.submit_diff_review(&b_send_comments, window, cx))),
                 )
             })
             .child(
@@ -1141,6 +1141,40 @@ impl BotnessApp {
                     button(SharedString::from(format!("git-pr-{pane_id}")), t("Create PR"), Kind::Quiet)
                         .when(!commit_ready, |el| el.opacity(0.4))
                         .on_click(cx.listener(move |this, _, window, cx| this.submit_tile_pr(pane_id, true, window, cx))),
+                )
+        });
+
+        // 複数ファイル・複数行のレビューコメントが溜まっているときの一括送信バー
+        let b_rev_submit = bot.clone();
+        let review_bar = (draft_n > 0).then(|| {
+            h_flex()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .bg(c(pal::SIDEBAR))
+                .border_b_1()
+                .border_color(c(pal::AMBER).opacity(0.5))
+                .child(div().size(px(7.)).rounded_full().flex_none().bg(c(pal::AMBER)))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(pal::AMBER))
+                        .child(tf("{n} review comments", &[("n", &draft_n)])),
+                )
+                .child(div().flex_1().min_w_0().child(Input::new(&self.diff_review_note_input).text_xs().appearance(false)))
+                .child(button(SharedString::from(format!("rev-clear-{pane_id}")), t("Clear"), Kind::Quiet).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.diff_draft_comments.clear();
+                        this.diff_review_note_input.update(cx, |s, cx| s.set_value("", window, cx));
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    button(SharedString::from(format!("rev-submit-{pane_id}")), t("Submit review"), Kind::Primary)
+                        .on_click(cx.listener(move |this, _, window, cx| this.submit_diff_review(&b_rev_submit, window, cx))),
                 )
         });
 
@@ -1518,6 +1552,7 @@ impl BotnessApp {
             .children(turn_list)
             .children(host_bar)
             .children(ship_bar)
+            .children(review_bar)
             .child(div().flex_1().min_h_0().child(div().child(body).overflow_y_scrollbar()))
             .into_any_element()
     }
@@ -1559,18 +1594,52 @@ impl BotnessApp {
         }
         self.diff_comment_input.update(cx, |s, cx| s.set_value("", window, cx));
         if let Some(bot) = send_to_bot {
-            self.send_diff_comments_to(&bot, cx);
+            self.submit_diff_review(&bot, window, cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn submit_diff_review(&mut self, bot_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_diff_comments_to(bot_id, cx);
+        self.diff_review_note_input.update(cx, |s, cx| s.set_value("", window, cx));
     }
 
     pub(super) fn send_diff_comments_to(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         if self.diff_draft_comments.is_empty() {
             return;
         }
+        let summary_note = self.diff_review_note_input.read(cx).value().trim().to_string();
+        let diff_files: Vec<crate::model::DiffFile> = self
+            .tool_panes
+            .iter()
+            .find_map(|(&pid, tp)| match tp {
+                ToolPane::Diff(t) => {
+                    let owner = if pid == self.active_pane {
+                        self.model.selected.as_deref()
+                    } else {
+                        self.extra_panes.get(&pid).and_then(|ep| ep.bot_id.as_deref())
+                    };
+                    (owner == Some(bot_id)).then(|| t.files.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+
         let mut msg = String::from("Please address these inline diff review comments:\n");
+        if !summary_note.is_empty() {
+            msg.push_str(&format!("\nOverall review note: {summary_note}\n\n"));
+        }
         for (path, line, body) in self.diff_draft_comments.drain(..) {
-            msg.push_str(&format!("- `{path}:{line}`: {body}\n"));
+            let code_snippet = diff_files
+                .iter()
+                .find(|f| f.path == path)
+                .and_then(|f| diff::parse_unified(&f.lines).into_iter().find(|pl| pl.comment_line() == Some(line)).map(|pl| pl.text))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            match code_snippet {
+                Some(code) => msg.push_str(&format!("- `{path}:{line}` (`{code}`): {body}\n")),
+                None => msg.push_str(&format!("- `{path}:{line}`: {body}\n")),
+            }
         }
         self.send(TuiToDaemon::SendPrompt { bot_id: bot_id.to_string(), request_id: request_id(), content: msg });
         self.model.set_status(t("Sent the review comments to the bot").into());
