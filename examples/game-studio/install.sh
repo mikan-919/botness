@@ -24,12 +24,12 @@ put() { # <src dir> <dst dir>
 }
 
 put "$here/lead" "$home/bots/lead" && lead_new=1 || lead_new=0
-# グループは daemon が 10 秒以内に見つけて、メンバー arcade-1 を作って起動する
-put "$here/arcade" "$home/groups/arcade" || true
+put "$here/arcade" "$home/bots/arcade" && arcade_new=1 || arcade_new=0
 
 if [ ! -s "$home/bots/lead/secrets.env" ] || ! grep -q '^CLAUDE_CODE_OAUTH_TOKEN=' "$home/bots/lead/secrets.env"; then
   echo "lead needs a Claude token: run \`claude setup-token\`, then \`botness ctl secret lead CLAUDE_CODE_OAUTH_TOKEN\` and paste the token (it is checked in lead's container before saving)"
 fi
-if [ "$lead_new" -eq 1 ] && command -v botness >/dev/null; then
-  botness ctl reload lead >/dev/null 2>&1 && echo "registered lead" || echo "could not register lead (is botnessd running?)"
+if command -v botness >/dev/null; then
+  [ "$lead_new" -eq 1 ] && { botness ctl reload lead >/dev/null 2>&1 && echo "registered lead" || echo "could not register lead (is botnessd running?)"; }
+  [ "$arcade_new" -eq 1 ] && { botness ctl reload arcade >/dev/null 2>&1 && echo "registered arcade" || echo "could not register arcade (is botnessd running?)"; }
 fi

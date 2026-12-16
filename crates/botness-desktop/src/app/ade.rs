@@ -139,6 +139,8 @@ pub(crate) struct NewBotModal {
     pub open: bool,
     pub template: &'static str,
     pub provider: Option<String>,
+    pub replicas: u32,
+    pub max_replicas: u32,
     pub id_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
     pub _subs: Vec<Subscription>,
@@ -2379,6 +2381,8 @@ impl BotnessApp {
     pub(super) fn open_new_bot_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.adding_bot = false;
         self.new_bot_modal.open = true;
+        self.new_bot_modal.replicas = 1;
+        self.new_bot_modal.max_replicas = 1;
         let tpl = self.new_bot_modal.template;
         self.apply_new_bot_template_defaults(tpl, window, cx);
         let inp = self.new_bot_modal.id_input.clone();
@@ -2418,8 +2422,18 @@ impl BotnessApp {
             (!n.is_empty()).then_some(n)
         };
         let template = Some(self.new_bot_modal.template.to_string());
+        let provider = self.new_bot_modal.provider.clone();
+        let rep = self.new_bot_modal.replicas.clamp(1, 32);
+        let max_rep = self.new_bot_modal.max_replicas.max(rep).clamp(rep, 32);
         self.creating = Some(id.clone());
-        self.send(TuiToDaemon::CreateBot { bot_id: id, name, template });
+        self.send(TuiToDaemon::CreateBot {
+            bot_id: id,
+            name,
+            template,
+            provider,
+            replicas: Some(rep),
+            max_replicas: Some(max_rep),
+        });
         self.close_new_bot_modal(window, cx);
     }
 
@@ -2562,6 +2576,109 @@ impl BotnessApp {
                                                 .gap_1()
                                                 .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Name")))
                                                 .child(Input::new(&self.new_bot_modal.name_input).text_xs()),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Replicas")))
+                                                .child(
+                                                    h_flex()
+                                                        .h(px(28.))
+                                                        .px_1()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .rounded(px(6.))
+                                                        .bg(c(pal::BG))
+                                                        .border_1()
+                                                        .border_color(c(pal::LINE))
+                                                        .child(
+                                                            div()
+                                                                .id("nb-rep-dec")
+                                                                .px_1p5()
+                                                                .rounded(px(4.))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .text_color(c(pal::MUTED))
+                                                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                                                .child("−")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.new_bot_modal.replicas = this.new_bot_modal.replicas.saturating_sub(1).max(1);
+                                                                    if this.new_bot_modal.max_replicas < this.new_bot_modal.replicas {
+                                                                        this.new_bot_modal.max_replicas = this.new_bot_modal.replicas;
+                                                                    }
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                        .child(div().min_w(px(18.)).text_center().text_xs().child(format!("{}", self.new_bot_modal.replicas)))
+                                                        .child(
+                                                            div()
+                                                                .id("nb-rep-inc")
+                                                                .px_1p5()
+                                                                .rounded(px(4.))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .text_color(c(pal::MUTED))
+                                                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                                                .child("+")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.new_bot_modal.replicas = (this.new_bot_modal.replicas + 1).min(16);
+                                                                    if this.new_bot_modal.max_replicas < this.new_bot_modal.replicas {
+                                                                        this.new_bot_modal.max_replicas = this.new_bot_modal.replicas;
+                                                                    }
+                                                                    cx.notify();
+                                                                })),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Max replicas")))
+                                                .child(
+                                                    h_flex()
+                                                        .h(px(28.))
+                                                        .px_1()
+                                                        .gap_1p5()
+                                                        .items_center()
+                                                        .rounded(px(6.))
+                                                        .bg(c(pal::BG))
+                                                        .border_1()
+                                                        .border_color(c(pal::LINE))
+                                                        .child(
+                                                            div()
+                                                                .id("nb-maxrep-dec")
+                                                                .px_1p5()
+                                                                .rounded(px(4.))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .text_color(c(pal::MUTED))
+                                                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                                                .child("−")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.new_bot_modal.max_replicas =
+                                                                        this.new_bot_modal.max_replicas.saturating_sub(1).max(this.new_bot_modal.replicas);
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            div().min_w(px(18.)).text_center().text_xs().child(format!("{}", self.new_bot_modal.max_replicas)),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("nb-maxrep-inc")
+                                                                .px_1p5()
+                                                                .rounded(px(4.))
+                                                                .cursor_pointer()
+                                                                .text_xs()
+                                                                .text_color(c(pal::MUTED))
+                                                                .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                                                .child("+")
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.new_bot_modal.max_replicas = (this.new_bot_modal.max_replicas + 1).min(32);
+                                                                    cx.notify();
+                                                                })),
+                                                        ),
+                                                ),
                                         ),
                                 )
                                 .child(

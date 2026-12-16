@@ -28,8 +28,7 @@ put() { # <src dir> <dst dir>
 new=()
 put "$here/editor" "$home/bots/editor" && new+=(editor) || true
 put "$here/reviewer" "$home/bots/reviewer" && new+=(reviewer) || true
-# グループは daemon が 10 秒以内に見つけて、メンバー translators-1 を作って起動する
-put "$here/translators" "$home/groups/translators" || true
+put "$here/translators" "$home/bots/translators" && new+=(translators) || true
 
 if command -v botness >/dev/null; then
   for b in "${new[@]}"; do

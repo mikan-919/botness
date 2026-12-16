@@ -581,7 +581,16 @@ impl BotnessApp {
                 }
             }),
         ];
-        let new_bot_modal = NewBotModal { open: false, template: "builder", provider: None, id_input: nb_id_input, name_input: nb_name_input, _subs: nb_subs };
+        let new_bot_modal = NewBotModal {
+            open: false,
+            template: "builder",
+            provider: None,
+            replicas: 1,
+            max_replicas: 1,
+            id_input: nb_id_input,
+            name_input: nb_name_input,
+            _subs: nb_subs,
+        };
         let bot_file_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));
         let routine_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(t("routine-name (a-z 0-9 _ -)")));
         let routine_body_input = cx.new(|cx| InputState::new(window, cx).multi_line(true));

@@ -1,6 +1,6 @@
-# ワーカーグループ arcade: 最小 1 台、仕事がたまれば 3 台まで自動で増える（増えた分は 10 分暇なら休止）
-workers = 1
-max_workers = 3
+# arcade: 通常 1 台（replicas = 1）、仕事がたまれば max_replicas = 3 台まで自動でスケールアウト（増えた分は 10 分暇なら休止）
+replicas = 1
+max_replicas = 3
 # 実装は botness 自前のハーネスで、モデルは config.toml の [defaults]（crowllm）を使う
 harness = "builtin"
 docker_image = "node:22-bookworm"

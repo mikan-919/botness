@@ -354,6 +354,7 @@ daemon とクライアントが別の計算機にあっても、ポートを開�
 | `resolve <item> edit <json>` | 引数を書き換えて承認 |
 | `resolve <item> changes <要約> [path:line:comment ...]` | 成果物に行コメント付きで差し戻す |
 | `resolve <item> dismiss` | 閉じる |
+| `scale <bot> <replicas> [max]` | Bot のレプリカ数（`replicas`）と自動スケール上限（`max_replicas`）を変更して即時スケールアウト／グレースフル縮小 |
 | `start` / `stop` / `cancel` / `reload <bot>` | Bot の起動、停止、作業の中断、設定の再読込 |
 
 ## 設定
@@ -598,13 +599,13 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 
 ## ACP エージェントで動かす（harness）
 
-`bot.toml` に `harness = "acp:claude"` と書くと、その Bot は botness 自前のループの代わりに、コンテナ内で ACP 対応のエージェントを動かします。別名は `acp:claude`（`npx -y @agentclientprotocol/claude-agent-acp`）、`acp:codex`（`npx -y @agentclientprotocol/codex-acp`）、`acp:gemini`（`gemini --experimental-acp`）で、それ以外は `acp:` の後ろをコマンドとしてそのまま実行します。コンテナ、タイムライン、受信箱、shared task、ワーカーグループ、自己修復はそのまま使えます。
+`bot.toml` に `harness = "acp:claude"` と書くと、その Bot は botness 自前のループの代わりに、コンテナ内で ACP 対応のエージェントを動かします。別名は `acp:claude`（`npx -y @agentclientprotocol/claude-agent-acp`）、`acp:codex`（`npx -y @agentclientprotocol/codex-acp`）、`acp:gemini`（`gemini --experimental-acp`）で、それ以外は `acp:` の後ろをコマンドとしてそのまま実行します。コンテナ、タイムライン、受信箱、shared task、レプリカ水平スケール、自己修復はそのまま使えます。
 
 - エージェントは `docker exec -i` で常駐させ、`botness-runner exec-as-bot` を通して bash と同じ UID で起動します。plan モードでは UID 10004 の読取専用で起動し直します。この起動方法を使うので、既存の Bot はコンテナを作り直してから使います。
 - エージェントの許可要求は承認の項目になり、`auto` モードでは自動で通します。
 - 新しいセッションの最初の指示に、`AGENTS.md`・`SOUL.md`・`MEMORY.md` を前置きします。
 - エージェントの認証はコンテナ内で行います。Bot の秘密（`request_secret` や `secrets.env`）は環境変数としてエージェントに渡るので、`botness ctl secret <bot> CLAUDE_CODE_OAUTH_TOKEN` やデスクトップアプリの Bot の設定で `ANTHROPIC_API_KEY` などを入れるか、端末から `claude` などでログインします。`[secret_checks]` に `CLAUDE_CODE_OAUTH_TOKEN = "npx --no-update-notifier -y @anthropic-ai/claude-code -p ok"` と書いておくと、取り違えたトークンは 401 の理由を返して保存しません。この場合、キーはコンテナ内のプロセスから読めます。
-- ワーカーグループのメンバーには、`groups/<名前>/auth/` の `.claude`・`.codex`・`.config/gh` を、HOME の同じ場所に自動でマウントします。1 台でログインすれば、ほかのメンバーや自動で増えたメンバーも同じ認証で動きます。既存のメンバーには、コンテナを作り直すと効きます。
+- 複数レプリカ構成（`replicas >= 2` または `max_replicas >= 2`）の Bot には、`bots/<名前>/auth/` の `.claude`・`.codex`・`.config/gh` を、HOME の同じ場所に自動でマウントします。1 台でログインすれば、ほかのレプリカや自動で増えたレプリカも同じ認証で動きます。既存のレプリカには、コンテナを作り直すと効きます。
 - エージェントには、daemon の MCP ブリッジ（MCP サーバー `botness`）から `create_shared_task`・`mention`・`finish_task`・`publish_fact`・`publish_correction`・`expand`・`read_memory`・`update_memory`・`request_secret` を渡します。shared task は、`finish_task` を呼ばずに返答で終わっても done（`BLOCKED:` で始まれば failed）になります。
 - `request_secret` は、人が受信箱のカードで値を渡すか断るまで呼び出しを返しません（1 時間で打ち切り）。渡された値は `secrets.env` に入り、同じセッションの中ではコンテナ内の `/dev/shm/botness-secrets/<名前>`（tmpfs で、ホストのディスクには残らない。Bot の UID で 0600）から読みます。秘密が増えると次の wake でエージェントを起動し直し、環境変数としても渡します。
 - エージェントのツール呼び出しは、流れる出力にだけ出し、タイムラインには最後の返答だけを残します。設定を読み直しても（モデルや承認モードの切り替えを含む）、エージェントとの会話は続きます。plan モードとの切り替え、秘密の追加、`harness` の変更ではエージェントを起動し直し、`botnessd` を再起動したときと同じく新しいセッションからになります。
@@ -616,8 +617,8 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 - **受け渡し:** 成果物は `/artifacts/<task_id>/` に置きます。受け取る側は `expand` で読み、`apply` で `/workspace` に複製します。
 - **shared context:** `publish_fact` などの投稿は、他の Bot が次に指示を受け取るときに、その指示の先頭に添えて渡します。
 - **メンション:** Bot の返答や `/group` メッセージ中の `@bot_id` は、その Bot に届きます。コードブロックとインラインコードの中は無視します。Bot 同士のメンションの往復は 4 段までで、それ以上は配送しません。
-- **ワーカーグループ:** 同じ役割の Bot を複数台並べるときは、`~/.botness/groups/<名前>/bot.toml` に `workers = 3` と書きます。daemon は起動時に `<名前>-1`〜`<名前>-3` の Bot を作り、各 Bot の `bot.toml`、`SOUL.md`、`AGENTS.md`、`MEMORY.md`、`skills/` をグループのファイルへのシンボリックリンクにします。コンテナ、作業領域、タイムライン、ルーチンは Bot ごとに分かれます。すでにあるファイルは置き換えないので、Bot ごとに上書きできます。`target_bot` にグループ名を指定した shared task は待機中のメンバーが 1 台ずつ取り、`@<名前>` のメンションは待機中のメンバー 1 台に届きます。`MEMORY.md` は全員で共有するので、同時に更新すると後から書いた内容が残ります（直前の版は各 Bot の `memory_snapshots/` に残ります）。グループの `bot.toml` の `name` は使わず、名前は bot_id になります。`workers` を減らしても、余った Bot は消しません。
-- **自動での増減:** グループの `bot.toml` に `max_workers = 5` を足すと、始められるグループ宛てのタスクが残っていて待機中のメンバーがいないとき、daemon が 1 分に 1 台ずつ `max_workers` までメンバーを足します。`workers` を超えて足したメンバーは、`idle_stop_minutes` が無くても 10 分の無操作で休止し、次の仕事で起こされます。休止中のメンバーは空いている扱いなので、新しく足す前にそちらを使います。
+- **レプリカ水平スケール（Kubernetes 式 `replicas`）:** 単体 Bot とワーカーグループの区別はなく、すべての `~/.botness/bots/<名前>/bot.toml` に `replicas = 3`（既定 `1`）を書けます（デスクトップのサイドバー見出し／設定画面の `[−] ×N [+]` または `botness ctl scale <名前> 3` からいつでも変更可能）。`replicas = 1` のときは通常の単体 Bot（`<名前>`）として動き、`2` 以上に増やすと 1 号機 `<名前>` に加えて `<名前>-2`〜`<名前>-N` が起動し、`bot.toml`・`SOUL.md`・`AGENTS.md`・`MEMORY.md`・`skills/` をシンボリックリンクで共有します。コンテナ、作業領域（`workspaces/<id>`）、タイムライン、ルーチンはレプリカごとに独立します。`target_bot` に `<名前>` を指定した shared task や `@<名前>` メンションは待機中のレプリカに割り振られます。`replicas` を減らすと、作業中のレプリカは完了まで待ってからグレースフルにコンテナを停止して一覧から畳み、作業領域と履歴は残るため再び増やせばそのまま復帰します（旧 `~/.botness/groups/*` は `botnessd` 起動時に自動で `bots/*` へ無停止移行されます）。
+- **自動での増減（`max_replicas`）:** `bot.toml` に `max_replicas = 5` を設定すると、始められる `<名前>` 宛てのタスクが残っていて待機中のレプリカがいないとき、daemon が 1 分に 1 台ずつ `max_replicas` までレプリカをスケールアウトします。`replicas` を超えて増えたレプリカは、`idle_stop_minutes` が無くても 10 分の無操作で休止（スケールイン／休止）し、次の仕事で起こされます。
 - **自己修復:** daemon は 30 秒ごとに、動いているはずの Bot の runner に応答を確かめます。応答が無ければ（コンテナが落ちた・消された）コンテナを起動し直し、取っていた shared task も引き継ぎます。起動に失敗した Bot もやり直します。失敗が続くと、間隔を 30 秒から倍々で最大 8 分まで空けます。
 
 ## コンテキストの管理

@@ -16,6 +16,7 @@ pub const USAGE: &str = "usage: botness ctl <command>
   resolve <item> approve | deny [reason] | reply <text> | dismiss | edit <json>
                  | changes <summary> [path:line:comment ...]
   start|stop|cancel|reload <bot>
+  scale <bot> <replicas> [max]   scale a bot's desired replicas (1 = single bot, 2+ = parallel pool)
   delete <bot>                   stop the bot, remove its container and move its files to trash/
   retry <task>                   put a failed shared task back in the queue to run again from the start
   mode <bot> <ask|auto|plan>     switch a bot's permission mode (bounded by [policy])
@@ -33,23 +34,39 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
     match a.as_slice() {
         ["status"] => {
             c.send(&TuiToDaemon::Subscribe { bot_id: None }).await?;
-            let first = c.recv().await?;
-            if let Some(DaemonToTui::Error { message, .. }) = &first {
-                bail!("{message}");
-            }
-            if let Some(DaemonToTui::Snapshot { bots, open_items, shared_tasks }) = first {
-                println!("BOTS");
-                for b in bots {
-                    let mode = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
-                    println!("  {:<16} {:<12} {:<24} mode={:<4} blocking={}", b.bot_id, b.status.as_str(), b.model_label(), mode, b.open_blocking_items);
-                }
-                println!("OPEN ITEMS");
-                for i in open_items {
-                    println!("  {} {:<11} {:<10} {} {}", i.item_id, i.kind, i.bot_id, if i.blocks_bot { "[blocks]" } else { "" }, i.title);
-                }
-                println!("SHARED TASKS");
-                for t in shared_tasks {
-                    println!("  {} → {:<10} {:<8} {}", t.task_id, t.target_bot, t.status, short(&t.scope, 60));
+            while let Some(ev) = c.recv().await? {
+                match ev {
+                    DaemonToTui::Error { message, .. } => bail!("{message}"),
+                    DaemonToTui::Snapshot { bots, open_items, shared_tasks } => {
+                        println!("BOTS");
+                        for b in bots {
+                            let mode = if b.permission_mode.is_empty() { "ask" } else { b.permission_mode.as_str() };
+                            let rep = if b.max_replicas > b.replicas {
+                                format!("{}..{}", b.replicas, b.max_replicas)
+                            } else {
+                                format!("{}", b.replicas)
+                            };
+                            println!(
+                                "  {:<16} {:<12} {:<24} mode={:<4} replicas={:<5} blocking={}",
+                                b.bot_id,
+                                b.status.as_str(),
+                                b.model_label(),
+                                mode,
+                                rep,
+                                b.open_blocking_items
+                            );
+                        }
+                        println!("OPEN ITEMS");
+                        for i in open_items {
+                            println!("  {} {:<11} {:<10} {} {}", i.item_id, i.kind, i.bot_id, if i.blocks_bot { "[blocks]" } else { "" }, i.title);
+                        }
+                        println!("SHARED TASKS");
+                        for t in shared_tasks {
+                            println!("  {} → {:<10} {:<8} {}", t.task_id, t.target_bot, t.status, short(&t.scope, 60));
+                        }
+                        break;
+                    }
+                    _ => continue,
                 }
             }
             Ok(0)
@@ -138,6 +155,17 @@ pub async fn main(args: Vec<String>) -> Result<i32> {
             if is_cancel {
                 return expect_no_error(&mut c).await;
             }
+            wait_ack(&mut c, Duration::from_secs(120)).await
+        }
+        ["scale", bot, rep] | ["scale", bot, rep, ..] => {
+            let replicas: u32 = rep.parse().context("replicas must be a positive integer")?;
+            let max_replicas: Option<u32> = match args.get(3) {
+                Some(mx) => Some(mx.parse().context("max_replicas must be a positive integer")?),
+                None => None,
+            };
+            c.send(&TuiToDaemon::Subscribe { bot_id: None }).await?;
+            c.recv().await?;
+            c.send(&TuiToDaemon::SetBotReplicas { bot_id: bot.to_string(), replicas, max_replicas }).await?;
             wait_ack(&mut c, Duration::from_secs(120)).await
         }
         ["retry", task] => {

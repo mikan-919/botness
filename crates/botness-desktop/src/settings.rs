@@ -47,6 +47,8 @@ pub const SECTIONS: &[(&str, &[Field])] = &[
         &[
             f("docker_image", "Docker image", "Used the next time the container is created", Kind::Text),
             f("idle_stop_minutes", "Idle sleep (minutes)", "Hibernate idle container after this many minutes (auto-wakes on work)", Kind::Int),
+            f("replicas", "Replicas", "Desired worker replicas (1 = single bot, 2+ = parallel replica pool)", Kind::Int),
+            f("max_replicas", "Max replicas", "Autoscale upper limit when tasks queue up (empty = same as replicas)", Kind::Int),
         ],
     ),
     (

@@ -468,6 +468,39 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// 旧 `groups/<g>` の 1 号機 `<g>-1` を統合後の `<g>` へ履歴ごと引き継ぐ
+    pub fn rename_bot_id(&self, old_id: &str, new_id: &str) -> Result<()> {
+        if old_id == new_id || self.bot(old_id)?.is_none() || self.bot(new_id)?.is_some() {
+            return Ok(());
+        }
+        let tmp_name = format!("__migrating_{new_id}");
+        self.0.execute(
+            "INSERT INTO bots (bot_id, name, status, model_provider, model_id, context_window, container_id, turn_count, shared_seen_id, active_mode, updated_at)
+             SELECT ?2, ?3, 'stopped', model_provider, model_id, context_window, NULL, turn_count, shared_seen_id, active_mode, updated_at
+             FROM bots WHERE bot_id = ?1",
+            params![old_id, new_id, tmp_name],
+        )?;
+        for sql in [
+            "UPDATE context_entries_fts SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE context_entries SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE pending_messages SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE subagent_runs SET parent_bot_id = ?2 WHERE parent_bot_id = ?1",
+            "UPDATE bot_items SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE tasks SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE schedules SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE checkpoints SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE llm_usage SET bot_id = ?2 WHERE bot_id = ?1",
+            "UPDATE shared_tasks SET target_bot = ?2 WHERE target_bot = ?1",
+            "UPDATE shared_tasks SET claimed_by = ?2 WHERE claimed_by = ?1",
+            "UPDATE shared_context SET author_bot = ?2 WHERE author_bot = ?1",
+        ] {
+            self.0.execute(sql, params![old_id, new_id])?;
+        }
+        self.0.execute("DELETE FROM bots WHERE bot_id = ?1", [old_id])?;
+        self.0.execute("UPDATE bots SET name = ?1 WHERE bot_id = ?1", [new_id])?;
+        Ok(())
+    }
+
     pub fn upsert_bot(&self, bot_id: &str, name: &str, provider: &str, model_id: &str, context_window: u64) -> Result<()> {
         self.0.execute(
             "INSERT INTO bots (bot_id, name, status, model_provider, model_id, context_window, updated_at)

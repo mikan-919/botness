@@ -149,17 +149,106 @@ impl Home {
     pub fn groups_dir(&self) -> PathBuf {
         self.root.join("groups")
     }
-    /// ワーカーグループの台数 (workers, max_workers)。groups/<g>/bot.toml に workers = N（最小）と max_workers = M（自動で増やす上限、省略時は N）
+    /// 旧 `groups/<g>/bot.toml` の台数 (workers, max_workers)
     fn group_size(&self, group: &str) -> Option<(usize, usize)> {
         if !valid_bot_id(group) {
             return None;
         }
         let t: toml::Table = toml::from_str(&std::fs::read_to_string(self.groups_dir().join(group).join("bot.toml")).ok()?).ok()?;
-        let min = t.get("workers")?.as_integer().filter(|n| *n > 0)? as usize;
-        let max = t.get("max_workers").and_then(|m| m.as_integer()).map_or(min, |m| (m.max(0) as usize).max(min));
+        let min = t.get("workers").or_else(|| t.get("replicas"))?.as_integer().filter(|n| *n > 0)? as usize;
+        let max = t.get("max_workers").or_else(|| t.get("max_replicas")).and_then(|m| m.as_integer()).map_or(min, |m| (m.max(0) as usize).max(min));
         Some((min, max))
     }
-    /// `bots/` 内に現存する `<group>-<i>` メンバーの番号一覧（昇順）
+    /// 統合 Bot Deployment (`bots/<base>/bot.toml` が実ファイル) の `(replicas, max_replicas)` を返す（未指定時は `(1, 1)`）
+    pub fn deployment_spec(&self, base: &str) -> Option<(usize, usize)> {
+        if !valid_bot_id(base) {
+            return None;
+        }
+        let path = self.bot_dir(base).join("bot.toml");
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            return None;
+        }
+        let t: toml::Table = toml::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        let min = t.get("replicas").or_else(|| t.get("workers")).and_then(|v| v.as_integer()).map_or(1, |n| n.clamp(1, 32) as usize);
+        let max = t
+            .get("max_replicas")
+            .or_else(|| t.get("max_workers"))
+            .and_then(|v| v.as_integer())
+            .map_or(min, |n| (n.clamp(1, 32) as usize).max(min));
+        Some((min, max))
+    }
+    /// `bots/<bot_id>/bot.toml` が `../<base>/bot.toml` へのシンボリックリンクである追加レプリカ（2 号機以降）なら `(base, index)` を返す
+    pub fn replica_parent_of(&self, bot_id: &str) -> Option<(String, usize)> {
+        let target = std::fs::read_link(self.bot_dir(bot_id).join("bot.toml")).ok()?;
+        let s = target.to_str()?;
+        let base = s.strip_prefix("../")?.strip_suffix("/bot.toml")?;
+        if !valid_bot_id(base) {
+            return None;
+        }
+        let idx = bot_id.strip_prefix(&format!("{base}-"))?.parse::<usize>().ok().filter(|&i| i >= 2)?;
+        self.deployment_spec(base)?;
+        Some((base.to_string(), idx))
+    }
+    /// `bots/` 内に現存する `<base>-<i>`（2 号機以降のシンボリックリンクレプリカ）の番号一覧（昇順）
+    pub fn existing_deployment_replica_indices(&self, base: &str) -> Vec<usize> {
+        let prefix = format!("{base}-");
+        let mut idx: Vec<usize> = std::fs::read_dir(self.bots_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix))
+            .filter_map(|name| self.replica_parent_of(&name).filter(|(b, _)| b == base).map(|(_, i)| i))
+            .collect();
+        idx.sort_unstable();
+        idx.dedup();
+        idx
+    }
+    /// Deployment `<base>` の全メンバー一覧（1 号機 `<base>` + 2 号機以降 `<base>-2..`）
+    pub fn deployment_members(&self, base: &str) -> Option<Vec<String>> {
+        let (min, _max) = self.deployment_spec(base)?;
+        let mut extra = self.existing_deployment_replica_indices(base);
+        let mut next_i = 2usize;
+        while 1 + extra.len() < min {
+            if !extra.contains(&next_i) {
+                extra.push(next_i);
+            }
+            next_i += 1;
+        }
+        extra.sort_unstable();
+        let mut out = Vec::with_capacity(1 + extra.len());
+        out.push(base.to_string());
+        out.extend(extra.into_iter().map(|i| format!("{base}-{i}")));
+        Some(out)
+    }
+    /// 任意の `bot_id` について `(親名, 1始まりのレプリカ番号, replicas, max_replicas)` を返す
+    pub fn deployment_of(&self, bot_id: &str) -> Option<(String, usize, usize, usize)> {
+        if let Some((g, i, min)) = self.legacy_group_of(bot_id) {
+            let max = self.group_size(&g).map_or(min, |(_, mx)| mx);
+            return Some((g, i, min, max));
+        }
+        if let Some((base, idx)) = self.replica_parent_of(bot_id) {
+            let (min, max) = self.deployment_spec(&base)?;
+            return Some((base, idx, min, max));
+        }
+        if let Some((min, max)) = self.deployment_spec(bot_id) {
+            return Some((bot_id.to_string(), 1, min, max));
+        }
+        None
+    }
+    /// サイドバー上でグループ見出しに束ねる名前（レプリカが 2 台以上稼働しているときのみ親名を返し、1 台のときは単体行として空文字を返す）
+    pub fn ui_group_name(&self, bot_id: &str) -> String {
+        if let Some((g, _, _)) = self.legacy_group_of(bot_id) {
+            return g;
+        }
+        if let Some((base, _, _, _)) = self.deployment_of(bot_id) {
+            if self.deployment_members(&base).is_some_and(|m| m.len() >= 2) {
+                return base;
+            }
+        }
+        String::new()
+    }
+    /// `bots/` 内に現存する旧 `<group>-<i>` メンバーの番号一覧（昇順）
     fn existing_group_member_indices(&self, group: &str) -> Vec<usize> {
         let prefix = format!("{group}-");
         let mut idx: Vec<usize> = std::fs::read_dir(self.bots_dir())
@@ -171,6 +260,7 @@ impl Home {
                 bt.is_file() || bt.symlink_metadata().is_ok()
             })
             .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| self.replica_parent_of(name).is_none())
             .filter_map(|name| name.strip_prefix(&prefix)?.parse::<usize>().ok())
             .filter(|&i| i >= 1)
             .collect();
@@ -178,8 +268,7 @@ impl Home {
         idx.dedup();
         idx
     }
-    /// ワーカーグループのメンバー一覧。現存する `bots/<g>-<i>` を優先しつつ、`workers` 台に満たない分だけ空き番号を補う。グループでなければ None
-    pub fn group_members(&self, group: &str) -> Option<Vec<String>> {
+    fn legacy_group_members(&self, group: &str) -> Option<Vec<String>> {
         let (min, _max) = self.group_size(group)?;
         let mut idx = self.existing_group_member_indices(group);
         let mut next_i = 1usize;
@@ -192,55 +281,62 @@ impl Home {
         idx.sort_unstable();
         Some(idx.into_iter().map(|i| format!("{group}-{i}")).collect())
     }
-    /// グループメンバー削除後の後始末。残りメンバーが 0 台なら `groups/<group>` ごと `trash_dir/group` へ退避し `true` を返す。
-    /// 残りメンバーがいれば、`workers` が残り台数を上回って再生成されないよう `groups/<group>/bot.toml` の `workers` を残り台数へ切り下げる
+    fn legacy_group_of(&self, bot_id: &str) -> Option<(String, usize, usize)> {
+        let (g, i) = bot_id.rsplit_once('-')?;
+        let i: usize = i.parse().ok()?;
+        let (min, _) = self.group_size(g)?;
+        self.legacy_group_members(g)?.iter().any(|m| m == bot_id).then(|| (g.to_string(), i, min))
+    }
+    /// 複数レプリカを持つ Bot（または旧ワーカーグループ）のメンバー一覧。単体（1 台かつ max_replicas == 1）なら None
+    pub fn group_members(&self, group: &str) -> Option<Vec<String>> {
+        if let Some(m) = self.legacy_group_members(group) {
+            return Some(m);
+        }
+        let (min, max) = self.deployment_spec(group)?;
+        if min > 1 || max > 1 || !self.existing_deployment_replica_indices(group).is_empty() {
+            return self.deployment_members(group);
+        }
+        None
+    }
+    /// グループメンバー削除後の後始末（旧 `groups/` および統合レプリカの両対応）
     pub fn on_group_member_deleted(&self, group: &str, trash_dir: &Path) -> std::io::Result<bool> {
         let g_dir = self.groups_dir().join(group);
-        if !g_dir.exists() {
+        if g_dir.exists() {
+            let remaining = self.existing_group_member_indices(group).len();
+            if remaining == 0 {
+                std::fs::rename(&g_dir, trash_dir.join("group"))?;
+                return Ok(true);
+            }
+            if let Some((min, _)) = self.group_size(group) {
+                if min > remaining {
+                    rewrite_toml_int_key(&g_dir.join("bot.toml"), "workers", remaining)?;
+                }
+            }
             return Ok(false);
         }
-        let remaining = self.existing_group_member_indices(group).len();
-        if remaining == 0 {
-            std::fs::rename(&g_dir, trash_dir.join("group"))?;
-            return Ok(true);
-        }
-        if let Some((min, _)) = self.group_size(group) {
+        if let Some((min, _)) = self.deployment_spec(group) {
+            let remaining = 1 + self.existing_deployment_replica_indices(group).len();
             if min > remaining {
-                let toml_path = g_dir.join("bot.toml");
-                if let Ok(src) = std::fs::read_to_string(&toml_path) {
-                    let updated: Vec<String> = src
-                        .lines()
-                        .map(|line| {
-                            let trimmed = line.trim_start();
-                            if !trimmed.starts_with('#') {
-                                if let Some((k, rest)) = trimmed.split_once('=') {
-                                    if k.trim() == "workers" {
-                                        let comment = rest.find('#').map(|idx| format!(" {}", &rest[idx..])).unwrap_or_default();
-                                        return format!("workers = {remaining}{comment}");
-                                    }
-                                }
-                            }
-                            line.to_string()
-                        })
-                        .collect();
-                    let mut out = updated.join("\n");
-                    if src.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    std::fs::write(&toml_path, out)?;
-                }
+                let toml_path = self.bot_dir(group).join("bot.toml");
+                rewrite_toml_int_key(&toml_path, "replicas", remaining)?;
+                rewrite_toml_int_key(&toml_path, "workers", remaining)?;
             }
         }
         Ok(false)
     }
-    /// bot_id がワーカーグループのメンバーなら (グループ名, 番号, workers)
+    /// bot_id が複数レプリカ Deployment（または旧ワーカーグループ）のメンバーなら `(親名, 番号, 最小レプリカ数)`
     pub fn group_of(&self, bot_id: &str) -> Option<(String, usize, usize)> {
-        let (g, i) = bot_id.rsplit_once('-')?;
-        let i: usize = i.parse().ok()?;
-        let (min, _) = self.group_size(g)?;
-        self.group_members(g)?.iter().any(|m| m == bot_id).then(|| (g.to_string(), i, min))
+        if let Some(x) = self.legacy_group_of(bot_id) {
+            return Some(x);
+        }
+        let (base, idx, min, max) = self.deployment_of(bot_id)?;
+        if min > 1 || max > 1 || idx >= 2 || !self.existing_deployment_replica_indices(&base).is_empty() {
+            Some((base, idx, min))
+        } else {
+            None
+        }
     }
-    /// groups/ 以下のワーカーグループ名
+    /// スケール管理対象の全 Deployment / 旧ワーカーグループ名一覧
     pub fn groups(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.groups_dir())
             .into_iter()
@@ -249,11 +345,18 @@ impl Home {
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|g| self.group_size(g).is_some())
             .collect();
+        for e in std::fs::read_dir(self.bots_dir()).into_iter().flatten().flatten() {
+            let Ok(id) = e.file_name().into_string() else { continue };
+            if let Some((min, max)) = self.deployment_spec(&id) {
+                if (min > 1 || max > 1 || !self.existing_deployment_replica_indices(&id).is_empty()) && !v.contains(&id) {
+                    v.push(id);
+                }
+            }
+        }
         v.sort();
         v
     }
-    /// メンバーの bots/<g>-<i>/ を作り、共有するファイルをグループへのシンボリックリンクにする。
-    /// すでにあるファイルは触らない（メンバーごとに上書きできる）。routines は共有しない（同じ時刻に N 台が起きるため）
+    /// 旧 `groups/<g>` メンバーのシンボリックリンクを作る
     fn link_member(&self, group: &str, id: &str) -> std::io::Result<()> {
         let dir = self.bot_dir(id);
         std::fs::create_dir_all(&dir)?;
@@ -265,24 +368,43 @@ impl Home {
         }
         Ok(())
     }
-    /// 各グループのメンバーを bots/ に展開する。
-    /// ponytail: workers や max_workers を減らしても余ったメンバーは消さない（タイムラインを失うので）。消すときは人が bots/<g>-<i> を片付ける
-    pub fn sync_groups(&self) -> std::io::Result<()> {
-        for g in self.groups() {
-            for m in self.group_members(&g).unwrap_or_default() {
-                self.link_member(&g, &m)?;
+    /// 統合 Deployment `<base>` の追加レプリカ `bots/<base>-<i>/` を作り、1 号機のファイルを相対シンボリックリンクで共有する
+    pub fn link_replica(&self, base: &str, id: &str) -> std::io::Result<()> {
+        if id == base {
+            return Ok(());
+        }
+        let dir = self.bot_dir(id);
+        std::fs::create_dir_all(&dir)?;
+        for f in ["bot.toml", "SOUL.md", "AGENTS.md", "MEMORY.md", "skills"] {
+            let link = dir.join(f);
+            if link.symlink_metadata().is_err() {
+                std::os::unix::fs::symlink(Path::new("..").join(base).join(f), &link)?;
             }
         }
         Ok(())
     }
-    /// ワーカーグループのメンバーに足すマウント: エージェントの認証情報（Claude Code・Codex・gh）を groups/<g>/auth/ に置いて
-    /// 全メンバーで共有する。1 台でログインすれば、自動で増えたメンバーも認証済みで動く。
-    /// メンバーは同じ UID で動くので、ホストの利用者と合わせてグループ書込可（setgid）にしておく
+    /// 各 Deployment / 旧グループのメンバーディレクトリを `bots/` に同期する
+    pub fn sync_groups(&self) -> std::io::Result<()> {
+        for g in self.groups() {
+            if self.group_size(&g).is_some() {
+                for m in self.legacy_group_members(&g).unwrap_or_default() {
+                    self.link_member(&g, &m)?;
+                }
+            } else if let Some(members) = self.deployment_members(&g) {
+                for m in members {
+                    self.link_replica(&g, &m)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// レプリカ間で共有する CLI 認証ディレクトリ（`.claude`・`.codex`・`.config/gh`）のマウント一覧
     pub fn group_auth_mounts(&self, bot_id: &str) -> Vec<String> {
         let Some((g, _, _)) = self.group_of(bot_id) else { return vec![] };
+        let auth_base = if self.group_size(&g).is_some() { self.groups_dir().join(&g).join("auth") } else { self.bot_dir(&g).join("auth") };
         let mut out = vec![];
         for d in [".claude", ".codex", ".config/gh"] {
-            let host = self.groups_dir().join(&g).join("auth").join(d);
+            let host = auth_base.join(d);
             if std::fs::create_dir_all(&host).is_err() {
                 continue;
             }
@@ -292,17 +414,88 @@ impl Home {
         }
         out
     }
-    /// グループに 1 台足す（max_workers まで）。足した bot_id を返す
+    /// グループまたは Deployment にレプリカを 1 台足す（`max_replicas` / `max_workers` まで）。足した `bot_id` を返す
     pub fn scale_up_group(&self, group: &str) -> std::io::Result<Option<String>> {
-        let (Some((_, max)), Some(members)) = (self.group_size(group), self.group_members(group)) else { return Ok(None) };
+        if let (Some((_, max)), Some(members)) = (self.group_size(group), self.legacy_group_members(group)) {
+            if members.len() >= max {
+                return Ok(None);
+            }
+            let Some(i) = (1..=max).find(|i| !members.iter().any(|m| m == &format!("{group}-{i}"))) else { return Ok(None) };
+            let id = format!("{group}-{i}");
+            self.link_member(group, &id)?;
+            return Ok(Some(id));
+        }
+        let (Some((_, max)), Some(members)) = (self.deployment_spec(group), self.deployment_members(group)) else { return Ok(None) };
         if members.len() >= max {
             return Ok(None);
         }
-        let next_i = (1..=max).find(|i| !members.iter().any(|m| m == &format!("{group}-{i}")));
-        let Some(i) = next_i else { return Ok(None) };
+        let Some(i) = (2..=max).find(|i| !members.iter().any(|m| m == &format!("{group}-{i}"))) else { return Ok(None) };
         let id = format!("{group}-{i}");
-        self.link_member(group, &id)?;
+        self.link_replica(group, &id)?;
         Ok(Some(id))
+    }
+    /// 旧 `~/.botness/groups/<g>/` を統合 Deployment `~/.botness/bots/<g>/` へ無停止移行する。
+    /// 移行した `(旧1号機ID "<g>-1", 新本体ID "<g>")` の組を返す
+    pub fn migrate_legacy_groups(&self) -> std::io::Result<Vec<(String, String)>> {
+        let mut migrated = Vec::new();
+        let Ok(rd) = std::fs::read_dir(self.groups_dir()) else { return Ok(migrated) };
+        for entry in rd.flatten() {
+            let Ok(g) = entry.file_name().into_string() else { continue };
+            if self.group_size(&g).is_none() || self.bot_dir(&g).exists() {
+                continue;
+            }
+            let g_dir = self.groups_dir().join(&g);
+            let toml_path = g_dir.join("bot.toml");
+            if let Ok(src) = std::fs::read_to_string(&toml_path) {
+                let converted = rename_legacy_replica_keys(&src);
+                std::fs::write(&toml_path, converted)?;
+            }
+            let first_id = format!("{g}-1");
+            let first_dir = self.bot_dir(&first_id);
+            if first_dir.exists() {
+                if let Ok(frd) = std::fs::read_dir(&first_dir) {
+                    for fe in frd.flatten() {
+                        let p = fe.path();
+                        let is_link = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
+                        if !is_link {
+                            let dst = g_dir.join(fe.file_name());
+                            if !dst.exists() {
+                                let _ = std::fs::rename(&p, dst);
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&first_dir);
+            }
+            std::fs::create_dir_all(self.bots_dir())?;
+            std::fs::rename(&g_dir, self.bot_dir(&g))?;
+            let ws_first = self.workspace(&first_id);
+            let ws_base = self.workspace(&g);
+            if ws_first.exists() && !ws_base.exists() {
+                let _ = std::fs::rename(&ws_first, &ws_base);
+            }
+            // 既存の 2 号機以降 `<g>-2..` があればシンボリックリンク先を `../<g>/*` に張り替える
+            let prefix = format!("{g}-");
+            for be in std::fs::read_dir(self.bots_dir()).into_iter().flatten().flatten() {
+                let Ok(bname) = be.file_name().into_string() else { continue };
+                let Some(idx) = bname.strip_prefix(&prefix).and_then(|s| s.parse::<usize>().ok()).filter(|&i| i >= 2) else {
+                    continue;
+                };
+                let bdir = self.bot_dir(&format!("{g}-{idx}"));
+                for f in ["bot.toml", "SOUL.md", "AGENTS.md", "MEMORY.md", "skills"] {
+                    let lp = bdir.join(f);
+                    if std::fs::read_link(&lp).ok().and_then(|p| p.to_str().map(String::from)).is_some_and(|s| s.contains("../../groups/")) {
+                        let _ = std::fs::remove_file(&lp);
+                        let _ = std::os::unix::fs::symlink(Path::new("..").join(&g).join(f), &lp);
+                    }
+                }
+            }
+            migrated.push((first_id, g));
+        }
+        if std::fs::read_dir(self.groups_dir()).is_ok_and(|mut r| r.next().is_none()) {
+            let _ = std::fs::remove_dir(self.groups_dir());
+        }
+        Ok(migrated)
     }
     pub fn bot_dir(&self, bot: &str) -> PathBuf {
         self.bots_dir().join(bot)
@@ -658,21 +851,40 @@ pub fn load_bot(home: &Home, bot_id: Option<&str>) -> Result<BotConfig, String> 
     let g = load_global(home)?;
     // [defaults] → [profiles.<extends>] → bot.toml の順に重ねる
     let mut merged = g.defaults.clone();
-    merged.remove("name");
+    for k in ["name", "replicas", "max_replicas", "workers", "max_workers"] {
+        merged.remove(k);
+    }
     if let Some(id) = bot_id {
         if !valid_bot_id(id) {
             return Err(format!("bad bot_id `{id}`: only [a-z0-9_-] allowed"));
         }
         let mut own: toml::Table = read_toml(&home.bot_dir(id).join("bot.toml"), true)?;
-        // ワーカーグループの bot.toml は全メンバーで共有するので、名前は bot_id にする（name は一意）
-        if own.remove("workers").is_some() {
+        let had_legacy_workers = own.remove("workers").is_some();
+        own.remove("max_workers");
+        own.remove("replicas");
+        own.remove("max_replicas");
+        if let Some((base, idx)) = home.replica_parent_of(id) {
+            // 2 号機以降のレプリカは 1 号機と bot.toml を共有するため、SQLite の UNIQUE(name) を満たす一意名にする
+            match own.get("name").and_then(|v| v.as_str()).map(str::trim) {
+                Some(n) if !n.is_empty() && n != base => {
+                    own.insert("name".into(), toml::Value::String(format!("{n} #{idx}")));
+                }
+                _ => {
+                    own.remove("name");
+                }
+            }
+        } else if had_legacy_workers && home.legacy_group_of(id).is_some() {
+            // 旧 groups/<g>/bot.toml メンバーは従来通り bot_id を名前にする
             own.remove("name");
-            own.remove("max_workers");
         }
         if let Some(p) = own.remove("extends") {
             let p = p.as_str().ok_or("bot.toml: extends must be a string")?;
             let profile = g.profiles.get(p).ok_or_else(|| format!("profile `{p}` not defined in config.toml"))?;
-            merge(&mut merged, profile.clone());
+            let mut prof = profile.clone();
+            for k in ["replicas", "max_replicas", "workers", "max_workers"] {
+                prof.remove(k);
+            }
+            merge(&mut merged, prof);
         }
         merge(&mut merged, own);
     }
@@ -991,6 +1203,60 @@ pub fn load_mcp(home: &Home, bot_id: &str) -> Result<McpJson, String> {
     }
 }
 
+fn rewrite_toml_int_key(path: &Path, target_key: &str, new_val: usize) -> std::io::Result<()> {
+    let Ok(src) = std::fs::read_to_string(path) else { return Ok(()) };
+    let mut changed = false;
+    let updated: Vec<String> = src
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with('#') {
+                if let Some((k, rest)) = trimmed.split_once('=') {
+                    if k.trim() == target_key {
+                        changed = true;
+                        let comment = rest.find('#').map(|idx| format!(" {}", &rest[idx..])).unwrap_or_default();
+                        return format!("{target_key} = {new_val}{comment}");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    if changed {
+        let mut out = updated.join("\n");
+        if src.ends_with('\n') {
+            out.push('\n');
+        }
+        std::fs::write(path, out)?;
+    }
+    Ok(())
+}
+
+fn rename_legacy_replica_keys(src: &str) -> String {
+    let updated: Vec<String> = src
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if !trimmed.starts_with('#') {
+                if let Some((k, rest)) = trimmed.split_once('=') {
+                    let key = k.trim();
+                    if key == "workers" {
+                        return format!("replicas ={rest}");
+                    } else if key == "max_workers" {
+                        return format!("max_replicas ={rest}");
+                    }
+                }
+            }
+            line.to_string()
+        })
+        .collect();
+    let mut out = updated.join("\n");
+    if src.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1251,6 +1517,49 @@ mod policy_tests {
         home.sync_groups().unwrap();
         assert!(home.list_bots().is_empty());
         assert!(home.groups().is_empty());
+        std::fs::remove_dir_all(&home.root).unwrap();
+    }
+
+    #[test]
+    fn k8s_replicas_scale_out_in_and_migrate_legacy_groups() {
+        let home = Home::new(std::env::temp_dir().join(format!("botness-k8s-replicas-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&home.root);
+        std::fs::create_dir_all(home.bot_dir("builder")).unwrap();
+        std::fs::write(home.config_toml(), "[providers.a]\nkind = \"openai_compat\"\n").unwrap();
+        std::fs::write(home.bot_dir("builder").join("bot.toml"), "name = \"Feature Builder\"\nmodel_provider = \"a\"\nreplicas = 1\nmax_replicas = 1\n").unwrap();
+        std::fs::write(home.bot_dir("builder").join("SOUL.md"), "ship clean code").unwrap();
+        home.sync_groups().unwrap();
+        assert_eq!(home.list_bots(), vec!["builder"]);
+        assert_eq!(home.ui_group_name("builder"), "");
+        assert_eq!(home.group_members("builder"), None);
+
+        // Scale out 1 -> 3 (like `kubectl scale --replicas=3`)
+        std::fs::write(home.bot_dir("builder").join("bot.toml"), "name = \"Feature Builder\"\nmodel_provider = \"a\"\nreplicas = 3\nmax_replicas = 4\n").unwrap();
+        home.sync_groups().unwrap();
+        assert_eq!(home.list_bots(), vec!["builder", "builder-2", "builder-3"]);
+        assert_eq!(home.ui_group_name("builder"), "builder");
+        assert_eq!(home.ui_group_name("builder-2"), "builder");
+        assert_eq!(load_bot(&home, Some("builder")).unwrap().name, "Feature Builder");
+        assert_eq!(load_bot(&home, Some("builder-2")).unwrap().name, "Feature Builder #2");
+        assert_eq!(load_bot(&home, Some("builder-3")).unwrap().name, "Feature Builder #3");
+        assert_eq!(home.scale_up_group("builder").unwrap().as_deref(), Some("builder-4"));
+        assert_eq!(home.scale_up_group("builder").unwrap(), None);
+
+        // Legacy groups/<g>/ auto-migration to bots/<g>/
+        let lg = home.groups_dir().join("arcade");
+        std::fs::create_dir_all(&lg).unwrap();
+        std::fs::write(lg.join("bot.toml"), "# keep comment\nworkers = 1\nmax_workers = 3\nmodel_provider = \"a\"\n").unwrap();
+        home.sync_groups().unwrap();
+        std::fs::create_dir_all(home.workspace("arcade-1")).unwrap();
+        std::fs::write(home.workspace("arcade-1").join("index.html"), "ok").unwrap();
+        let migrated = home.migrate_legacy_groups().unwrap();
+        assert_eq!(migrated, vec![("arcade-1".into(), "arcade".into())]);
+        assert!(!home.bot_dir("arcade-1").exists());
+        assert!(home.bot_dir("arcade").join("bot.toml").is_file());
+        assert_eq!(home.deployment_spec("arcade"), Some((1, 3)));
+        assert_eq!(home.ui_group_name("arcade"), "");
+        assert!(home.workspace("arcade").join("index.html").is_file());
+
         std::fs::remove_dir_all(&home.root).unwrap();
     }
 }

@@ -108,9 +108,9 @@ pub fn system_prompt(home: &Home, bot_id: &str, name: &str, condense: bool) -> S
     let dir = home.bot_dir(bot_id);
     let base = if condense { BASE.replacen("\nA reply without tool calls", &format!("\n{CONDENSE}A reply without tool calls"), 1) } else { BASE.to_string() };
     let mut s = format!("{base}\n\nYour bot_id is `{bot_id}` (name: {name}).");
-    if let Some((g, members)) = bot_id.rsplit_once('-').and_then(|(g, _)| Some((g, home.group_members(g)?))).filter(|(_, m)| m.iter().any(|m| m == bot_id)) {
+    if let Some((g, members)) = home.group_of(bot_id).and_then(|(g, _, _)| Some((g.clone(), home.group_members(&g)?))).filter(|(_, m)| m.len() > 1) {
         s.push_str(&format!(
-            "\nYou are one of the workers of the group `{g}` ({}). Tasks and mentions sent to `{g}` go to whichever worker is idle. SOUL.md, AGENTS.md, MEMORY.md and skills are shared with the other workers, and they may change MEMORY.md while you work: call read_memory right before update_memory and keep what they added.",
+            "\nYou are one of the replicas of `{g}` ({}). Tasks and mentions sent to `{g}` go to whichever replica is idle. SOUL.md, AGENTS.md, MEMORY.md and skills are shared across replicas, and another replica may change MEMORY.md while you work: call read_memory right before update_memory and keep what they added.",
             members.join(", ")
         ));
     }

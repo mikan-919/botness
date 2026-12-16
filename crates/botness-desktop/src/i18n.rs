@@ -827,6 +827,19 @@ const JA: &[(&str, &str)] = &[
     ("Gemini API", "Gemini API"),
     ("xAI (Grok) API", "xAI (Grok) API"),
     ("Local OpenAI-compatible", "ローカル OpenAI 互換"),
+    ("Replicas", "レプリカ数"),
+    ("Desired worker replicas (1 = single bot, 2+ = parallel replica pool)", "常駐させるレプリカ数（1 = 単体 Bot、2以上 = 並列レプリカ構成）"),
+    ("Max replicas", "最大レプリカ数"),
+    ("Autoscale upper limit when tasks queue up (empty = same as replicas)", "タスク滞留時に自動スケールする上限数（空欄ならレプリカ数と同じ）"),
+    ("Scale up (+1 replica)", "スケールアウト（レプリカ +1）"),
+    ("Scale down (-1 replica)", "スケールイン（レプリカ -1）"),
+    ("Scale to 1 replica", "1台に縮小（単体 Bot 化）"),
+    ("Autoscales replicas when tasks queue up", "タスクが溜まるとレプリカを自動スケールします"),
+    ("max {n}", "最大 {n}"),
+    (
+        "Delete {bot} and all {n} replicas? Their conversations, containers, settings, and workspaces move to ~/.botness/trash/.",
+        "{bot} と全 {n} レプリカを削除しますか？会話・コンテナを削除し、設定とワークスペースを ~/.botness/trash/ に移します。",
+    ),
 ];
 
 #[cfg(test)]

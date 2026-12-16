@@ -142,7 +142,8 @@ pub fn side_rows(bots: &[BotSummary], collapsed: &HashSet<String>) -> Vec<SideRo
         if !placed.insert(b.group.as_str()) {
             continue;
         }
-        let members: Vec<usize> = bots.iter().enumerate().filter(|(_, m)| m.group == b.group).map(|(i, _)| i).collect();
+        let mut members: Vec<usize> = bots.iter().enumerate().filter(|(_, m)| m.group == b.group).map(|(i, _)| i).collect();
+        members.sort_by(|&a, &b_ix| bots[a].replica_index.cmp(&bots[b_ix].replica_index).then_with(|| bots[a].bot_id.cmp(&bots[b_ix].bot_id)));
         rows.push(SideRow::Group { name: b.group.clone(), members: members.clone() });
         if !collapsed.contains(&b.group) {
             rows.extend(members.into_iter().map(|ix| SideRow::Bot { ix, nested: true }));
@@ -660,6 +661,9 @@ mod tests {
             provider_name: String::new(),
             harness: String::new(),
             group: String::new(),
+            replicas: 1,
+            max_replicas: 1,
+            replica_index: 1,
             context_window: 0,
         }
     }

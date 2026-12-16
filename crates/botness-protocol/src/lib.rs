@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -247,12 +247,25 @@ pub struct BotSummary {
     /// Bot を動かす仕組み（"builtin" か "acp:<agent>"）。ACP の Bot の model_id はエージェントのモデル（知らなければ空）
     #[serde(default)]
     pub harness: String,
-    /// 属しているワーカーグループの名前（groups/<名前>/）。グループに属していなければ空
+    /// 複数レプリカ展開中の親 Bot 名（1 台のみのときは空）
     #[serde(default)]
     pub group: String,
+    /// 希望レプリカ数（Kubernetes Deployment / StatefulSet の replicas 相当、既定 1）
+    #[serde(default = "default_one")]
+    pub replicas: u32,
+    /// 自動スケール上限レプリカ数（HPA の maxReplicas 相当、既定は replicas と同じ）
+    #[serde(default = "default_one")]
+    pub max_replicas: u32,
+    /// レプリカ番号（1 号機 = 本体 `<id>` は 1、追加レプリカ `<id>-2..` は 2..）
+    #[serde(default = "default_one")]
+    pub replica_index: u32,
     /// 文脈の窓の大きさ（トークン）。今どれだけ使っているかは、直近の Bot の返答の記録の input_tokens
     #[serde(default)]
     pub context_window: u64,
+}
+
+fn default_one() -> u32 {
+    1
 }
 
 impl BotSummary {
@@ -695,6 +708,19 @@ pub enum TuiToDaemon {
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         template: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replicas: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_replicas: Option<u32>,
+    },
+    /// Kubernetes の `kubectl scale` のように Bot の希望レプリカ数（および任意の自動スケール上限）を更新し、追加レプリカの起動または余剰レプリカの停止を行う
+    SetBotReplicas {
+        bot_id: String,
+        replicas: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_replicas: Option<u32>,
     },
     /// Bot の SOUL.md / MEMORY.md / AGENTS.md と定期ルーチン一覧を BotFiles で返す
     GetBotFiles {

@@ -112,7 +112,7 @@ impl BotnessApp {
         div().px_4().pt_5().pb_1p5().text_xs().text_color(c(pal::FAINT)).child(title)
     }
 
-    /// サイドバーの Bot の行を右クリックしたときのメニュー（Orca の作業場所の右クリック）。選ばなくても、その Bot を動かす・止める・並べるなどができる
+    /// サイドバーの Bot の行を右クリックしたときのメニュー（Orca の作業場所の右クリック）。選ばなくても、その Bot を動かす・止める・並べる・レプリカ数を変えるなどができる
     fn bot_menu(
         &self,
         b: &botness_protocol::BotSummary,
@@ -120,6 +120,8 @@ impl BotnessApp {
         is_split: bool,
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        let root_id = if !b.group.is_empty() { b.group.clone() } else { b.bot_id.clone() };
+        let cur_rep = b.replicas.max(1);
         let (weak, id, status) = (cx.entity().downgrade(), b.bot_id.clone(), b.status);
         move |menu, _, _| {
             let item = |label: &'static str, icon: Icon, f: fn(&mut BotnessApp, String, &mut Window, &mut Context<BotnessApp>)| {
@@ -131,6 +133,10 @@ impl BotnessApp {
                     });
                 })
             };
+            let (weak_up, root_up) = (weak.clone(), root_id.clone());
+            let (weak_dn, root_dn) = (weak.clone(), root_id.clone());
+            let (weak_one, root_one) = (weak.clone(), root_id.clone());
+            let (weak_del, root_del) = (weak.clone(), root_id.clone());
             menu.item(item(if is_split { t("Close pane") } else { t("Split right") }, Icon::from(Ico::Columns2), |this, id, window, cx| {
                 this.toggle_split_bot_axis(id, SplitAxis::Horizontal, window, cx)
             }))
@@ -164,18 +170,47 @@ impl BotnessApp {
             }))
             .when(unread, |m| m.item(item(t("Mark as read"), Icon::new(IconName::Check), |this, id, _, _| this.mark_bot_read(&id))))
             .separator()
+            .item(PopupMenuItem::new(t("Scale up (+1 replica)")).icon(Icon::new(IconName::Plus)).on_click(move |_, _, cx| {
+                let _ = weak_up.update(cx, |this, cx| {
+                    this.send(TuiToDaemon::SetBotReplicas { bot_id: root_up.clone(), replicas: (cur_rep + 1).min(32), max_replicas: None });
+                    cx.notify();
+                });
+            }))
+            .when(cur_rep > 1, |m| {
+                m.item(PopupMenuItem::new(t("Scale down (-1 replica)")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
+                    let _ = weak_dn.update(cx, |this, cx| {
+                        this.send(TuiToDaemon::SetBotReplicas { bot_id: root_dn.clone(), replicas: cur_rep.saturating_sub(1).max(1), max_replicas: None });
+                        cx.notify();
+                    });
+                }))
+            })
+            .when(cur_rep > 2, |m| {
+                m.item(PopupMenuItem::new(t("Scale to 1 replica")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
+                    let _ = weak_one.update(cx, |this, cx| {
+                        this.send(TuiToDaemon::SetBotReplicas { bot_id: root_one.clone(), replicas: 1, max_replicas: None });
+                        cx.notify();
+                    });
+                }))
+            })
+            .separator()
             .item(item(t("Copy the bot id"), Icon::new(IconName::Copy), |_, id, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(id))))
-            .item(item(t("Delete bot…"), Icon::from(Ico::Trash), |this, id, _, cx| {
-                this.open_app_settings(Some(0), cx);
-                this.confirm_delete = Some(id);
+            .item(PopupMenuItem::new(t("Delete bot…")).icon(Icon::from(Ico::Trash)).on_click(move |_, _, cx| {
+                let _ = weak_del.update(cx, |this, cx| {
+                    this.open_app_settings(Some(0), cx);
+                    this.confirm_delete = Some(root_del.clone());
+                    cx.notify();
+                });
             }))
         }
     }
 
-    /// ワーカーグループの見出しの行。左の矢印で開閉し、右にいちばん目を引く状態と判断待ちの数を出す
+    /// 複数レプリカを持つ Bot（Deployment）の見出しの行。左の矢印で開閉し、行の [−] ×N [+] で即スケールできる
     fn group_row(&self, rix: usize, name: String, members: &[usize], cx: &mut Context<Self>) -> AnyElement {
         let open = !self.collapsed_groups.contains(&name);
         let bots: Vec<&botness_protocol::BotSummary> = members.iter().filter_map(|i| self.model.bots.get(*i)).collect();
+        let root_bot = bots.iter().copied().find(|b| b.replica_index <= 1).or_else(|| bots.first().copied());
+        let display_name = root_bot.filter(|b| b.replica_index <= 1).map(|b| b.name.clone()).unwrap_or_else(|| name.clone());
+        let desired_rep = root_bot.map(|b| b.replicas.max(1)).unwrap_or(bots.len().max(1) as u32);
         let blocking: usize = bots.iter().map(|b| b.open_blocking_items).sum();
         // 見出しの状態は、いちばん目を引くもの（エラー > 判断待ち > 作業中）。休んでいるだけなら何も出さない
         let status =
@@ -186,19 +221,24 @@ impl BotnessApp {
         let key = format!("group-{name}");
         let toggle = name.clone();
         let grp_menu_name = name.clone();
+        let scale_dn_id = name.clone();
+        let scale_up_id = name.clone();
+        let mono = cx.theme().mono_font_family.clone();
         let weak = cx.entity().downgrade();
         let member_ids: Vec<String> = bots.iter().map(|b| b.bot_id.clone()).collect();
         let group_drag = DragBot {
             bots: member_ids.clone(),
-            label: name.clone(),
-            sublabel: Some(format!("{}", member_ids.len())),
+            label: display_name.clone(),
+            sublabel: Some(format!("×{}", member_ids.len())),
             color_id: name.clone(),
-            color: None,
-            icon: None,
+            color: root_bot.and_then(|b| b.color.clone()),
+            icon: root_bot.and_then(|b| b.icon.clone()),
             from_pane: None,
             tool: None,
         };
-        // T3 Code のフォルダの見出しと同じく、名前は中太の明るい字にしてメンバーの行と分ける
+        let active_count = bots.len() as u32;
+        let rep_label = if active_count != desired_rep { format!("×{active_count}→{desired_rep}") } else { format!("×{desired_rep}") };
+        // T3 Code のフォルダの見出しと同じく、名前は中太の明るい字にしてレプリカの行と分ける
         h_flex()
             .id(("group", rix))
             .mx_2()
@@ -206,6 +246,7 @@ impl BotnessApp {
             .px(px(ROW_PAD))
             .h(px(BOT_ROW))
             .gap(px(ROW_GAP))
+            .items_center()
             .rounded(px(8.))
             .cursor_pointer()
             .hover(|s| s.bg(c(pal::HOVER)))
@@ -218,7 +259,72 @@ impl BotnessApp {
                     .text_sm()
                     .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                     .text_color(if unread { c(pal::TEXT) } else { c(pal::TEXT).opacity(0.9) })
-                    .child(name),
+                    .child(display_name),
+            )
+            .child(
+                h_flex()
+                    .id(("group-scale-pill", rix))
+                    .occlude()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(1.))
+                    .px(px(2.))
+                    .py(px(1.))
+                    .rounded(px(5.))
+                    .bg(c(pal::SURFACE))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .child(
+                        div()
+                            .id(("group-scale-dn", rix))
+                            .w(px(15.))
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .text_xs()
+                            .text_color(if desired_rep > 1 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
+                            .when(desired_rep > 1, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                            .child("−")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if desired_rep > 1 {
+                                    this.send(TuiToDaemon::SetBotReplicas {
+                                        bot_id: scale_dn_id.clone(),
+                                        replicas: desired_rep.saturating_sub(1).max(1),
+                                        max_replicas: None,
+                                    });
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(div().px(px(3.)).font_family(mono).text_size(px(10.5)).text_color(c(pal::MUTED)).child(rep_label))
+                    .child(
+                        div()
+                            .id(("group-scale-up", rix))
+                            .w(px(15.))
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .text_xs()
+                            .text_color(if desired_rep < 32 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
+                            .when(desired_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                            .child("+")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if desired_rep < 32 {
+                                    this.send(TuiToDaemon::SetBotReplicas {
+                                        bot_id: scale_up_id.clone(),
+                                        replicas: (desired_rep + 1).min(32),
+                                        max_replicas: None,
+                                    });
+                                    cx.notify();
+                                }
+                            })),
+                    ),
             )
             .when(group_in_split, |d| {
                 d.child(
@@ -245,11 +351,49 @@ impl BotnessApp {
                 cx.notify();
             }))
             .context_menu(move |menu, _, _| {
+                let (weak_up, g_up) = (weak.clone(), grp_menu_name.clone());
+                let (weak_dn, g_dn) = (weak.clone(), grp_menu_name.clone());
+                let (weak_one, g_one) = (weak.clone(), grp_menu_name.clone());
+                let (weak_cfg, g_cfg) = (weak.clone(), grp_menu_name.clone());
                 let (weak_del, g_del) = (weak.clone(), grp_menu_name.clone());
-                menu.item(PopupMenuItem::new(t("Delete group…")).icon(Icon::from(Ico::Trash)).on_click(move |_, _, cx| {
+                menu.item(PopupMenuItem::new(t("Scale up (+1 replica)")).icon(Icon::new(IconName::Plus)).on_click(move |_, _, cx| {
+                    let _ = weak_up.update(cx, |this, cx| {
+                        this.send(TuiToDaemon::SetBotReplicas { bot_id: g_up.clone(), replicas: (desired_rep + 1).min(32), max_replicas: None });
+                        cx.notify();
+                    });
+                }))
+                .when(desired_rep > 1, |m| {
+                    m.item(PopupMenuItem::new(t("Scale down (-1 replica)")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
+                        let _ = weak_dn.update(cx, |this, cx| {
+                            this.send(TuiToDaemon::SetBotReplicas {
+                                bot_id: g_dn.clone(),
+                                replicas: desired_rep.saturating_sub(1).max(1),
+                                max_replicas: None,
+                            });
+                            cx.notify();
+                        });
+                    }))
+                })
+                .when(desired_rep > 2, |m| {
+                    m.item(PopupMenuItem::new(t("Scale to 1 replica")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
+                        let _ = weak_one.update(cx, |this, cx| {
+                            this.send(TuiToDaemon::SetBotReplicas { bot_id: g_one.clone(), replicas: 1, max_replicas: None });
+                            cx.notify();
+                        });
+                    }))
+                })
+                .item(PopupMenuItem::new(t("Edit settings")).icon(Icon::new(IconName::Settings)).on_click(move |_, window, cx| {
+                    let _ = weak_cfg.update(cx, |this, cx| {
+                        this.select_bot(g_cfg.clone(), window, cx);
+                        this.open_settings(g_cfg.clone(), window, cx);
+                        cx.notify();
+                    });
+                }))
+                .separator()
+                .item(PopupMenuItem::new(t("Delete bot…")).icon(Icon::from(Ico::Trash)).on_click(move |_, _, cx| {
                     let _ = weak_del.update(cx, |this, cx| {
                         this.open_app_settings(Some(0), cx);
-                        this.confirm_delete = Some(format!("group:{g_del}"));
+                        this.confirm_delete = Some(g_del.clone());
                         cx.notify();
                     });
                 }))
@@ -267,10 +411,7 @@ impl BotnessApp {
             let is_sel = selected.as_deref() == Some(id.as_str());
             let is_split = self.pane_of_bot(&id).is_some_and(|pid| pid != self.active_pane);
             let in_split_view = self.is_split() && (is_sel || self.is_bot_in_extra_pane(&id));
-            let label = match b.bot_id.strip_prefix(&format!("{}-", b.group)).filter(|_| nested) {
-                Some(n) => format!("#{n}"),
-                None => b.name.clone(),
-            };
+            let label = if nested { format!("#{}", b.replica_index.max(1)) } else { b.name.clone() };
             let unread = self.bot_unread(&b.bot_id);
             let name_color = if is_sel || unread || b.status == BotStatus::Running {
                 c(pal::TEXT)
@@ -347,6 +488,24 @@ impl BotnessApp {
                         .font_weight(if is_sel || unread || b.status == BotStatus::Running { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                         .child(label),
                 )
+                .when(!nested && b.max_replicas > 1, |d| {
+                    let max_r = b.max_replicas;
+                    d.child(
+                        div()
+                            .id(("bot-hpa-ind", ix))
+                            .flex_none()
+                            .px_1()
+                            .rounded(px(4.))
+                            .bg(c(pal::SURFACE))
+                            .font_family(mono.clone())
+                            .text_size(px(10.))
+                            .text_color(c(pal::FAINT))
+                            .child(format!("1..{max_r}"))
+                            .tooltip(|window, cx| {
+                                gpui_component::tooltip::Tooltip::new(t("Autoscales replicas when tasks queue up")).build(window, cx)
+                            }),
+                    )
+                })
                 .when(in_split_view, |d| {
                     d.child(
                         div()
@@ -984,21 +1143,40 @@ impl BotnessApp {
             .into_any_element()
     }
 
-    /// 全体の設定画面。Bot の一覧と削除、config.toml の編集
+    /// 全体の設定画面。Bot（Deployment）の一覧・レプリカ数スケール・削除、config.toml の編集
     pub(super) fn render_app_settings(&self, cx: &mut Context<Self>) -> AnyElement {
-        // Bot の行。押すとその Bot の設定を開く。削除は控えめに置き、押すと確かめる
-        let rows = self.model.bots.iter().enumerate().map(|(ix, b)| {
-            let id = b.bot_id.clone();
-            let open_id = id.clone();
-            let grp = b.group.clone();
-            let is_first_in_grp = !grp.is_empty() && self.model.bots[..ix].iter().all(|prev| prev.group != grp);
-            let grp_confirm_key = format!("group:{grp}");
-            let confirming_bot = self.confirm_delete.as_deref() == Some(id.as_str());
-            let confirming_grp = is_first_in_grp && self.confirm_delete.as_deref() == Some(grp_confirm_key.as_str());
-            let confirming = confirming_bot || confirming_grp;
+        let mono = cx.theme().mono_font_family.clone();
+        // 1 Bot (Deployment) = 1 行に統合。右側の [−] ×N [+] でレプリカ数を直接調整し、削除も一括で行える
+        let mut seen_deployments: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let root_bots: Vec<&botness_protocol::BotSummary> = self
+            .model
+            .bots
+            .iter()
+            .filter(|b| {
+                let key = if !b.group.is_empty() { b.group.clone() } else { b.bot_id.clone() };
+                seen_deployments.insert(key)
+            })
+            .collect();
+        let rows = root_bots.into_iter().enumerate().map(|(row_ix, b)| {
+            let root_id = if !b.group.is_empty() { b.group.clone() } else { b.bot_id.clone() };
+            let open_id = b.bot_id.clone();
+            let active_pods = self
+                .model
+                .bots
+                .iter()
+                .filter(|x| if !b.group.is_empty() { x.group == b.group } else { x.bot_id == b.bot_id })
+                .count();
+            let desired_rep = b.replicas.max(1);
+            let max_rep = b.max_replicas.max(desired_rep);
+            let confirming = self.confirm_delete.as_deref() == Some(root_id.as_str());
             let model = b.model_label();
+            let rep_label = if active_pods as u32 != desired_rep {
+                format!("×{active_pods}→{desired_rep}")
+            } else {
+                format!("×{desired_rep}")
+            };
             let row = h_flex()
-                .id(("settings-bot", ix))
+                .id(("settings-bot", row_ix))
                 .px_4()
                 .py_2p5()
                 .gap_3()
@@ -1016,9 +1194,19 @@ impl BotnessApp {
                                 .gap_2()
                                 .items_center()
                                 .child(div().text_sm().child(b.name.clone()))
-                                .when(b.name != b.bot_id, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{}", b.bot_id))))
-                                .when(!grp.is_empty(), |d| {
-                                    d.child(div().px_1p5().py_0p5().rounded(px(4.)).bg(c(pal::BG)).text_size(px(10.)).text_color(c(pal::MUTED)).child(grp.clone()))
+                                .when(b.name != root_id, |d| d.child(div().text_xs().text_color(c(pal::FAINT)).child(format!("@{root_id}"))))
+                                .when(max_rep > desired_rep, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(c(pal::BG))
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.))
+                                            .text_color(c(pal::MUTED))
+                                            .child(tf("max {n}", &[("n", &max_rep.to_string())])),
+                                    )
                                 }),
                         )
                         .child(
@@ -1028,7 +1216,9 @@ impl BotnessApp {
                                 .text_color(c(pal::FAINT))
                                 .child(div().min_w_0().truncate().child(model))
                                 .child("·")
-                                .when(!matches!(b.status, BotStatus::Idle | BotStatus::Stopped), |d| d.child(status_dot(("settings-dot", ix), b.status)))
+                                .when(!matches!(b.status, BotStatus::Idle | BotStatus::Stopped), |d| {
+                                    d.child(status_dot(("settings-dot", row_ix), b.status))
+                                })
                                 .child(div().flex_none().child(status_word(b.status))),
                         ),
                 )
@@ -1036,29 +1226,10 @@ impl BotnessApp {
                     this.select_bot(open_id.clone(), window, cx);
                     this.open_settings(open_id.clone(), window, cx);
                 }));
-            let row = if confirming_grp {
-                let g_del = grp.clone();
+            let row = if confirming {
+                let del = root_id.clone();
                 row.child(
-                    button(("delete-grp-confirm", ix), t("Delete group"), Kind::Primary).bg(c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| {
-                        let members: Vec<String> = this.model.bots.iter().filter(|x| x.group == g_del).map(|x| x.bot_id.clone()).collect();
-                        for m in members {
-                            this.send(TuiToDaemon::DeleteBot { bot_id: m });
-                        }
-                        this.model.set_status(tf("Deleting group {group}…", &[("group", &g_del)]));
-                        this.confirm_delete = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    })),
-                )
-                .child(button(("delete-grp-cancel", ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                    this.confirm_delete = None;
-                    cx.stop_propagation();
-                    cx.notify();
-                })))
-            } else if confirming_bot {
-                let del = id.clone();
-                row.child(
-                    button(("delete-confirm", ix), t("Delete"), Kind::Primary).bg(c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| {
+                    button(("delete-confirm", row_ix), t("Delete"), Kind::Primary).bg(c(pal::ROSE)).on_click(cx.listener(move |this, _, _, cx| {
                         this.send(TuiToDaemon::DeleteBot { bot_id: del.clone() });
                         this.model.set_status(tf("Deleting {del}…", &[("del", &del)]));
                         this.confirm_delete = None;
@@ -1066,35 +1237,83 @@ impl BotnessApp {
                         cx.notify();
                     })),
                 )
-                .child(button(("delete-cancel", ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                .child(button(("delete-cancel", row_ix), t("Cancel"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
                     this.confirm_delete = None;
                     cx.stop_propagation();
                     cx.notify();
                 })))
             } else {
-                let gk = grp_confirm_key.clone();
-                row.when(is_first_in_grp, |r| {
-                    r.child(
-                        div()
-                            .id(("delete-grp", ix))
-                            .px_2p5()
-                            .py_1()
-                            .rounded(px(6.))
-                            .text_xs()
-                            .cursor_pointer()
-                            .text_color(c(pal::FAINT))
-                            .hover(|s| s.bg(c(pal::DEL_BG)).text_color(c(pal::ROSE)))
-                            .child(t("Delete group"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_delete = Some(gk.clone());
-                                cx.stop_propagation();
-                                cx.notify();
-                            })),
-                    )
-                })
+                let dn_id = root_id.clone();
+                let up_id = root_id.clone();
+                let del_id = root_id.clone();
+                row.child(
+                    h_flex()
+                        .id(("settings-replicas", row_ix))
+                        .occlude()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .bg(c(pal::BG))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Replicas")).build(window, cx))
+                        .child(
+                            div()
+                                .id(("settings-rep-dn", row_ix))
+                                .w(px(20.))
+                                .h(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .text_xs()
+                                .text_color(if desired_rep > 1 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
+                                .when(desired_rep > 1, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                                .child("−")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if desired_rep > 1 {
+                                        this.send(TuiToDaemon::SetBotReplicas {
+                                            bot_id: dn_id.clone(),
+                                            replicas: desired_rep.saturating_sub(1).max(1),
+                                            max_replicas: None,
+                                        });
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(div().min_w(px(26.)).text_center().font_family(mono.clone()).text_xs().text_color(c(pal::TEXT)).child(rep_label))
+                        .child(
+                            div()
+                                .id(("settings-rep-up", row_ix))
+                                .w(px(20.))
+                                .h(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .text_xs()
+                                .text_color(if desired_rep < 32 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
+                                .when(desired_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                                .child("+")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if desired_rep < 32 {
+                                        this.send(TuiToDaemon::SetBotReplicas {
+                                            bot_id: up_id.clone(),
+                                            replicas: (desired_rep + 1).min(32),
+                                            max_replicas: None,
+                                        });
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
                 .child(
                     div()
-                        .id(("delete", ix))
+                        .id(("delete", row_ix))
                         .px_3()
                         .py_1()
                         .rounded(px(6.))
@@ -1104,25 +1323,26 @@ impl BotnessApp {
                         .hover(|s| s.bg(c(pal::DEL_BG)).text_color(c(pal::ROSE)))
                         .child(t("Delete"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.confirm_delete = Some(id.clone());
+                            this.confirm_delete = Some(del_id.clone());
                             cx.stop_propagation();
                             cx.notify();
                         })),
                 )
             };
+            let total_pods = active_pods.max(desired_rep as usize);
             v_flex()
-                .when(ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
+                .when(row_ix > 0, |d| d.border_t_1().border_color(c(pal::LINE)))
                 .child(row)
                 .when(confirming, |d| {
-                    let warn_txt = if confirming_grp {
+                    let warn_txt = if total_pods > 1 {
                         tf(
-                            "Delete all bots in group {group}? Their conversations, containers, and group config move to ~/.botness/trash/.",
-                            &[("group", &grp)],
+                            "Delete {bot} and all {n} replicas? Their conversations, containers, settings, and workspaces move to ~/.botness/trash/.",
+                            &[("bot", &root_id), ("n", &total_pods.to_string())],
                         )
                     } else {
                         tf(
                             "Delete {bot}? Its conversation, memory and container are removed, and unfinished shared tasks for it are dropped. Its settings and workspace are moved to ~/.botness/trash/.",
-                            &[("bot", &b.bot_id)],
+                            &[("bot", &root_id)],
                         )
                     };
                     d.child(div().px_4().pb_3().pl(px(50.)).text_xs().text_color(c(pal::ROSE)).child(warn_txt))

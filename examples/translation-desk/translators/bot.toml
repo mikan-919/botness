@@ -1,5 +1,5 @@
-# ワーカーグループ translators: 最小 1 台、章のタスクがたまれば 3 台まで自動で増える（増えた分は 10 分暇なら休止）
-workers = 1
-max_workers = 3
+# translators: 通常 1 台（replicas = 1）、章のタスクがたまれば max_replicas = 3 台まで自動でスケールアウト（増えた分は 10 分暇なら休止）
+replicas = 1
+max_replicas = 3
 permission_mode = "auto"
 max_steps_per_wake = 120

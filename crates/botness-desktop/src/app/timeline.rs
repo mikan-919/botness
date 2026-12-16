@@ -1199,7 +1199,7 @@ impl BotnessApp {
         self.adding_bot = false;
         self.new_bot_input.update(cx, |s, cx| s.set_value("", window, cx));
         if !id.is_empty() {
-            self.send(TuiToDaemon::CreateBot { bot_id: id.clone(), name: None, template: None });
+            self.send(TuiToDaemon::CreateBot { bot_id: id.clone(), name: None, template: None, provider: None, replicas: None, max_replicas: None });
             self.creating = Some(id);
         }
         cx.notify();

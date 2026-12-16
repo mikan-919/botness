@@ -219,7 +219,20 @@ async fn run() -> Result<()> {
         }
     }
 
-    // ワーカーグループのメンバーを bots/ に展開してから、既存 Bot を取り込んで再開する
+    // 旧 groups/<g>/ を統合 Deployment bots/<g>/（replicas / max_replicas）へ自動移行してから展開・再開する
+    match home.migrate_legacy_groups() {
+        Ok(migrated) => {
+            for (old_first, base) in migrated {
+                let _ = runner::remove_container(&home.container_name(&old_first)).await;
+                if let Err(e) = d.store.tx(|db| db.rename_bot_id(&old_first, &base)) {
+                    eprintln!("botnessd: migrate {old_first} -> {base}: {e:#}");
+                } else {
+                    eprintln!("botnessd: migrated legacy group `{base}` ({old_first} -> {base})");
+                }
+            }
+        }
+        Err(e) => eprintln!("botnessd: migrate groups: {e}"),
+    }
     if let Err(e) = home.sync_groups() {
         eprintln!("botnessd: groups: {e}");
     }
@@ -316,7 +329,10 @@ fn summary(home: &Home, store: &Store, id: &str) -> Option<BotSummary> {
                 permission_mode: look.as_ref().map(|c| c.permission_mode.clone()).unwrap_or_else(|| "ask".into()),
                 provider_name: look.as_ref().map(|c| c.provider_name.clone()).unwrap_or_default(),
                 harness: look.as_ref().map(|c| c.harness.clone()).unwrap_or_default(),
-                group: home.group_of(id).map(|(g, _, _)| g).unwrap_or_default(),
+                group: home.ui_group_name(id),
+                replicas: home.deployment_of(id).map_or(1, |(_, _, min, _)| min as u32),
+                max_replicas: home.deployment_of(id).map_or(1, |(_, _, _, max)| max as u32),
+                replica_index: home.deployment_of(id).map_or(1, |(_, idx, _, _)| idx as u32),
                 context_window: b.context_window,
             }))
         })
@@ -348,9 +364,10 @@ impl Daemon {
     }
 
     fn snapshot(&self) -> DaemonToTui {
+        let active_on_disk: std::collections::HashSet<String> = self.home.list_bots().into_iter().collect();
         let ids = self.store.with(|db| db.bot_ids()).unwrap_or_default();
         DaemonToTui::Snapshot {
-            bots: ids.iter().filter_map(|id| summary(&self.home, &self.store, id)).collect(),
+            bots: ids.iter().filter(|id| active_on_disk.contains(*id)).filter_map(|id| summary(&self.home, &self.store, id)).collect(),
             open_items: self.store.with(|db| db.open_items(None)).unwrap_or_default().iter().map(|i| i.summary()).collect(),
             shared_tasks: self.store.with(|db| db.shared_tasks(None)).unwrap_or_default().iter().map(|t| t.summary()).collect(),
         }
@@ -933,16 +950,17 @@ impl Daemon {
     /// 縮小は休止（hibernator）で行う。休止中のメンバーは空き扱いなので、増やす前にそちらが起こされる。
     /// ponytail: 待ちタスク数に関係なく 1 分に 1 台ずつ。急に大量に積まれる使い方なら、待ち数に応じてまとめて増やす
     fn autoscale(self: &Arc<Self>) -> Result<()> {
-        // 新しく置いたグループや増やした workers を、daemon を起動し直さずに取り込む
+        // 新しく置いた Bot / レプリカ設定を、daemon を起動し直さずに取り込む
         self.home.sync_groups()?;
         for m in self.home.groups().iter().flat_map(|g| self.home.group_members(g).unwrap_or_default()) {
             // 登録中のものは飛ばす（ディスパッチャは出来事のたびにも起きるので、登録が終わる前に次の見回りが来る）
             if self.slot(&m).is_none() && self.registering.lock().unwrap().insert(m.clone()) {
-                eprintln!("botnessd: registering group member {m}");
+                eprintln!("botnessd: registering replica {m}");
                 let d = self.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = d.register(&m, true).await {
-                        d.error(&format!("start {m}"), &e);
+                    match d.register(&m, true).await {
+                        Ok(()) => d.emit(d.snapshot()),
+                        Err(e) => d.error(&format!("start {m}"), &e),
                     }
                     d.registering.lock().unwrap().remove(&m);
                 });
@@ -951,6 +969,21 @@ impl Daemon {
         let tasks = self.store.with(|db| db.shared_tasks(None))?;
         let done = |id: &str| tasks.iter().any(|t| t.task_id == id && t.status == "done");
         for g in self.home.groups() {
+            // 希望レプリカ数より多く起動していて、実行中ターンや待ちタスクが無くなった余剰レプリカは自動で Graceful Drain する
+            if let Some((min_rep, _)) = self.home.deployment_spec(&g) {
+                let has_work = tasks.iter().any(|t| t.target_bot == g && matches!(t.status.as_str(), "open" | "claimed"));
+                let extra = self.home.existing_deployment_replica_indices(&g);
+                if !has_work && extra.iter().any(|&i| i > min_rep) {
+                    let d = self.clone();
+                    let g_cl = g.clone();
+                    tokio::spawn(async move {
+                        if d.reconcile_deployment(&g_cl).await.is_ok() {
+                            d.emit(d.snapshot());
+                        }
+                    });
+                }
+            }
+
             let ready = tasks.iter().any(|t| t.target_bot == g && t.status == "open" && t.depends_on.iter().all(|d| done(d)));
             let members = self.home.group_members(&g).unwrap_or_default();
             if !ready || members.iter().any(|m| self.is_idle(m)) {
@@ -961,7 +994,7 @@ impl Daemon {
             }
             let Some(id) = self.home.scale_up_group(&g)? else { continue };
             self.scaled_at.lock().unwrap().insert(g.clone(), std::time::Instant::now());
-            eprintln!("botnessd: scaling group {g} up: {id}");
+            eprintln!("botnessd: scaling {g} up: {id}");
             let d = self.clone();
             tokio::spawn(async move {
                 match d.register(&id, true).await {
@@ -969,6 +1002,46 @@ impl Daemon {
                     Err(e) => d.error(&format!("start {id}"), &e),
                 }
             });
+        }
+        Ok(())
+    }
+
+    /// Kubernetes Deployment / StatefulSet の Reconcile ループ相当:
+    /// `bots/<base>/bot.toml` の `replicas` に合わせて不足レプリカを起動し、アイドル状態の余剰レプリカを末尾から停止（ワークスペースと履歴は温存）する
+    async fn reconcile_deployment(self: &Arc<Self>, base: &str) -> Result<()> {
+        let Some((min_rep, _max_rep)) = self.home.deployment_spec(base) else {
+            return Ok(());
+        };
+        self.home.sync_groups()?;
+        for m in self.home.deployment_members(base).unwrap_or_default() {
+            if self.slot(&m).is_none() && self.registering.lock().unwrap().insert(m.clone()) {
+                let res = self.register(&m, true).await;
+                self.registering.lock().unwrap().remove(&m);
+                res?;
+            }
+        }
+        let tasks = self.store.with(|db| db.shared_tasks(None)).unwrap_or_default();
+        let has_open_work = tasks.iter().any(|t| t.target_bot == base && matches!(t.status.as_str(), "open" | "claimed"));
+        if !has_open_work {
+            let mut extra = self.home.existing_deployment_replica_indices(base);
+            extra.sort_unstable_by(|a, b| b.cmp(a));
+            for idx in extra.into_iter().filter(|&i| i > min_rep) {
+                let rep_id = format!("{base}-{idx}");
+                let busy = self.slot(&rep_id).is_some_and(|s| s.worker.lock().unwrap().running)
+                    || self.store.with(|db| Ok(!db.pending(&rep_id)?.is_empty() || db.open_blocking(&rep_id)? > 0)).unwrap_or(false);
+                if busy || !self.registering.lock().unwrap().insert(rep_id.clone()) {
+                    continue;
+                }
+                let removed = self.slots.lock().unwrap().remove(&rep_id);
+                if let Some(slot) = removed {
+                    let _ = self.stop(&slot).await;
+                }
+                if self.home.replica_parent_of(&rep_id).is_some() {
+                    let _ = std::fs::remove_dir_all(self.home.bot_dir(&rep_id));
+                }
+                self.registering.lock().unwrap().remove(&rep_id);
+                eprintln!("botnessd: scaled in replica {rep_id} (workspace & history preserved)");
+            }
         }
         Ok(())
     }
@@ -1314,9 +1387,6 @@ impl Daemon {
             if let TuiToDaemon::Subscribe { bot_id } = &msg {
                 // ゲストには、その Bot のことだけを見せる（ほかの Bot、判断待ち、共有タスク、ターミナルは出さない）
                 let bot_id = if guest.is_some() { guest.clone() } else { bot_id.clone() };
-                if guest.is_none() {
-                    let _ = tx.send(DaemonToTui::TermSessions { terms: self.terms.summaries() });
-                }
                 let snap = match (&guest, self.snapshot()) {
                     (Some(g), DaemonToTui::Snapshot { bots, .. }) => {
                         DaemonToTui::Snapshot { bots: bots.into_iter().filter(|b| &b.bot_id == g).collect(), open_items: vec![], shared_tasks: vec![] }
@@ -1324,6 +1394,9 @@ impl Daemon {
                     (_, s) => s,
                 };
                 let _ = tx.send(snap);
+                if guest.is_none() {
+                    let _ = tx.send(DaemonToTui::TermSessions { terms: self.terms.summaries() });
+                }
                 let _ = tx.send(DaemonToTui::DaemonInfo {
                     host_name: host_name(),
                     version: env!("CARGO_PKG_VERSION").into(),
@@ -1453,6 +1526,8 @@ impl Daemon {
                     let _ = self.reload(&bot_id).await;
                     return Err(e.context("settings were not saved"));
                 }
+                let base = self.home.deployment_of(&bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.clone());
+                let _ = self.reconcile_deployment(&base).await;
                 self.emit(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
             }
@@ -1915,32 +1990,57 @@ impl Daemon {
                 let _ = tx.send(DaemonToTui::Attached { bot_id, request_id, path: format!("{}/{file}", attach::UPLOAD_DIR) });
             }
             TuiToDaemon::DeleteBot { bot_id } => {
-                let group_name = self.home.group_of(&bot_id).map(|(g, _, _)| g);
-                // 停止中に autoscale が同名のグループメンバーを再生成しないよう、削除完了まで registering でロックする
-                self.registering.lock().unwrap().insert(bot_id.clone());
-                let res: Result<()> = async {
-                    let slot = self.slots.lock().unwrap().remove(&bot_id).with_context(|| format!("unknown bot `{bot_id}`"))?;
-                    self.terms.close_for_bot(&bot_id);
-                    self.provider_probes.lock().unwrap().remove(&bot_id);
-                    self.stop(&slot).await?;
-                    // 止めた wake が DB に書き終えるまで待ってから消す
-                    for _ in 0..300 {
-                        if !slot.worker.lock().unwrap().running {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                // 親 Deployment `<base>` 自身の削除なら、稼働中および温存中の全レプリカ `<base>-2..` も一括で trash へ退避する
+                let is_deployment_root = self.home.deployment_spec(&bot_id).is_some();
+                let mut targets = vec![bot_id.clone()];
+                if is_deployment_root {
+                    for idx in self.home.existing_deployment_replica_indices(&bot_id) {
+                        targets.push(format!("{bot_id}-{idx}"));
                     }
-                    let _ = runner::remove_container(&self.home.container_name(&bot_id)).await;
-                    self.store.tx(|db| db.delete_bot(&bot_id))?;
-                    // 設定とワークスペースは消さずに trash/ へ（戻したければ移し直して ReloadBot）
+                    let prefix = format!("{bot_id}-");
+                    for db_id in self.store.with(|db| db.bot_ids()).unwrap_or_default() {
+                        if !targets.contains(&db_id)
+                            && db_id.strip_prefix(&prefix).and_then(|s| s.parse::<usize>().ok()).is_some_and(|i| i >= 2)
+                            && !std::fs::symlink_metadata(self.home.bot_dir(&db_id).join("bot.toml")).is_ok_and(|m| m.file_type().is_file())
+                        {
+                            targets.push(db_id);
+                        }
+                    }
+                }
+                let group_name = (!is_deployment_root).then(|| self.home.group_of(&bot_id).map(|(g, _, _)| g)).flatten();
+                for t in &targets {
+                    self.registering.lock().unwrap().insert(t.clone());
+                }
+                let res: Result<()> = async {
+                    anyhow::ensure!(self.slot(&bot_id).is_some() || self.home.bot_dir(&bot_id).exists(), "unknown bot `{bot_id}`");
                     let trash = self.home.root.join("trash").join(format!("{bot_id}-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
                     std::fs::create_dir_all(&trash)?;
-                    for (src, name) in [(self.home.bot_dir(&bot_id), "bot"), (self.home.workspace(&bot_id), "workspace"), (self.home.run_dir(&bot_id), "run")] {
-                        if src.exists() {
-                            std::fs::rename(&src, trash.join(name)).with_context(|| format!("move {} to trash", src.display()))?;
+                    for t in &targets {
+                        let removed = self.slots.lock().unwrap().remove(t);
+                        if let Some(slot) = removed {
+                            self.terms.close_for_bot(t);
+                            self.provider_probes.lock().unwrap().remove(t);
+                            self.stop(&slot).await?;
+                            for _ in 0..300 {
+                                if !slot.worker.lock().unwrap().running {
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        }
+                        let _ = runner::remove_container(&self.home.container_name(t)).await;
+                        self.store.tx(|db| db.delete_bot(t))?;
+                        let sub = if t == &bot_id { trash.clone() } else { trash.join(format!("replica-{t}")) };
+                        std::fs::create_dir_all(&sub)?;
+                        for (src, name) in [(self.home.bot_dir(t), "bot"), (self.home.workspace(t), "workspace"), (self.home.run_dir(t), "run")] {
+                            if src.exists() {
+                                std::fs::rename(&src, sub.join(name)).with_context(|| format!("move {} to trash", src.display()))?;
+                            }
                         }
                     }
-                    if let Some(g) = &group_name {
+                    if is_deployment_root {
+                        self.scaled_at.lock().unwrap().remove(&bot_id);
+                    } else if let Some(g) = &group_name {
                         if self.home.on_group_member_deleted(g, &trash)? {
                             self.scaled_at.lock().unwrap().remove(g);
                             eprintln!("botnessd: group {g} deleted (moved to {}/group)", trash.display());
@@ -1950,18 +2050,62 @@ impl Daemon {
                     Ok(())
                 }
                 .await;
-                self.registering.lock().unwrap().remove(&bot_id);
+                for t in &targets {
+                    self.registering.lock().unwrap().remove(t);
+                }
                 res?;
                 let snap = self.snapshot();
                 self.emit(snap.clone());
                 let _ = tx.send(snap);
             }
-            TuiToDaemon::CreateBot { bot_id, name, template } => {
+            TuiToDaemon::CreateBot { bot_id, name, template, provider, replicas, max_replicas } => {
                 let display = name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&bot_id);
-                let toml = self.create_bot(&bot_id, display, template.as_deref(), false).await?;
+                let toml = self
+                    .create_bot(&bot_id, display, template.as_deref(), provider.as_deref(), replicas.unwrap_or(1), max_replicas, false)
+                    .await?;
                 // 要求元には Bot 一覧を BotConfig より先に届ける（broadcast 経由だと順序が保証されない）
                 let _ = tx.send(self.snapshot());
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id, toml });
+            }
+            TuiToDaemon::SetBotReplicas { bot_id, replicas, max_replicas } => {
+                let base = self.home.deployment_of(&bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.clone());
+                anyhow::ensure!(self.home.deployment_spec(&base).is_some(), "unknown bot `{base}`");
+                let (cur_rep, cur_max) = self.home.deployment_spec(&base).map_or((1, 1), |(mn, mx)| (mn as u32, mx as u32));
+                let new_rep = replicas.clamp(1, 32);
+                let new_max = match max_replicas {
+                    Some(mx) => mx,
+                    None if cur_max > cur_rep => cur_max.max(new_rep),
+                    None => new_rep,
+                }
+                .clamp(new_rep, 32);
+                let path = self.home.bot_dir(&base).join("bot.toml");
+                let old = std::fs::read_to_string(&path)?;
+                let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
+                doc.remove("workers");
+                doc.remove("max_workers");
+                if new_rep == 1 && new_max == 1 {
+                    doc.remove("replicas");
+                    doc.remove("max_replicas");
+                } else {
+                    doc["replicas"] = toml_edit::value(new_rep as i64);
+                    if new_max > new_rep {
+                        doc["max_replicas"] = toml_edit::value(new_max as i64);
+                    } else {
+                        doc.remove("max_replicas");
+                    }
+                }
+                let toml = doc.to_string();
+                std::fs::write(&path, &toml)?;
+                if let Err(e) = self.reload_with_group(&base).await {
+                    std::fs::write(&path, &old)?;
+                    let _ = self.reload(&base).await;
+                    return Err(e.context("replica update rejected"));
+                }
+                self.reconcile_deployment(&base).await?;
+                let snap = self.snapshot();
+                self.emit(snap.clone());
+                let _ = tx.send(snap);
+                let _ = tx.send(DaemonToTui::BotConfig { bot_id: base, toml });
             }
             TuiToDaemon::GetBotFiles { bot_id } => {
                 known(&bot_id)?;
@@ -2093,7 +2237,7 @@ impl Daemon {
                     self.reload(&id).await?;
                 }
                 let name = name.trim();
-                self.create_bot(&bot_id, if name.is_empty() { &bot_id } else { name }, None, true).await?;
+                self.create_bot(&bot_id, if name.is_empty() { &bot_id } else { name }, None, None, 1, None, true).await?;
                 let _ = tx.send(self.snapshot());
             }
             TuiToDaemon::SetBotModel { bot_id, harness, provider, model_id } => {
@@ -2540,20 +2684,51 @@ impl Daemon {
         Ok(())
     }
 
-    /// bots/<bot_id>/bot.toml（および任意の役割テンプレートの SOUL.md / routines）を作って登録し、その中身を返す
-    async fn create_bot(self: &Arc<Self>, bot_id: &str, name: &str, template: Option<&str>, autostart: bool) -> Result<String> {
+    /// bots/<bot_id>/bot.toml（および任意の役割テンプレート・プロバイダー・初期レプリカ数）を作って登録し、その中身を返す
+    #[allow(clippy::too_many_arguments)]
+    async fn create_bot(
+        self: &Arc<Self>,
+        bot_id: &str,
+        name: &str,
+        template: Option<&str>,
+        provider: Option<&str>,
+        replicas: u32,
+        max_replicas: Option<u32>,
+        autostart: bool,
+    ) -> Result<String> {
         anyhow::ensure!(config::valid_bot_id(bot_id), "bad bot id `{bot_id}`: use only a-z, 0-9, _ and -");
         let dir = self.home.bot_dir(bot_id);
         anyhow::ensure!(!dir.exists(), "bot `{bot_id}` already exists");
         std::fs::create_dir_all(&dir)?;
         let mut doc = toml_edit::DocumentMut::new();
         doc["name"] = toml_edit::value(name);
+        if let Some(p_id) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+            let global = config::load_global(&self.home).unwrap_or_default();
+            let is_acp = providers::find_builtin_acp(p_id).is_some() || global.providers.get(p_id).is_some_and(|p| p.kind == "acp");
+            if is_acp {
+                doc["harness"] = toml_edit::value(format!("acp:{p_id}"));
+            } else if global.providers.contains_key(p_id) {
+                doc["harness"] = toml_edit::value("builtin");
+                doc["model_provider"] = toml_edit::value(p_id);
+            }
+        }
+        let rep = replicas.clamp(1, 32);
+        let max_rep = max_replicas.unwrap_or(rep).clamp(rep, 32);
+        if rep > 1 || max_rep > 1 {
+            doc["replicas"] = toml_edit::value(rep as i64);
+            if max_rep > rep {
+                doc["max_replicas"] = toml_edit::value(max_rep as i64);
+            }
+        }
         apply_bot_template(&dir, &mut doc, template.unwrap_or("blank"))?;
         let toml = doc.to_string();
         std::fs::write(dir.join("bot.toml"), &toml)?;
         if let Err(e) = self.register(bot_id, autostart).await {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
+        }
+        if rep > 1 || max_rep > 1 {
+            let _ = self.reconcile_deployment(bot_id).await;
         }
         self.emit(self.snapshot());
         Ok(toml)
