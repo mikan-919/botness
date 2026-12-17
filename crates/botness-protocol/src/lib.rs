@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -973,6 +973,20 @@ pub enum TuiToDaemon {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         probe_bot_id: Option<String>,
     },
+    /// 設定済みの MCP サーバー一覧（全体 `~/.botness/mcp.json` および Bot 個別 `bots/<id>/mcp.json`）とプリセットを返す
+    ListMcpServers {
+        #[serde(default)]
+        probe: bool,
+    },
+    /// MCP サーバーを `~/.botness/mcp.json`（`scope = "global"`）または `bots/<scope>/mcp.json` に保存し、対象 Bot を再読込する
+    UpsertMcpServer {
+        spec: Box<McpServerUpsert>,
+    },
+    /// MCP サーバーを削除し、対象 Bot を再読込する
+    DeleteMcpServer {
+        scope: String,
+        name: String,
+    },
     /// Bot の実行権限モード（"ask" | "auto" | "plan"）を切り替える（[policy] の範囲内）
     SetPermissionMode {
         bot_id: String,
@@ -1256,6 +1270,92 @@ pub enum DaemonToTui {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         probed_bot_id: Option<String>,
     },
+    /// ListMcpServers / UpsertMcpServer / DeleteMcpServer の結果
+    McpServers {
+        servers: Vec<McpServerSummary>,
+        presets: Vec<McpPresetSummary>,
+    },
+}
+
+/// 設定済みの MCP サーバー 1 件の設定と稼働状態
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerSummary {
+    /// `"global"`（`~/.botness/mcp.json`）または Bot ID（`bots/<id>/mcp.json`）
+    pub scope: String,
+    pub name: String,
+    /// `"stdio"` または `"streamable_http"`
+    pub transport: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub alive: bool,
+    #[serde(default)]
+    pub tool_count: usize,
+    #[serde(default)]
+    pub tool_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// ワンクリック追加用の MCP サーバープリセット（ホスト上に検出されたバイナリは `detected = true`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpPresetSummary {
+    pub id: String,
+    pub label: String,
+    pub hint: String,
+    pub transport: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    #[serde(default)]
+    pub secret_env: String,
+    #[serde(default)]
+    pub detected: bool,
+}
+
+/// GUI から MCP サーバーを作成・更新するときの入力
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerUpsert {
+    /// `"global"` または Bot ID
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_name: Option<String>,
+    pub name: String,
+    pub transport: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// `~/.botness/.env`（0600）へ保存するシークレット変数名と値（任意）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_env_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_value: Option<String>,
 }
 
 /// daemon 上で保持されている永続ターミナルセッションの概要とスクロールバック復元データ

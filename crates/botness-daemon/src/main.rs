@@ -1,6 +1,7 @@
 //! botnessd: Bot 管理、Docker 制御、ホスト側 MCP、DeLM 基板、TUI IPC（仕様 2・7・8・9 章）。
 
 mod attach;
+mod mcp_admin;
 mod ports;
 mod providers;
 mod push;
@@ -625,13 +626,52 @@ impl Daemon {
             let mut rt = self.build_rt(cfg, old.runner.clone()).await?;
             *rt.shared_task.lock().unwrap() = task;
             *rt.task_summary.lock().unwrap() = old.task_summary.lock().unwrap().clone();
-            // ACP エージェントとの会話は引き継ぐ（モデルや設定を変えても途切れない）。作業中で手放せなければ、次の wake で新しく始まる
-            if let Ok(mut c) = old.acp.try_lock() {
-                *rt.acp.get_mut() = c.take();
+            // ACP エージェントとの会話は引き継ぐ（MCP ツール一覧が変わった場合は次ターンで新セッションにしてツールを再認識させる）
+            let same_mcp = old.mcp.tool_defs().iter().map(|d| &d.name).eq(rt.mcp.tool_defs().iter().map(|d| &d.name));
+            if same_mcp {
+                if let Ok(mut c) = old.acp.try_lock() {
+                    *rt.acp.get_mut() = c.take();
+                }
             }
             *guard = Some(Arc::new(rt));
         }
         Ok(())
+    }
+
+    async fn collect_mcp_servers(&self, probe: bool) -> DaemonToTui {
+        let slot_list: Vec<(String, Arc<Slot>)> = self.slots.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut by_scope = std::collections::HashMap::new();
+        let mut global_obs = std::collections::HashMap::new();
+        for (bot_id, slot) in slot_list {
+            let Some(rt) = slot.rt.lock().await.clone() else { continue };
+            let base = self.home.deployment_of(&bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.clone());
+            let healths = rt.mcp.health().await;
+            for h in healths {
+                let alive = h.status != "dead";
+                let tool_names = rt.mcp.tool_names_for(&h.name);
+                let error = (!alive && !h.stderr_tail.is_empty()).then(|| h.stderr_tail.clone());
+                by_scope.insert((base.clone(), h.name.clone()), mcp_admin::LiveMcpObservation { alive, tool_names: tool_names.clone(), error: error.clone() });
+                global_obs.entry(h.name).or_insert(mcp_admin::LiveMcpObservation { alive, tool_names, error });
+            }
+            for err in &rt.mcp.errors {
+                if let Some((srv, _)) = err.split_once(':') {
+                    let s_name = srv.trim().strip_prefix("mcp server `").and_then(|r| r.strip_suffix('`')).unwrap_or(srv.trim()).to_string();
+                    by_scope.entry((base.clone(), s_name.clone())).or_insert_with(|| mcp_admin::LiveMcpObservation {
+                        alive: false,
+                        tool_names: vec![],
+                        error: Some(err.clone()),
+                    });
+                    global_obs.entry(s_name).or_insert_with(|| mcp_admin::LiveMcpObservation {
+                        alive: false,
+                        tool_names: vec![],
+                        error: Some(err.clone()),
+                    });
+                }
+            }
+        }
+        let servers = mcp_admin::collect_servers(&self.home, &by_scope, &global_obs, probe).await;
+        let presets = mcp_admin::detect_presets();
+        DaemonToTui::McpServers { servers, presets }
     }
 
     /// bots/<id>/routines/*.md を schedules に同期する。cron 式が変わらないものは次の実行時刻を引き継ぐ。
@@ -1478,6 +1518,7 @@ impl Daemon {
                     let (me_p, tx_p) = (self.clone(), tx.clone());
                     tokio::spawn(async move {
                         let _ = tx_p.send(me_p.collect_providers(None, false).await);
+                        let _ = tx_p.send(me_p.collect_mcp_servers(false).await);
                     });
                 }
                 if let Some(f) = forward.take() {
@@ -2493,6 +2534,30 @@ impl Daemon {
                 let _ = tx.send(DaemonToTui::GlobalConfig { toml: new_toml });
                 self.api_model_cache.lock().unwrap().remove(id.trim());
                 let ev = self.collect_providers(probe_bot_id, false).await;
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
+            }
+            TuiToDaemon::ListMcpServers { probe } => {
+                let (me, tx) = (self.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(me.collect_mcp_servers(probe).await);
+                });
+            }
+            TuiToDaemon::UpsertMcpServer { spec } => {
+                let affected = mcp_admin::upsert(&self.home, &spec)?;
+                for bid in affected {
+                    let _ = self.reload(&bid).await;
+                }
+                let ev = self.collect_mcp_servers(spec.enabled).await;
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
+            }
+            TuiToDaemon::DeleteMcpServer { scope, name } => {
+                let affected = mcp_admin::delete(&self.home, &scope, &name)?;
+                for bid in affected {
+                    let _ = self.reload(&bid).await;
+                }
+                let ev = self.collect_mcp_servers(false).await;
                 self.emit(ev.clone());
                 let _ = tx.send(ev);
             }

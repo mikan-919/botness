@@ -345,8 +345,8 @@ pub fn as_timeline_call(u: &Value) -> Value {
     let raw = u.get("rawInput").cloned().unwrap_or(json!({}));
     let path = u["locations"][0]["path"].as_str().or(raw["file_path"].as_str()).or(raw["path"].as_str()).map(String::from);
     let title = u["title"].as_str().unwrap_or("tool").to_string();
-    // ブリッジ経由の botness のツールは mcp__botness__<name> で届く
-    let bridged = title.strip_prefix("mcp__botness__").filter(|n| BRIDGED_TOOLS.contains(n));
+    // ブリッジ経由の botness のツール（およびホスト側 MCP ツール）は mcp__botness__<name> で届く
+    let bridged = title.strip_prefix("mcp__botness__").filter(|n| BRIDGED_TOOLS.contains(n) || n.starts_with("mcp__"));
     let (name, args) = match (bridged, u["kind"].as_str()) {
         (Some(n), _) => (n.to_string(), raw),
         (None, Some("execute")) => ("bash".to_string(), json!({"cmd": raw["command"].as_str().unwrap_or(&title)})),
@@ -480,7 +480,7 @@ pub async fn bridge_rpc(
             let defs = tools::defs(mode, bot);
             let list: Vec<Value> = defs
                 .iter()
-                .filter(|d| BRIDGED_TOOLS.contains(&d.name.as_str()))
+                .filter(|d| BRIDGED_TOOLS.contains(&d.name.as_str()) || d.name.starts_with("mcp__"))
                 .map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.schema}))
                 .collect();
             Ok(json!({"tools": list}))
@@ -488,12 +488,18 @@ pub async fn bridge_rpc(
         "tools/call" => {
             let name = msg["params"]["name"].as_str().unwrap_or("");
             let args = msg["params"].get("arguments").cloned().unwrap_or(json!({}));
-            let visible = tools::defs(mode, bot).iter().any(|d| d.name == name) && BRIDGED_TOOLS.contains(&name);
+            let is_mcp_tool = name.starts_with("mcp__");
+            let visible = tools::defs(mode, bot).iter().any(|d| d.name == name) && (BRIDGED_TOOLS.contains(&name) || is_mcp_tool);
+            let pol = tools::policy(&bot.cfg, name, &args);
+            let admin_forced_ask = bot.cfg.approval.force_ask.iter().any(|p| tools::glob(p, name));
             let out = if !visible {
                 tools::ToolOutput::error(format!("unknown tool `{name}`"))
             } else if name == "request_secret" {
                 bridge_secret(home, store, host, bot, &args).await
-            } else if tools::policy(&bot.cfg, name, &args) != Policy::Allow {
+            } else if pol == Policy::Deny {
+                tools::ToolOutput::error(format!("`{name}` is denied by policy"))
+            } else if (!is_mcp_tool && pol != Policy::Allow) || (is_mcp_tool && admin_forced_ask) {
+                // ACP 側のツール許可プロンプトを既に通過したホスト MCP 呼び出しは、[policy] ask_tools で強制されていない限り実行する
                 tools::ToolOutput::error(format!("`{name}` needs the human's approval, which is not available through this bridge"))
             } else {
                 let cancel = tokio_util::sync::CancellationToken::new();

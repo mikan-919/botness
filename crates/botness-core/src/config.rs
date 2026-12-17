@@ -1170,37 +1170,93 @@ pub fn expand_env(s: &str, env: &HashMap<String, String>) -> Result<String, Stri
     Ok(out)
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct McpServerConfig {
     #[serde(default = "stdio")]
     pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 fn stdio() -> String {
     "stdio".into()
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct McpJson {
     #[serde(default, rename = "mcpServers")]
     pub mcp_servers: HashMap<String, McpServerConfig>,
 }
 
-pub fn load_mcp(home: &Home, bot_id: &str) -> Result<McpJson, String> {
-    let p = home.bot_dir(bot_id).join("mcp.json");
-    match std::fs::read_to_string(&p) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{}: {e}", p.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpJson::default()),
-        Err(e) => Err(format!("{}: {e}", p.display())),
+impl Home {
+    /// 全 Bot 共通の `~/.botness/mcp.json`
+    pub fn global_mcp_json(&self) -> PathBuf {
+        self.root.join("mcp.json")
     }
+
+    /// Bot 個別（複数レプリカの場合は親 `<base>` と共有）の `bots/<base>/mcp.json`
+    pub fn bot_mcp_json(&self, bot_id: &str) -> PathBuf {
+        let base = self.deployment_of(bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.to_string());
+        self.bot_dir(&base).join("mcp.json")
+    }
+}
+
+pub fn load_mcp_file(path: &Path) -> Result<McpJson, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) if s.trim().is_empty() => Ok(McpJson::default()),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(McpJson::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+pub fn save_mcp_file(path: &Path, doc: &McpJson) -> Result<(), String> {
+    if doc.mcp_servers.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {}
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    // キー順を安定させて保存する
+    let mut servers = serde_json::Map::new();
+    let mut keys: Vec<&String> = doc.mcp_servers.keys().collect();
+    keys.sort();
+    for k in keys {
+        let v = serde_json::to_value(&doc.mcp_servers[k]).map_err(|e| e.to_string())?;
+        servers.insert(k.clone(), v);
+    }
+    let root = serde_json::json!({ "mcpServers": servers });
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    std::fs::write(path, format!("{pretty}\n")).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// 全体 `~/.botness/mcp.json` と Bot 個別 `bots/<base>/mcp.json` を合成して有効な MCP サーバーのみ返す
+pub fn load_mcp(home: &Home, bot_id: &str) -> Result<McpJson, String> {
+    let global = load_mcp_file(&home.global_mcp_json())?;
+    let mut merged: HashMap<String, McpServerConfig> = global.mcp_servers.into_iter().filter(|(_, c)| !c.disabled).collect();
+    let per_bot = load_mcp_file(&home.bot_mcp_json(bot_id))?;
+    for (name, cfg) in per_bot.mcp_servers {
+        if cfg.disabled {
+            merged.remove(&name);
+        } else {
+            merged.insert(name, cfg);
+        }
+    }
+    Ok(McpJson { mcp_servers: merged })
 }
 
 fn rewrite_toml_int_key(path: &Path, target_key: &str, new_val: usize) -> std::io::Result<()> {

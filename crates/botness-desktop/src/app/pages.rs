@@ -1371,6 +1371,9 @@ impl BotnessApp {
                     if idx == 3 {
                         this.load_wsl_distros(cx);
                     }
+                    if idx == 5 {
+                        this.send(TuiToDaemon::ListMcpServers { probe: false });
+                    }
                     cx.notify();
                 }))
         };
@@ -1458,11 +1461,19 @@ impl BotnessApp {
                     .border_b_1()
                     .border_color(c(pal::LINE))
                     .child(tab("tab-providers", t("Providers"), 4))
+                    .child(tab("tab-mcp", t("MCP"), 5))
                     .child(tab("tab-bots", t("Bots"), 0))
                     .child(tab("tab-config", "config.toml", 1))
                     .child(tab("tab-diag", t("Diagnostics"), 2))
                     .child(tab("tab-envs", t("Environments"), 3)),
             );
+        if self.app_tab == 5 {
+            return v_flex()
+                .size_full()
+                .child(head)
+                .child(div().flex_1().min_h_0().child(div().child(self.render_mcp_tab(cx)).overflow_y_scrollbar()))
+                .into_any_element();
+        }
         if self.app_tab == 4 {
             return v_flex()
                 .size_full()
@@ -1528,6 +1539,13 @@ impl BotnessApp {
                                 "up {time} · this app speaks protocol v{proto} · {route}",
                                 &[("time", &fmt_secs(*uptime)), ("proto", &botness_protocol::PROTOCOL_VERSION), ("route", &self.model.route)],
                             ))),
+                    )
+                    .child(
+                        button("diag-manage-mcp", t("Manage MCP servers…"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
+                            this.app_tab = 5;
+                            this.send(TuiToDaemon::ListMcpServers { probe: false });
+                            cx.notify();
+                        })),
                     )
                     .child(refresh);
                 body = body.child(summary);

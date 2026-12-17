@@ -495,6 +495,7 @@ impl Model {
             | DaemonToTui::SharedTaskDetail { .. }
             | DaemonToTui::Attached { .. }
             | DaemonToTui::Providers { .. }
+            | DaemonToTui::McpServers { .. }
             | DaemonToTui::Found { .. } => {}
             DaemonToTui::Queue { bot_id, messages } => {
                 self.queue.insert(bot_id, messages);

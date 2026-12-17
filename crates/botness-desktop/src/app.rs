@@ -29,6 +29,7 @@ mod diff;
 mod environments;
 mod helpers;
 mod markdown;
+mod mcp;
 mod overlays;
 mod pages;
 mod providers;
@@ -41,6 +42,7 @@ mod workspace;
 use ade::*;
 pub use helpers::bot_color;
 use helpers::*;
+use mcp::*;
 use providers::*;
 use routines::*;
 use split::*;
@@ -348,6 +350,8 @@ pub struct BotnessApp {
     recent_models: Vec<String>,
     /// T3 Code 式の統合プロバイダースタジオ（Settings → Providers）
     providers: ProviderStudio,
+    /// ホスト側 MCP サーバー管理スタジオ（Settings → MCP）
+    mcp: McpStudio,
     /// 二分木タイリング分割（アクティブなペインは selected / list / rows / prompt に直接持ち、他は extra_panes に持つ）
     pane_tree: SplitNode,
     active_pane: PaneId,
@@ -605,6 +609,7 @@ impl BotnessApp {
             body_input: routine_body_input,
         };
         let providers = ProviderStudio::new(window, cx);
+        let mcp = McpStudio::new(window, cx);
         let subs = vec![
             root_prompt_sub,
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -855,6 +860,7 @@ impl BotnessApp {
             bot_file_input,
             routines,
             providers,
+            mcp,
             saving: false,
             settings_input,
             secret_names: Vec::new(),
@@ -1067,6 +1073,12 @@ impl BotnessApp {
                 }
                 DaemonToTui::Providers { providers, probed_bot_id } => {
                     self.receive_providers(providers, probed_bot_id, window, cx);
+                }
+                DaemonToTui::McpServers { servers, presets } => {
+                    if std::mem::take(&mut self.saving) {
+                        self.model.set_status(t("Saved MCP server settings.").into());
+                    }
+                    self.receive_mcp_servers(servers, presets, window, cx);
                 }
                 DaemonToTui::Models { request_id, models, error } => {
                     if let Some((_, got)) = self.picker_models.as_mut().filter(|(id, _)| *id == request_id) {
@@ -1720,6 +1732,9 @@ impl BotnessApp {
             self.providers.probing = true;
             self.send(TuiToDaemon::GetProviders { probe_bot_id, refresh_probe: true });
         }
+        if self.app_tab == 5 {
+            self.send(TuiToDaemon::ListMcpServers { probe: false });
+        }
         if self.app_tab == 2 {
             self.send(TuiToDaemon::GetHealth);
         }
@@ -1819,6 +1834,10 @@ impl BotnessApp {
             }
             "/providers" => {
                 self.open_app_settings(Some(4), cx);
+                true
+            }
+            "/mcp" => {
+                self.open_app_settings(Some(5), cx);
                 true
             }
             "/mode" => {
@@ -2860,6 +2879,7 @@ impl BotnessApp {
         v.push((t("Usage").into(), String::new(), Cmd::Usage));
         v.push((t("Hire a new bot").into(), "/new".into(), Cmd::NewBot));
         v.push((t("Configure providers").into(), "/providers".into(), Cmd::Providers));
+        v.push((t("Configure MCP servers").into(), "/mcp".into(), Cmd::Mcp));
         v.push((t("Settings").into(), String::new(), Cmd::Settings));
         v.push((t("Diagnostics").into(), "/health".into(), Cmd::Diagnostics));
         if !self.model.bots.is_empty() {
@@ -2977,6 +2997,7 @@ impl BotnessApp {
             Cmd::Usage => self.open_usage(cx),
             Cmd::Tasks => self.open_tasks(cx),
             Cmd::Providers => self.open_app_settings(Some(4), cx),
+            Cmd::Mcp => self.open_app_settings(Some(5), cx),
             Cmd::Settings => self.open_app_settings(None, cx),
             Cmd::ToggleWorkspace => self.toggle_ws(cx),
             Cmd::ToggleTerminal => self.toggle_term(window, cx),

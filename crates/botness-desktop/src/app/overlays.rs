@@ -34,6 +34,7 @@ impl BotnessApp {
             Cmd::Usage => IconName::ChartPie.into(),
             Cmd::Tasks => Ico::Package.into(),
             Cmd::Providers => Ico::Brain.into(),
+            Cmd::Mcp => Ico::Package.into(),
             Cmd::Settings => IconName::Settings.into(),
             Cmd::Diagnostics => IconName::Info.into(),
             Cmd::ToggleWorkspace => IconName::PanelRight.into(),

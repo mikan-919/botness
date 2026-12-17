@@ -96,6 +96,14 @@ pub fn t(en: &'static str) -> &'static str {
     table().get(en).copied().unwrap_or(en)
 }
 
+/// 動的に受け取った英語キー（プリセット名・説明など）を表から引いて String で返す
+pub fn td(en: &str) -> String {
+    if !JA_ON.load(Ordering::Relaxed) {
+        return en.to_string();
+    }
+    table().get(en).map(|s| (*s).to_string()).unwrap_or_else(|| en.to_string())
+}
+
 /// 差し込みのある文。`{name}` を args の値で置き換える
 pub fn tf(en: &'static str, args: &[(&str, &dyn Display)]) -> String {
     let mut s = t(en).to_string();
@@ -840,6 +848,68 @@ const JA: &[(&str, &str)] = &[
         "Delete {bot} and all {n} replicas? Their conversations, containers, settings, and workspaces move to ~/.botness/trash/.",
         "{bot} と全 {n} レプリカを削除しますか？会話・コンテナを削除し、設定とワークスペースを ~/.botness/trash/ に移します。",
     ),
+    ("MCP", "MCP"),
+    ("Saved MCP server settings.", "MCP サーバーの設定を保存しました。"),
+    ("Configure MCP servers", "MCP サーバーを設定"),
+    ("Configure host MCP servers and presets (gbabelea, GitHub, HTTP)", "ホスト側 MCP サーバーとプリセット（gbabelea / GitHub / HTTP）を設定"),
+    ("Manage MCP servers…", "MCP サーバーを管理…"),
+    (
+        "Host-side MCP servers run in botnessd (secrets never enter containers) and are available to both builtin and ACP bots.",
+        "ホスト側 MCP サーバーは botnessd 上で動き（シークレットをコンテナに入れずに実行）、builtin と ACP 両方の Bot から利用できます。",
+    ),
+    ("Test connections", "接続テスト"),
+    ("Testing…", "テスト中…"),
+    ("Add MCP server", "MCP サーバーを追加"),
+    ("Configured servers", "設定済みサーバー"),
+    ("Quick-add presets", "ワンクリック追加プリセット"),
+    ("Detected", "検出済み"),
+    ("All bots", "全 Bot 共通"),
+    ("{n} tools", "{n} ツール"),
+    ("Disabled", "無効"),
+    ("Failed", "失敗"),
+    ("Idle", "待機中"),
+    ("New MCP server", "新しい MCP サーバー"),
+    ("Scope", "適用範囲"),
+    (
+        "Global (~/.botness/mcp.json) applies to every bot; choosing a bot scopes it to that bot",
+        "全 Bot 共通 (~/.botness/mcp.json) はすべての Bot に適用され、特定の Bot を選ぶとその Bot 専用になります",
+    ),
+    ("Transport", "通信方式"),
+    ("Local stdio", "ローカル stdio"),
+    ("Streamable HTTP", "Streamable HTTP"),
+    ("Server ID", "サーバー ID"),
+    ("Used in tool prefixes (mcp__<id>__<tool>); letters, digits, - and _", "ツール接頭辞 (mcp__<id>__<tool>) に使用（英数字・-・_）"),
+    ("Command", "実行コマンド"),
+    ("Executable path or command name on the host (e.g. gbabelea, npx)", "ホスト上の実行ファイルパスまたはコマンド名（例: gbabelea, npx）"),
+    ("Arguments", "引数"),
+    ("One argument per line or space-separated (e.g. mcp --vault)", "1行に1引数、またはスペース区切り（例: mcp --vault）"),
+    ("Environment", "環境変数"),
+    ("KEY=VALUE per line; reference secrets via ${VAR}", "1行につき KEY=VALUE（シークレットは ${VAR} で参照）"),
+    ("Endpoint URL", "エンドポイント URL"),
+    ("Streamable HTTP MCP endpoint URL (http:// or https://)", "Streamable HTTP MCP の URL (http:// または https://)"),
+    ("HTTP headers", "HTTP ヘッダー"),
+    ("Header: Value per line (e.g. Authorization: Bearer ${MCP_BEARER_TOKEN})", "1行につき Header: Value（例: Authorization: Bearer ${MCP_BEARER_TOKEN}）"),
+    ("Secret (.env)", "シークレット (.env)"),
+    (
+        "Optional: writes KEY=VALUE to ~/.botness/.env (0600) and links ${KEY} automatically",
+        "任意: ~/.botness/.env (0600) に KEY=VALUE を保存し、自動で ${KEY} 参照を紐付けます",
+    ),
+    ("Discovered tools", "検出されたツール"),
+    ("{n} tools exposed by this MCP server", "この MCP サーバーが公開している {n} 個のツール"),
+    ("Delete server", "サーバーを削除"),
+    ("Save MCP server", "MCP サーバーを保存"),
+    ("gbabelea (Second Brain / Context MMU)", "gbabelea (Second Brain / Context MMU)"),
+    ("Obsidian Second Brain + causal code/paper retrieval & SCC conflict audit", "Obsidian Second Brain + コード・論文の因果検索と SCC 矛盾監査"),
+    ("Filesystem MCP", "Filesystem MCP"),
+    ("Local directory read/write access via @modelcontextprotocol/server-filesystem", "ローカルディレクトリの読み書き (@modelcontextprotocol/server-filesystem)"),
+    ("Playwright Browser MCP", "Playwright Browser MCP"),
+    ("Headless Chromium browser automation via @playwright/mcp", "ヘッドレス Chromium ブラウザ自動操作 (@playwright/mcp)"),
+    ("GitHub MCP", "GitHub MCP"),
+    ("Issues, PRs, and repository APIs via @modelcontextprotocol/server-github", "Issue・PR・リポジトリ API 操作 (@modelcontextprotocol/server-github)"),
+    ("Streamable HTTP MCP", "Streamable HTTP MCP"),
+    ("Remote or localhost Streamable HTTP MCP endpoint", "リモートまたはローカルの Streamable HTTP MCP エンドポイント"),
+    ("Custom stdio MCP", "カスタム stdio MCP"),
+    ("Any local executable speaking MCP JSON-RPC over stdin/stdout", "標準入出力で MCP JSON-RPC を話す任意のローカル実行ファイル"),
 ];
 
 #[cfg(test)]
@@ -890,6 +960,7 @@ mod tests {
             include_str!("app/environments.rs"),
             include_str!("app/helpers.rs"),
             include_str!("app/markdown.rs"),
+            include_str!("app/mcp.rs"),
             include_str!("app/overlays.rs"),
             include_str!("app/pages.rs"),
             include_str!("app/providers.rs"),

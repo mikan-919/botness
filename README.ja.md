@@ -536,7 +536,9 @@ test = "cargo test --workspace"
 lint = { cmd = "cargo clippy --workspace --all-targets", description = "Run Clippy lints" }
 ```
 
-### mcp.json
+### mcp.json（`設定 → MCP` GUI またはファイル編集）
+
+デスクトップアプリの **`設定 → MCP`**（または `/mcp`）から、ワンクリックのプリセット追加・有効／無効切替・`.env` シークレット分離保存・接続テストを行えます。全 Bot 共通の `~/.botness/mcp.json` と Bot 個別の `~/.botness/bots/<bot_id>/mcp.json` の両方に対応し、両方に同じ名前がある場合は Bot 個別側が優先されます。
 
 ```json
 {

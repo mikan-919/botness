@@ -295,6 +295,9 @@ impl McpHub {
         let mut names: Vec<&String> = cfgs.keys().collect();
         names.sort();
         for name in names {
+            if cfgs[name].disabled {
+                continue;
+            }
             match Server::start(name, &cfgs[name], env).await {
                 Ok(s) => match list_tools(&s).await {
                     Ok(tools) => {
@@ -331,6 +334,34 @@ impl McpHub {
 
     pub fn has(&self, full_name: &str) -> bool {
         self.tools.iter().any(|t| t.def.name == full_name)
+    }
+
+    /// 指定サーバーが公開している素のツール名一覧（`mcp__<server>__` を除いた名前、昇順）
+    pub fn tool_names_for(&self, server: &str) -> Vec<String> {
+        let mut names: Vec<String> = self.tools.iter().filter(|t| t.server == server).map(|t| t.tool.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// 単一 MCP サーバーを短時間起動して `initialize` + `tools/list` を検証する（設定 GUI の接続テスト用）
+    pub async fn probe_single(name: &str, cfg: &McpServerConfig, env: &HashMap<String, String>) -> (bool, Vec<String>, Option<String>) {
+        if cfg.disabled {
+            return (false, vec![], None);
+        }
+        let mut map = HashMap::new();
+        map.insert(name.to_string(), cfg.clone());
+        match tokio::time::timeout(Duration::from_secs(8), Self::start(&map, env)).await {
+            Ok(hub) => {
+                let tools = hub.tool_names_for(name);
+                if hub.servers.contains_key(name) {
+                    (true, tools, None)
+                } else {
+                    let err = if hub.errors.is_empty() { Some("failed to connect".into()) } else { Some(hub.errors.join("\n")) };
+                    (false, vec![], err)
+                }
+            }
+            Err(_) => (false, vec![], Some(format!("mcp server `{name}` timed out during probe (8s)"))),
+        }
     }
 
     /// サーバーの直近の stderr（stdio のみ）
@@ -476,6 +507,7 @@ done
                 env: HashMap::new(),
                 url: None,
                 headers: HashMap::new(),
+                disabled: false,
             },
         );
         let hub = McpHub::start(&cfgs, &HashMap::new()).await;
