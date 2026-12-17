@@ -1095,6 +1095,13 @@ impl BotnessApp {
                 }
                 ev @ DaemonToTui::Error { .. } if self.saving || self.creating.is_some() || self.setup.busy || self.secret_saving.is_some() => {
                     // 保存や作成に失敗した。編集中の内容はそのまま残す
+                    if self.app_settings && self.app_tab == 5 {
+                        if let DaemonToTui::Error { message, .. } = &ev {
+                            self.mcp.form_error = Some(message.clone());
+                        }
+                        self.mcp.probing = false;
+                        self.mcp.pending_select = None;
+                    }
                     self.saving = false;
                     self.secret_saving = None;
                     self.creating = None;

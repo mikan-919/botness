@@ -910,6 +910,12 @@ const JA: &[(&str, &str)] = &[
     ("Remote or localhost Streamable HTTP MCP endpoint", "リモートまたはローカルの Streamable HTTP MCP エンドポイント"),
     ("Custom stdio MCP", "カスタム stdio MCP"),
     ("Any local executable speaking MCP JSON-RPC over stdin/stdout", "標準入出力で MCP JSON-RPC を話す任意のローカル実行ファイル"),
+    ("+ New MCP server", "+ 新規 MCP サーバー"),
+    ("+ Add", "+ 追加"),
+    ("Adding…", "追加中…"),
+    ("Enter a server ID (e.g. gbabelea).", "サーバー ID を入力してください（例: gbabelea）。"),
+    ("Enter an HTTP endpoint URL.", "HTTP エンドポイント URL を入力してください。"),
+    ("Enter a command to execute on the host.", "ホストで実行するコマンドを入力してください。"),
 ];
 
 #[cfg(test)]

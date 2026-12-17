@@ -10,9 +10,11 @@ pub(super) struct McpStudio {
     pub probing: bool,
     /// `(scope, name)`
     pub selected: Option<(String, String)>,
+    pub pending_select: Option<(String, String)>,
     pub creating_new: bool,
     pub preset_id: String,
     pub confirm_delete: Option<(String, String)>,
+    pub form_error: Option<String>,
     pub edit_scope: String,
     pub edit_transport: String,
     pub edit_enabled: bool,
@@ -33,9 +35,11 @@ impl McpStudio {
             presets: vec![],
             probing: false,
             selected: None,
+            pending_select: None,
             creating_new: false,
             preset_id: "gbabelea".into(),
             confirm_delete: None,
+            form_error: None,
             edit_scope: "global".into(),
             edit_transport: "stdio".into(),
             edit_enabled: true,
@@ -117,6 +121,14 @@ impl BotnessApp {
         if !presets.is_empty() {
             self.mcp.presets = presets;
         }
+        // 保存完了で目的のサーバーが一覧に現れたら、新規作成フォームからそのカード選択へ遷移する
+        if let Some((psc, pnm)) = self.mcp.pending_select.take() {
+            if self.mcp.servers.iter().any(|s| s.scope == psc && s.name == pnm) {
+                self.mcp.form_error = None;
+                self.select_mcp_card(&psc, &pnm, window, cx);
+                return;
+            }
+        }
         if self.mcp.servers.is_empty() && !self.mcp.creating_new {
             let default_preset = self.mcp.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "gbabelea".into());
             self.start_new_mcp_from_preset(&default_preset, window, cx);
@@ -144,6 +156,7 @@ impl BotnessApp {
         let Some(srv) = self.mcp.servers.iter().find(|s| s.scope == scope && s.name == name).cloned() else { return };
         self.mcp.creating_new = false;
         self.mcp.confirm_delete = None;
+        self.mcp.form_error = None;
         self.mcp.selected = Some((srv.scope.clone(), srv.name.clone()));
         self.mcp.edit_scope = srv.scope.clone();
         self.mcp.edit_transport = if srv.transport.is_empty() { "stdio".into() } else { srv.transport.clone() };
@@ -173,6 +186,7 @@ impl BotnessApp {
         let preset = self.mcp.presets.iter().find(|p| p.id == preset_id).or_else(|| self.mcp.presets.first()).cloned();
         self.mcp.creating_new = true;
         self.mcp.confirm_delete = None;
+        self.mcp.form_error = None;
         self.mcp.preset_id = preset.as_ref().map(|p| p.id.clone()).unwrap_or_else(|| preset_id.to_string());
         self.mcp.edit_scope = "global".into();
         self.mcp.edit_enabled = true;
@@ -233,9 +247,17 @@ impl BotnessApp {
         cx.notify();
     }
 
-    pub(super) fn save_current_mcp_server(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn quick_add_mcp_preset(&mut self, preset_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_new_mcp_from_preset(preset_id, window, cx);
+        self.save_current_mcp_server(window, cx);
+    }
+
+    pub(super) fn save_current_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.mcp.name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
+            self.mcp.form_error = Some(t("Enter a server ID (e.g. gbabelea).").into());
+            self.mcp.name_input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
             return;
         }
         let transport = self.mcp.edit_transport.clone();
@@ -246,6 +268,20 @@ impl BotnessApp {
         let headers = parse_kv_lines(&self.mcp.headers_input.read(cx).value(), ':');
         let sec_env = self.mcp.secret_env_input.read(cx).value().trim().to_string();
         let sec_val = self.mcp.secret_val_input.read(cx).value().trim().to_string();
+
+        if transport == "streamable_http" {
+            if url.is_empty() {
+                self.mcp.form_error = Some(t("Enter an HTTP endpoint URL.").into());
+                self.mcp.url_input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+                return;
+            }
+        } else if command.is_empty() {
+            self.mcp.form_error = Some(t("Enter a command to execute on the host.").into());
+            self.mcp.command_input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
 
         let (previous_scope, previous_name) = if self.mcp.creating_new {
             (None, None)
@@ -271,10 +307,10 @@ impl BotnessApp {
             secret_env_name: (!sec_env.is_empty()).then_some(sec_env),
             secret_value: (!sec_val.is_empty()).then_some(sec_val),
         };
+        self.mcp.form_error = None;
         self.saving = true;
         self.mcp.probing = self.mcp.edit_enabled;
-        self.mcp.creating_new = false;
-        self.mcp.selected = Some((self.mcp.edit_scope.clone(), name));
+        self.mcp.pending_select = Some((self.mcp.edit_scope.clone(), name));
         self.send(TuiToDaemon::UpsertMcpServer { spec: Box::new(spec) });
         cx.notify();
     }
@@ -310,12 +346,15 @@ impl BotnessApp {
                             },
                         )),
                     )
-                    .child(
-                        button("mcp-add", t("Add MCP server"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
-                            let first = this.mcp.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "gbabelea".into());
-                            this.start_new_mcp_from_preset(&first, window, cx);
-                        })),
-                    ),
+                    .when(!self.mcp.creating_new, |d| {
+                        d.child(
+                            button("mcp-add", t("+ New MCP server"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
+                                let first = this.mcp.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "gbabelea".into());
+                                this.start_new_mcp_from_preset(&first, window, cx);
+                                this.mcp.name_input.update(cx, |s, cx| s.focus(window, cx));
+                            })),
+                        )
+                    }),
             );
 
         let mut left_col = v_flex().w(px(300.)).flex_none().gap_2();
@@ -431,6 +470,10 @@ impl BotnessApp {
             for (pix, p) in self.mcp.presets.iter().enumerate() {
                 let active_preset = self.mcp.creating_new && self.mcp.preset_id == p.id;
                 let pid = p.id.clone();
+                let pid_quick = p.id.clone();
+                let can_quick_add = p.detected
+                    && ((p.transport == "stdio" && !p.command.is_empty()) || (p.transport == "streamable_http" && !p.url.is_empty()))
+                    && p.secret_env.is_empty();
                 left_col = left_col.child(
                     v_flex()
                         .id(("mcp-preset", pix))
@@ -467,9 +510,30 @@ impl BotnessApp {
                                             .text_color(c(pal::GREEN))
                                             .child(t("Detected")),
                                     )
+                                })
+                                .when(can_quick_add, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("mcp-preset-quick", pix))
+                                            .occlude()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(c(pal::BG))
+                                            .border_1()
+                                            .border_color(c(pal::LINE))
+                                            .text_size(px(10.))
+                                            .text_color(c(pal::TEXT))
+                                            .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT)))
+                                            .child(t("+ Add"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.quick_add_mcp_preset(&pid_quick, window, cx);
+                                            })),
+                                    )
                                 }),
                         )
-                        .child(div().text_size(px(11.)).text_color(c(pal::FAINT)).truncate().child(crate::i18n::td(&p.hint)))
+                        .child(div().min_w_0().text_size(px(11.)).text_color(c(pal::FAINT)).child(crate::i18n::td(&p.hint)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_new_mcp_from_preset(&pid, window, cx);
                         })),
@@ -549,6 +613,14 @@ impl BotnessApp {
                 cx.notify();
             }));
 
+        let submit_label = if self.saving {
+            if creating { t("Adding…") } else { t("Saving…") }
+        } else if creating {
+            t("Add MCP server")
+        } else {
+            t("Save MCP server")
+        };
+
         let mut pane = v_flex()
             .p_5()
             .gap_3p5()
@@ -563,10 +635,23 @@ impl BotnessApp {
                     .child(div().flex_1().min_w_0().truncate().text_base().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::TEXT)).child(title))
                     .child(en_toggle)
                     .child(
-                        button("mcp-save-top", if self.saving { t("Saving…") } else { t("Save MCP server") }, Kind::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_current_mcp_server(cx))),
+                        button("mcp-save-top", submit_label, Kind::Primary)
+                            .on_click(cx.listener(|this, _, window, cx| this.save_current_mcp_server(window, cx))),
                     ),
             );
+
+        if let Some(ref ferr) = self.mcp.form_error {
+            pane = pane.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(c(pal::DEL_BG))
+                    .text_xs()
+                    .text_color(c(pal::ROSE))
+                    .child(ferr.clone()),
+            );
+        }
 
         if let Some(err) = current.and_then(|s| s.error.as_ref()) {
             pane = pane.child(
@@ -695,8 +780,8 @@ impl BotnessApp {
         }
 
         footer = footer.child(div().flex_1()).child(
-            button("mcp-save", if self.saving { t("Saving…") } else { t("Save MCP server") }, Kind::Primary)
-                .on_click(cx.listener(|this, _, _, cx| this.save_current_mcp_server(cx))),
+            button("mcp-save", submit_label, Kind::Primary)
+                .on_click(cx.listener(|this, _, window, cx| this.save_current_mcp_server(window, cx))),
         );
 
         pane.child(footer).into_any_element()
