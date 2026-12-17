@@ -91,13 +91,14 @@ pub(super) fn parse_kv_lines(raw: &str, sep: char) -> Vec<(String, String)> {
 
 fn field_row(label: &'static str, hint: Option<String>, control: AnyElement) -> AnyElement {
     v_flex()
+        .min_w_0()
         .gap_1()
         .child(
-            h_flex()
-                .gap_2()
-                .items_baseline()
+            v_flex()
+                .min_w_0()
+                .gap_0p5()
                 .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(label))
-                .when_some(hint, |d, h| d.child(div().text_xs().text_color(c(pal::FAINT)).child(h))),
+                .when_some(hint, |d, h| d.child(div().min_w_0().text_xs().text_color(c(pal::FAINT)).child(h))),
         )
         .child(control)
         .into_any_element()
@@ -284,29 +285,37 @@ impl BotnessApp {
         let toolbar = h_flex()
             .px_8()
             .pb_3()
-            .gap_2()
+            .gap_3()
+            .flex_wrap()
             .items_center()
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(280.))
                     .text_sm()
                     .text_color(c(pal::MUTED))
                     .child(t("Host-side MCP servers run in botnessd (secrets never enter containers) and are available to both builtin and ACP bots.")),
             )
             .child(
-                button("mcp-probe", if self.mcp.probing { t("Testing…") } else { t("Test connections") }, Kind::Quiet).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.mcp.probing = true;
-                        this.send(TuiToDaemon::ListMcpServers { probe: true });
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                button("mcp-add", t("Add MCP server"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
-                    let first = this.mcp.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "gbabelea".into());
-                    this.start_new_mcp_from_preset(&first, window, cx);
-                })),
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        button("mcp-probe", if self.mcp.probing { t("Testing…") } else { t("Test connections") }, Kind::Quiet).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.mcp.probing = true;
+                                this.send(TuiToDaemon::ListMcpServers { probe: true });
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        button("mcp-add", t("Add MCP server"), Kind::Primary).on_click(cx.listener(|this, _, window, cx| {
+                            let first = this.mcp.presets.first().map(|p| p.id.clone()).unwrap_or_else(|| "gbabelea".into());
+                            this.start_new_mcp_from_preset(&first, window, cx);
+                        })),
+                    ),
             );
 
         let mut left_col = v_flex().w(px(300.)).flex_none().gap_2();
@@ -551,8 +560,12 @@ impl BotnessApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_base().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::TEXT)).child(title))
-                    .child(en_toggle),
+                    .child(div().flex_1().min_w_0().truncate().text_base().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::TEXT)).child(title))
+                    .child(en_toggle)
+                    .child(
+                        button("mcp-save-top", if self.saving { t("Saving…") } else { t("Save MCP server") }, Kind::Primary)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_current_mcp_server(cx))),
+                    ),
             );
 
         if let Some(err) = current.and_then(|s| s.error.as_ref()) {
@@ -592,7 +605,7 @@ impl BotnessApp {
                 .child(field_row(
                     t("HTTP headers"),
                     Some(t("Header: Value per line (e.g. Authorization: Bearer ${MCP_BEARER_TOKEN})").into()),
-                    div().h(px(64.)).child(Input::new(&self.mcp.headers_input).font_family(mono.clone()).text_xs().h_full()).into_any_element(),
+                    div().h(px(84.)).child(Input::new(&self.mcp.headers_input).font_family(mono.clone()).text_xs().h_full()).into_any_element(),
                 ));
         } else {
             pane = pane
@@ -604,12 +617,12 @@ impl BotnessApp {
                 .child(field_row(
                     t("Arguments"),
                     Some(t("One argument per line or space-separated (e.g. mcp --vault)").into()),
-                    div().h(px(64.)).child(Input::new(&self.mcp.args_input).font_family(mono.clone()).text_xs().h_full()).into_any_element(),
+                    div().h(px(84.)).child(Input::new(&self.mcp.args_input).font_family(mono.clone()).text_xs().h_full()).into_any_element(),
                 ))
                 .child(field_row(
                     t("Environment"),
                     Some(t("KEY=VALUE per line; reference secrets via ${VAR}").into()),
-                    div().h(px(64.)).child(Input::new(&self.mcp.env_input).font_family(mono.clone()).text_xs().h_full()).into_any_element(),
+                    div().h(px(84.)).child(Input::new(&self.mcp.env_input).font_family(mono.clone()).text_xs().h_full()).into_any_element(),
                 ));
         }
 

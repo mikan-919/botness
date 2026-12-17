@@ -1446,18 +1446,19 @@ impl BotnessApp {
             })
             .collect();
         let head = v_flex()
+            .flex_none()
             .px_8()
-            .pt_8()
-            .pb_4()
-            .gap_3()
-            .child(div().pb_1().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Settings")))
+            .pt_5()
+            .pb_2()
+            .gap_2()
+            .child(div().pb_0p5().text_xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.6)).child(t("Settings")))
             .child(option_row(t("Language"), langs))
             .child(option_row(t("Theme"), themes))
             .child(option_row(t("Tool output lines"), lines))
             .child(option_row(t("Notifications"), notifies))
             .child(
                 h_flex()
-                    .mt_4()
+                    .mt_2()
                     .border_b_1()
                     .border_color(c(pal::LINE))
                     .child(tab("tab-providers", t("Providers"), 4))
@@ -1471,21 +1472,21 @@ impl BotnessApp {
             return v_flex()
                 .size_full()
                 .child(head)
-                .child(div().flex_1().min_h_0().child(div().child(self.render_mcp_tab(cx)).overflow_y_scrollbar()))
+                .child(div().id("settings-mcp-scroll").flex_1().min_h_0().child(self.render_mcp_tab(cx)).overflow_y_scrollbar())
                 .into_any_element();
         }
         if self.app_tab == 4 {
             return v_flex()
                 .size_full()
                 .child(head)
-                .child(div().flex_1().min_h_0().child(div().child(self.render_providers_tab(cx)).overflow_y_scrollbar()))
+                .child(div().id("settings-prov-scroll").flex_1().min_h_0().child(self.render_providers_tab(cx)).overflow_y_scrollbar())
                 .into_any_element();
         }
         if self.app_tab == 3 {
             return v_flex()
                 .size_full()
                 .child(head)
-                .child(div().flex_1().min_h_0().child(div().child(self.render_envs_tab(cx)).overflow_y_scrollbar()))
+                .child(div().id("settings-envs-scroll").flex_1().min_h_0().child(self.render_envs_tab(cx)).overflow_y_scrollbar())
                 .into_any_element();
         }
         if self.app_tab == 1 {
@@ -1603,8 +1604,8 @@ impl BotnessApp {
             } else {
                 body = body.child(h_flex().gap_2().items_center().child(div().text_sm().text_color(c(pal::MUTED)).child(t("Loading…"))).child(refresh));
             }
-            // overflow_y_scrollbar は付けた要素の gap を外の枠に移すので、並べた中身は内側の要素に持たせる
-            return v_flex().size_full().child(head).child(div().flex_1().min_h_0().child(div().child(body).overflow_y_scrollbar())).into_any_element();
+            // overflow_y_scrollbar は flex_1().min_h_0() の要素に直接付けると高さを窓内に拘束して正しくスクロールする
+            return v_flex().size_full().child(head).child(div().id("settings-diag-scroll").flex_1().min_h_0().child(body).overflow_y_scrollbar()).into_any_element();
         }
         let list = v_flex()
             .px_8()
@@ -1613,7 +1614,7 @@ impl BotnessApp {
             .child(v_flex().rounded(px(12.)).overflow_hidden().bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(rows))
             .when(self.model.bots.is_empty(), |d| d.child(div().text_sm().text_color(c(pal::MUTED)).child(t("No bots."))));
         // Bot が多いと窓に収まらないので、一覧はスクロールさせる
-        v_flex().size_full().child(head).child(div().flex_1().min_h_0().child(div().child(list).overflow_y_scrollbar())).into_any_element()
+        v_flex().size_full().child(head).child(div().id("settings-bots-scroll").flex_1().min_h_0().child(list).overflow_y_scrollbar()).into_any_element()
     }
 
     // ------------------------------------------------------------------

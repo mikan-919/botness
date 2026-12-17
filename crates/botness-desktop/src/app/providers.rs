@@ -766,13 +766,14 @@ impl BotnessApp {
         let is_acp = self.providers.edit_kind == "acp";
         let field_row = |label: &'static str, hint: Option<SharedString>, control: AnyElement| -> Div {
             v_flex()
+                .min_w_0()
                 .gap_1()
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .items_baseline()
+                    v_flex()
+                        .min_w_0()
+                        .gap_0p5()
                         .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(label))
-                        .when_some(hint, |d, h| d.child(div().text_xs().text_color(c(pal::FAINT)).child(h))),
+                        .when_some(hint, |d, h| d.child(div().min_w_0().text_xs().text_color(c(pal::FAINT)).child(h))),
                 )
                 .child(control)
         };

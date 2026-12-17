@@ -3286,7 +3286,14 @@ impl Render for BotnessApp {
             _ if self.app_settings => h_flex()
                 .size_full()
                 .justify_center()
-                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_app_settings(cx)))
+                .child(
+                    div()
+                        .h_full()
+                        .w_full()
+                        .max_w(px(if matches!(self.app_tab, 4 | 5) { 1140. } else { COLUMN }))
+                        .min_w_0()
+                        .child(self.render_app_settings(cx)),
+                )
                 .into_any_element(),
             Some(r) => h_flex()
                 .size_full()
