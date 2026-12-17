@@ -695,6 +695,173 @@ pub fn import_host_repo(
     Ok((wanted, task_branch, base_branch))
 }
 
+/// 基準 Bot から新規レプリカのワークスペースへ自動展開された Git リポジトリ情報
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedRepo {
+    /// `/workspace` からの相対パス（`"."` または `"proj"` など）
+    pub rel: String,
+    /// レプリカ用に切られた専用ブランチ（例: `"botness/coder-2"`）
+    pub branch: String,
+    /// 分岐元の基準ブランチ（例: `"main"`）
+    pub base_branch: String,
+    /// ホストリポジトリと連携している場合はそのパス
+    pub host_path: Option<String>,
+}
+
+fn clone_for_replica(
+    src_dir: &Path,
+    dest_dir: &Path,
+    base_branch: &str,
+    task_branch: &str,
+    preserve_origin: Option<&str>,
+) -> anyhow::Result<()> {
+    if !dest_dir.exists() {
+        if let Some(parent) = dest_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        run_umask_git(
+            &["clone", "--no-hardlinks", "--config", "core.sharedRepository=group", &src_dir.to_string_lossy(), &dest_dir.to_string_lossy()],
+            None,
+        )?;
+    } else {
+        run_umask_git(&["init"], Some(dest_dir))?;
+        run_umask_git(&["config", "core.sharedRepository", "group"], Some(dest_dir))?;
+        run_umask_git(&["remote", "add", "origin", &src_dir.to_string_lossy()], Some(dest_dir))?;
+        run_umask_git(&["fetch", "--no-tags", "origin"], Some(dest_dir))?;
+    }
+
+    // 基準ブランチ（例: main）がローカル ref として残るよう保証してからレプリカ専用ブランチを切る
+    let origin_base = format!("origin/{base_branch}");
+    if !commit_exists(dest_dir, base_branch) && commit_exists(dest_dir, &origin_base) {
+        let _ = run_umask_git(&["branch", base_branch, &origin_base], Some(dest_dir));
+    }
+
+    let cur = git(dest_dir, &["branch", "--show-current"]).map(|s| s.trim().to_string()).unwrap_or_default();
+    if cur != task_branch {
+        if commit_exists(dest_dir, task_branch) {
+            run_umask_git(&["checkout", task_branch], Some(dest_dir))?;
+        } else if commit_exists(dest_dir, base_branch) {
+            run_umask_git(&["checkout", "-b", task_branch, base_branch], Some(dest_dir))?;
+        } else if commit_exists(dest_dir, &origin_base) {
+            run_umask_git(&["checkout", "-b", task_branch, &origin_base], Some(dest_dir))?;
+        } else {
+            run_umask_git(&["checkout", "-b", task_branch], Some(dest_dir))?;
+        }
+    }
+
+    match preserve_origin.filter(|u| !u.is_empty()) {
+        Some(url) => {
+            let _ = run_umask_git(&["remote", "set-url", "origin", url], Some(dest_dir));
+        }
+        None => {
+            let _ = run_umask_git(&["remote", "remove", "origin"], Some(dest_dir));
+        }
+    }
+    Ok(())
+}
+
+/// 基準 Bot（通常は 1 号機 `<base>`）のワークスペースにある Git リポジトリと `focus` 作業ディレクトリを
+/// レプリカ `rep_id` へ冪等にプロビジョニングする。既存のチェックアウトは一切上書きしない。
+pub fn provision_replica_from_base(home: &Home, source_bot_id: &str, rep_id: &str) -> anyhow::Result<Vec<ProvisionedRepo>> {
+    use std::os::unix::fs::PermissionsExt;
+    if source_bot_id == rep_id {
+        return Ok(vec![]);
+    }
+    let src_ws = home.workspace(source_bot_id);
+    if !src_ws.is_dir() {
+        return Ok(vec![]);
+    }
+    let rep_ws = home.workspace(rep_id);
+    std::fs::create_dir_all(&rep_ws)?;
+    let _ = std::fs::set_permissions(&rep_ws, std::fs::Permissions::from_mode(0o2775));
+
+    let task_branch = format!("botness/{rep_id}");
+    let src_links = load_repo_links(home, source_bot_id);
+    let mut rep_links = load_repo_links(home, rep_id);
+    let mut links_dirty = false;
+    let mut provisioned = Vec::new();
+
+    // 1. ホスト連携リポジトリ（repos.json）を優先してプロビジョニング（ホストへの Sync / PR 作成メタデータも引き継ぐ）
+    let mut sorted_links: Vec<(&String, &LinkedHostRepo)> = src_links.iter().collect();
+    sorted_links.sort_by_key(|(a, _)| *a);
+    for (rel, link) in sorted_links {
+        let dest = if rel == "." { rep_ws.clone() } else { safe_subpath(&rep_ws, rel)? };
+        if dest.join(".git").exists() {
+            if !rep_links.contains_key(rel) {
+                rep_links.insert(rel.clone(), link.clone());
+                links_dirty = true;
+            }
+            continue;
+        }
+        let host_dir = PathBuf::from(&link.host_path);
+        let fallback_dir = if rel == "." { src_ws.clone() } else { src_ws.join(rel) };
+        let clone_src = if host_dir.join(".git").exists() && has_head(&host_dir) {
+            host_dir
+        } else if fallback_dir.join(".git").exists() && has_head(&fallback_dir) {
+            fallback_dir
+        } else {
+            continue;
+        };
+        if let Err(e) = clone_for_replica(&clone_src, &dest, &link.base_branch, &task_branch, None) {
+            eprintln!("botnessd: replica {rep_id}: skip provisioning linked repo `{rel}`: {e}");
+            continue;
+        }
+        rep_links.insert(rel.clone(), link.clone());
+        links_dirty = true;
+        provisioned.push(ProvisionedRepo {
+            rel: rel.clone(),
+            branch: task_branch.clone(),
+            base_branch: link.base_branch.clone(),
+            host_path: Some(link.host_path.clone()),
+        });
+    }
+
+    // 2. repos.json を介さずワークスペース内に直接 clone / init された Git リポジトリも展開する
+    for rel in find_repos(&src_ws) {
+        if src_links.contains_key(&rel) {
+            continue;
+        }
+        let Ok(dest) = (if rel == "." { Ok(rep_ws.clone()) } else { safe_subpath(&rep_ws, &rel) }) else { continue };
+        if dest.join(".git").exists() {
+            continue;
+        }
+        let src_repo = if rel == "." { src_ws.clone() } else { src_ws.join(&rel) };
+        if !has_head(&src_repo) {
+            continue;
+        }
+        let src_cur = git(&src_repo, &["branch", "--show-current"]).map(|s| s.trim().to_string()).unwrap_or_default();
+        let base_branch = detect_default_base(&src_repo, &src_cur)
+            .map(|b| b.strip_prefix("origin/").unwrap_or(&b).to_string())
+            .or_else(|| (!src_cur.is_empty() && src_cur != "(detached)").then_some(src_cur))
+            .unwrap_or_else(|| "main".into());
+        let orig_url = git(&src_repo, &["remote", "get-url", "origin"]).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if let Err(e) = clone_for_replica(&src_repo, &dest, &base_branch, &task_branch, orig_url.as_deref()) {
+            eprintln!("botnessd: replica {rep_id}: skip provisioning workspace repo `{rel}`: {e}");
+            continue;
+        }
+        provisioned.push(ProvisionedRepo {
+            rel,
+            branch: task_branch.clone(),
+            base_branch,
+            host_path: None,
+        });
+    }
+
+    if links_dirty {
+        save_repo_links(home, rep_id, &rep_links)?;
+    }
+
+    // 3. レプリカ自身の focus が未設定なら、基準 Bot の focus（/workspace 配下）を引き継ぐ
+    if !home.bot_dir(rep_id).join("focus").exists() {
+        let src_focus = home.focus(source_bot_id);
+        if src_focus != "/workspace" && home.container_to_host(rep_id, &src_focus).is_some_and(|p| p.is_dir()) {
+            let _ = home.set_focus(rep_id, Some(&src_focus));
+        }
+    }
+
+    Ok(provisioned)
+}
+
 /// Bot の隔離リポジトリのコミットをホスト側の連携元リポジトリへ安全に fetch（および任意で基準ブランチへ merge）する
 pub fn sync_to_host_repo(home: &Home, bot_id: &str, focus_root: &Path, repo_rel: &str, merge_into_base: bool) -> anyhow::Result<String> {
     let ws_root = home.workspace(bot_id);
@@ -1029,6 +1196,34 @@ mod tests {
         let after_hunk_discard = std::fs::read_to_string(repo.join("multi.txt")).unwrap();
         assert!(after_hunk_discard.contains("line-2\n") && !after_hunk_discard.contains("line-2-edited"));
         assert!(after_hunk_discard.contains("line-11-edited\n"));
+
+        // レプリカ増設時の自動プロビジョニング: 1 号機 coder から 2 号機 coder-2 へ隔離リポジトリ・repos.json・focus を引き継ぐ
+        home.set_focus("coder", Some("proj")).unwrap();
+        std::fs::create_dir_all(home.bot_dir("coder-2")).unwrap();
+        // ホスト側が別ブランチに切り替わっていても基準ブランチ main から botness/coder-2 が切られることを検証
+        run(&["checkout", "-q", "-b", "scratch-host"]);
+        let prov = provision_replica_from_base(&home, "coder", "coder-2").unwrap();
+        assert_eq!(prov.len(), 1);
+        assert_eq!((prov[0].rel.as_str(), prov[0].branch.as_str(), prov[0].base_branch.as_str()), ("proj", "botness/coder-2", "main"));
+        assert_eq!(home.focus("coder-2"), "/workspace/proj");
+        let rep_focus = home.focus_host("coder-2");
+        let rep_links = load_repo_links(&home, "coder-2");
+        let rep_st = status_with_links(&home.workspace("coder-2"), &rep_focus, ".", &rep_links);
+        assert_eq!(rep_st.branch, "botness/coder-2");
+        assert_eq!(rep_st.host_base.as_deref(), Some("main"));
+        assert_eq!(rep_st.default_base.as_deref(), Some("main"));
+        // 2 回目の呼び出しは冪等で、レプリカ側の未コミット変更を壊さない
+        write_workspace_file(&rep_focus, "replica2.rs", "pub fn r2() -> u32 { 2 }\n").unwrap();
+        let prov_again = provision_replica_from_base(&home, "coder", "coder-2").unwrap();
+        assert!(prov_again.is_empty());
+        assert_eq!(std::fs::read_to_string(rep_focus.join("replica2.rs")).unwrap(), "pub fn r2() -> u32 { 2 }\n");
+        // レプリカ 2 号機からもホストの main へそのまま同期マージできる
+        run(&["checkout", "-q", "main"]);
+        discard_file(&root, "proj", "multi.txt").unwrap();
+        commit_all(&rep_focus, ".", "replica 2 feature", false).unwrap();
+        let rep_merge = sync_to_host_repo(&home, "coder-2", &rep_focus, ".", true).unwrap();
+        assert!(rep_merge.contains("Merged"), "{rep_merge}");
+        assert_eq!(std::fs::read_to_string(repo.join("replica2.rs")).unwrap(), "pub fn r2() -> u32 { 2 }\n");
 
         std::fs::remove_dir_all(&root).unwrap();
     }

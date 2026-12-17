@@ -1,6 +1,6 @@
 [package]
 name = "botness-client"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 
 # botnessd に接続するクライアント。Windows でもビルドできるよう botness-core には依存しない

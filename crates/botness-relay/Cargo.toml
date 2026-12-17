@@ -1,6 +1,6 @@
 [package]
 name = "botness-relay"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 
 # botnessd とクライアントを、リレー（relay/）経由の Noise で暗号化した通信路でつなぐ。daemon とクライアントの両方で使う

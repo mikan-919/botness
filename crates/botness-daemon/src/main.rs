@@ -383,6 +383,16 @@ impl Daemon {
         let existed = self.store.with(|db| db.bot(id))?;
         self.store.with(|db| db.upsert_bot(id, &cfg.name, &cfg.provider_name, &cfg.model_id, cfg.context_window))?;
         self.sync_schedules(id, true)?;
+        let provisioned = if let Some((base, _, _, _)) = self.home.deployment_of(id).filter(|(_, idx, _, _)| *idx >= 2) {
+            let home = self.home.clone();
+            let rep = id.to_string();
+            tokio::task::spawn_blocking(move || workspace::provision_replica_from_base(&home, &base, &rep)).await?.unwrap_or_else(|e| {
+                eprintln!("botnessd: {id}: replica workspace provisioning skipped: {e}");
+                vec![]
+            })
+        } else {
+            vec![]
+        };
         let slot = {
             let mut slots = self.slots.lock().unwrap();
             slots
@@ -397,7 +407,69 @@ impl Daemon {
         if autostart && (!stay_down || existed.is_none()) {
             self.start(&slot, cfg).await?;
         }
+        if !provisioned.is_empty() {
+            self.finish_replica_provisioning(id, &provisioned).await;
+        }
         Ok(())
+    }
+
+    /// 新規プロビジョニングされたレプリカの Git リポジトリについて、コンテナが稼働中（かつ plan 以外のモード）なら
+    /// `.botness/project.toml` の `worktree_setup` または `.botness/worktree-setup` を実行し、Bot 向けの案内を残す（アイドル状態は維持）
+    async fn finish_replica_provisioning(&self, id: &str, provisioned: &[workspace::ProvisionedRepo]) {
+        if provisioned.is_empty() {
+            return;
+        }
+        let rt_opt = match self.slot(id) {
+            Some(slot) => slot.rt.lock().await.clone(),
+            None => None,
+        };
+        let secrets = self.home.secrets(id);
+        let mut lines = Vec::new();
+        for p in provisioned {
+            let repo_host = if p.rel == "." { self.home.workspace(id) } else { self.home.workspace(id).join(&p.rel) };
+            let repo_container = if p.rel == "." { "/workspace".to_string() } else { format!("/workspace/{}", p.rel) };
+            let mut setup_note = String::new();
+            if let Some(rt) = rt_opt.as_ref().filter(|r| r.cfg.permission_mode != "plan") {
+                let setup_cmd = botness_core::config::load_project_config(&repo_host).and_then(|c| c.worktree_setup).or_else(|| {
+                    use std::os::unix::fs::PermissionsExt;
+                    let script = repo_host.join(".botness/worktree-setup");
+                    std::fs::metadata(&script)
+                        .ok()
+                        .filter(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                        .map(|_| "./.botness/worktree-setup".to_string())
+                });
+                if let Some(cmd) = setup_cmd {
+                    match rt
+                        .runner
+                        .exec(runner::next_id(), &cmd, Some(&repo_container), 300_000, false, secrets.clone(), |_, _| {}, &CancellationToken::new())
+                        .await
+                    {
+                        Ok(r) => {
+                            let combined = botness_core::tools::redact(&format!("{}{}", r.stdout, r.stderr), &secrets);
+                            let clipped = botness_core::tools::clip(combined.trim(), 1024, 256);
+                            let code = r.exit_code.unwrap_or(-1);
+                            setup_note = if clipped.is_empty() {
+                                format!(" (worktree_setup `{cmd}` exited {code})")
+                            } else {
+                                format!(" (worktree_setup `{cmd}` exited {code}: {clipped})")
+                            };
+                        }
+                        Err(e) => {
+                            setup_note = format!(" (worktree_setup `{cmd}` failed: {e})");
+                        }
+                    }
+                }
+            }
+            lines.push(format!("`{}` on branch `{}` (branched from `{}`){setup_note}", p.rel, p.branch, p.base_branch));
+        }
+        let focus = self.home.focus(id);
+        let note = format!(
+            "[botness] Provisioned isolated replica repository {}: {}. Working directory is {focus}.",
+            if lines.len() == 1 { "checkout" } else { "checkouts" },
+            lines.join("; ")
+        );
+        let _ = self.store.with(|db| db.push_pending(id, &format!("replica-repo:{}:{id}", now_ms()), "system", &note));
+        eprintln!("botnessd: {id}: provisioned replica repositories: {}", lines.join(", "));
     }
 
     fn container_spec(&self, cfg: &BotConfig) -> ContainerSpec {
@@ -1853,19 +1925,46 @@ impl Daemon {
                 let hp = PathBuf::from(&host_path);
                 let (dest_rel, task_branch, base_branch) =
                     tokio::task::spawn_blocking(move || workspace::import_host_repo(&home, &bid, &hp, branch.as_deref(), dest_name.as_deref())).await??;
-                let focus = self.home.set_focus(&bot_id, Some(&dest_rel))?;
-                let note = format!(
-                    "[botness] Connected isolated repository `{dest_rel}` (branch `{task_branch}` branched from `{base_branch}`). Working directory is now {focus}."
-                );
-                self.store.with(|db| db.push_pending(&bot_id, &format!("repo:{}", now_ms()), "system", &note))?;
+                let _ = self.home.set_focus(&bot_id, Some(&dest_rel))?;
+                let primary_prov = vec![workspace::ProvisionedRepo {
+                    rel: dest_rel.clone(),
+                    branch: task_branch.clone(),
+                    base_branch: base_branch.clone(),
+                    host_path: Some(host_path.clone()),
+                }];
+                self.finish_replica_provisioning(&bot_id, &primary_prov).await;
+
+                // 同じ Deployment の他レプリカが既に稼働中なら、各レプリカにも専用ブランチで即プロビジョニングする
+                let mut synced_peers = 0usize;
+                if let Some((base, _, _, _)) = self.home.deployment_of(&bot_id) {
+                    for peer in self.home.deployment_members(&base).unwrap_or_default() {
+                        if peer == bot_id {
+                            continue;
+                        }
+                        let h = self.home.clone();
+                        let src = bot_id.clone();
+                        let p_cl = peer.clone();
+                        if let Ok(Ok(prov)) = tokio::task::spawn_blocking(move || workspace::provision_replica_from_base(&h, &src, &p_cl)).await {
+                            if !prov.is_empty() {
+                                self.finish_replica_provisioning(&peer, &prov).await;
+                                synced_peers += 1;
+                            }
+                        }
+                    }
+                }
+                if synced_peers > 0 {
+                    self.emit(self.snapshot());
+                }
+
                 let ws_root = self.home.workspace(&bot_id);
                 let paths = tokio::task::spawn_blocking(move || attach::list_files(&ws_root)).await?;
                 let _ = tx.send(DaemonToTui::WorkspaceFiles { bot_id: bot_id.clone(), paths });
-                let _ = tx.send(DaemonToTui::GitActionDone {
-                    bot_id,
-                    repo: ".".into(),
-                    summary: format!("Connected `{dest_rel}` on branch `{task_branch}` (base `{base_branch}`)"),
-                });
+                let summary = if synced_peers > 0 {
+                    format!("Connected `{dest_rel}` on `{task_branch}` (+{synced_peers} replica(s) provisioned)")
+                } else {
+                    format!("Connected `{dest_rel}` on branch `{task_branch}` (base `{base_branch}`)")
+                };
+                let _ = tx.send(DaemonToTui::GitActionDone { bot_id, repo: ".".into(), summary });
             }
             TuiToDaemon::SyncToHostRepo { bot_id, repo, merge_into_base } => {
                 known(&bot_id)?;
@@ -2461,7 +2560,8 @@ impl Daemon {
                 self.emit(self.snapshot());
             }
             TuiToDaemon::GetHealth => {
-                let ids = self.store.with(|db| db.bot_ids())?;
+                let active_on_disk: std::collections::HashSet<String> = self.home.list_bots().into_iter().collect();
+                let ids: Vec<String> = self.store.with(|db| db.bot_ids())?.into_iter().filter(|id| active_on_disk.contains(id)).collect();
                 let now = now_ms();
                 let mut bots = Vec::with_capacity(ids.len());
                 for id in ids {
