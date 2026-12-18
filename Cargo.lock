@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "botness-client"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "botness-protocol",
@@ -821,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "botness-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "botness-daemon"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "botness-desktop"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -888,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "botness-protocol"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "botness-relay"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "botness-runner"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "blake3",
  "botness-protocol",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "botness-tui"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "botness-client",

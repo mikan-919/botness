@@ -1273,6 +1273,123 @@ impl Daemon {
         Ok(())
     }
 
+    /// 指定した追加レプリカ（`<base>-2..`）を即座にスロット・ディスクから外し、重いコンテナ停止／削除は裏で並列実行する
+    fn remove_replicas_fast(self: &Arc<Self>, base: &str, replica_ids: Vec<String>, delete_data: bool) -> Result<String> {
+        let Some((cur_rep, cur_max)) = self.home.deployment_spec(base) else {
+            anyhow::bail!("unknown bot `{base}`");
+        };
+        let prefix = format!("{base}-");
+        let mut targets: Vec<String> = Vec::new();
+        for raw in replica_ids {
+            let rid = raw.trim().to_string();
+            let is_child = rid != base
+                && (self.home.replica_parent_of(&rid).is_some_and(|(b, _)| b == base)
+                    || rid.strip_prefix(&prefix).and_then(|s| s.parse::<usize>().ok()).is_some_and(|i| i >= 2));
+            anyhow::ensure!(is_child, "`{rid}` is not a secondary replica of `{base}`");
+            if !targets.contains(&rid) {
+                targets.push(rid);
+            }
+        }
+        anyhow::ensure!(!targets.is_empty(), "select at least one replica to remove");
+
+        let trash_root = if delete_data {
+            let tr = self.home.root.join("trash").join(format!("{base}-replicas-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+            std::fs::create_dir_all(&tr)?;
+            Some(tr)
+        } else {
+            None
+        };
+
+        let mut bg_jobs: Vec<(String, Option<Arc<Slot>>, Option<PathBuf>)> = Vec::with_capacity(targets.len());
+        for rid in &targets {
+            self.registering.lock().unwrap().insert(rid.clone());
+            let removed_slot = self.slots.lock().unwrap().remove(rid);
+            if let Some(ref slot) = removed_slot {
+                slot.cancel.lock().unwrap().cancel();
+            }
+            self.terms.close_for_bot(rid);
+            self.ports.close_for_bot(rid);
+            self.provider_probes.lock().unwrap().remove(rid);
+
+            if let Some(ref tr) = trash_root {
+                let sub = tr.join(format!("replica-{rid}"));
+                std::fs::create_dir_all(&sub)?;
+                let bdir = self.home.bot_dir(rid);
+                if bdir.exists() {
+                    let _ = std::fs::rename(&bdir, sub.join("bot")).or_else(|_| std::fs::remove_dir_all(&bdir));
+                }
+                let mut deferred_sub = None;
+                for (src, name) in [(self.home.workspace(rid), "workspace"), (self.home.run_dir(rid), "run")] {
+                    if src.exists() && std::fs::rename(&src, sub.join(name)).is_err() {
+                        deferred_sub = Some(sub.clone());
+                    }
+                }
+                self.store.tx(|db| db.delete_bot(rid))?;
+                bg_jobs.push((rid.clone(), removed_slot, deferred_sub));
+            } else {
+                let bdir = self.home.bot_dir(rid);
+                if bdir.exists() {
+                    let _ = std::fs::remove_dir_all(&bdir);
+                }
+                let _ = self.engine.set_status(rid, BotStatus::Stopped);
+                bg_jobs.push((rid.clone(), removed_slot, None));
+            }
+        }
+
+        let remaining = (1 + self.home.existing_deployment_replica_indices(base).len()).clamp(1, 32);
+        let new_max = if cur_max > cur_rep { cur_max.max(remaining) } else { remaining };
+        let path = self.home.bot_dir(base).join("bot.toml");
+        let old = std::fs::read_to_string(&path)?;
+        let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
+        doc.remove("workers");
+        doc.remove("max_workers");
+        if remaining == 1 && new_max == 1 {
+            doc.remove("replicas");
+            doc.remove("max_replicas");
+        } else {
+            doc["replicas"] = toml_edit::value(remaining as i64);
+            if new_max > remaining {
+                doc["max_replicas"] = toml_edit::value(new_max as i64);
+            } else {
+                doc.remove("max_replicas");
+            }
+        }
+        let toml = doc.to_string();
+        std::fs::write(&path, &toml)?;
+
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut handles = Vec::with_capacity(bg_jobs.len());
+            for (rid, slot_opt, deferred_sub) in bg_jobs {
+                let me_i = me.clone();
+                handles.push(tokio::spawn(async move {
+                    if let Some(slot) = slot_opt {
+                        let _ = slot.rt.lock().await.take();
+                    }
+                    let cname = me_i.home.container_name(&rid);
+                    if delete_data {
+                        let _ = runner::remove_container(&cname).await;
+                        if let Some(sub) = deferred_sub {
+                            for (src, name) in [(me_i.home.workspace(&rid), "workspace"), (me_i.home.run_dir(&rid), "run")] {
+                                if src.exists() {
+                                    let _ = std::fs::rename(&src, sub.join(name));
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = runner::stop_container(&cname).await;
+                    }
+                    me_i.registering.lock().unwrap().remove(&rid);
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        });
+
+        Ok(toml)
+    }
+
     /// 自己修復: 動いているはずの Bot の runner に応答が無ければ（コンテナが落ちた・消された）、コンテナを起動し直す。
     /// 起動に失敗して Error のままの Bot もやり直す。失敗が続けば間隔を 30 秒から倍々（上限 8 分）に空ける
     async fn healer(self: Arc<Self>) {
@@ -2364,124 +2481,38 @@ impl Daemon {
             }
             TuiToDaemon::RemoveBotReplicas { bot_id, replica_ids, delete_data } => {
                 let base = self.home.deployment_of(&bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.clone());
-                let Some((cur_rep, cur_max)) = self.home.deployment_spec(&base) else {
-                    anyhow::bail!("unknown bot `{base}`");
-                };
-                let prefix = format!("{base}-");
-                let mut targets: Vec<String> = Vec::new();
-                for raw in replica_ids {
-                    let rid = raw.trim().to_string();
-                    let is_child = rid != base
-                        && (self.home.replica_parent_of(&rid).is_some_and(|(b, _)| b == base)
-                            || rid.strip_prefix(&prefix).and_then(|s| s.parse::<usize>().ok()).is_some_and(|i| i >= 2));
-                    anyhow::ensure!(is_child, "`{rid}` is not a secondary replica of `{base}`");
-                    if !targets.contains(&rid) {
-                        targets.push(rid);
-                    }
-                }
-                anyhow::ensure!(!targets.is_empty(), "select at least one replica to remove");
-
-                let trash_root = if delete_data {
-                    let tr = self.home.root.join("trash").join(format!("{base}-replicas-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-                    std::fs::create_dir_all(&tr)?;
-                    Some(tr)
-                } else {
-                    None
-                };
-
-                let mut bg_jobs: Vec<(String, Option<Arc<Slot>>, Option<PathBuf>)> = Vec::with_capacity(targets.len());
-                for rid in &targets {
-                    self.registering.lock().unwrap().insert(rid.clone());
-                    let removed_slot = self.slots.lock().unwrap().remove(rid);
-                    if let Some(ref slot) = removed_slot {
-                        slot.cancel.lock().unwrap().cancel();
-                    }
-                    self.terms.close_for_bot(rid);
-                    self.ports.close_for_bot(rid);
-                    self.provider_probes.lock().unwrap().remove(rid);
-
-                    if let Some(ref tr) = trash_root {
-                        let sub = tr.join(format!("replica-{rid}"));
-                        std::fs::create_dir_all(&sub)?;
-                        let bdir = self.home.bot_dir(rid);
-                        if bdir.exists() {
-                            let _ = std::fs::rename(&bdir, sub.join("bot")).or_else(|_| std::fs::remove_dir_all(&bdir));
-                        }
-                        // マウント中でも親ディレクトリ rename が通れば即座に退避、EBUSY ならコンテナ削除直後に退避する
-                        let mut deferred_sub = None;
-                        for (src, name) in [(self.home.workspace(rid), "workspace"), (self.home.run_dir(rid), "run")] {
-                            if src.exists() && std::fs::rename(&src, sub.join(name)).is_err() {
-                                deferred_sub = Some(sub.clone());
-                            }
-                        }
-                        self.store.tx(|db| db.delete_bot(rid))?;
-                        bg_jobs.push((rid.clone(), removed_slot, deferred_sub));
-                    } else {
-                        let bdir = self.home.bot_dir(rid);
-                        if bdir.exists() {
-                            let _ = std::fs::remove_dir_all(&bdir);
-                        }
-                        let _ = self.engine.set_status(rid, BotStatus::Stopped);
-                        bg_jobs.push((rid.clone(), removed_slot, None));
-                    }
-                }
-
-                let remaining = (1 + self.home.existing_deployment_replica_indices(&base).len()).clamp(1, 32);
-                let new_max = if cur_max > cur_rep { cur_max.max(remaining) } else { remaining };
-                let path = self.home.bot_dir(&base).join("bot.toml");
-                let old = std::fs::read_to_string(&path)?;
-                let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
-                doc.remove("workers");
-                doc.remove("max_workers");
-                if remaining == 1 && new_max == 1 {
-                    doc.remove("replicas");
-                    doc.remove("max_replicas");
-                } else {
-                    doc["replicas"] = toml_edit::value(remaining as i64);
-                    if new_max > remaining {
-                        doc["max_replicas"] = toml_edit::value(new_max as i64);
-                    } else {
-                        doc.remove("max_replicas");
-                    }
-                }
-                let toml = doc.to_string();
-                std::fs::write(&path, &toml)?;
-
+                let toml = self.remove_replicas_fast(&base, replica_ids, delete_data)?;
                 self.emit(DaemonToTui::TermSessions { terms: self.terms.summaries() });
                 let snap = self.snapshot();
                 self.emit(snap.clone());
                 let _ = tx.send(snap);
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id: base, toml });
-
-                let me = self.clone();
-                tokio::spawn(async move {
-                    let mut handles = Vec::with_capacity(bg_jobs.len());
-                    for (rid, slot_opt, deferred_sub) in bg_jobs {
-                        let me_i = me.clone();
-                        handles.push(tokio::spawn(async move {
-                            if let Some(slot) = slot_opt {
-                                let _ = slot.rt.lock().await.take();
-                            }
-                            let cname = me_i.home.container_name(&rid);
-                            if delete_data {
-                                let _ = runner::remove_container(&cname).await;
-                                if let Some(sub) = deferred_sub {
-                                    for (src, name) in [(me_i.home.workspace(&rid), "workspace"), (me_i.home.run_dir(&rid), "run")] {
-                                        if src.exists() {
-                                            let _ = std::fs::rename(&src, sub.join(name));
-                                        }
-                                    }
-                                }
-                            } else {
-                                let _ = runner::stop_container(&cname).await;
-                            }
-                            me_i.registering.lock().unwrap().remove(&rid);
-                        }));
-                    }
-                    for h in handles {
-                        let _ = h.await;
-                    }
-                });
+            }
+            TuiToDaemon::MergeReplicaToBase { replica_id, repo, retire_replica } => {
+                known(&replica_id)?;
+                let Some((base, idx, _, _)) = self.home.deployment_of(&replica_id).filter(|(b, i, _, _)| b != &replica_id && *i >= 2) else {
+                    anyhow::bail!("`{replica_id}` is not a secondary replica");
+                };
+                let _ = idx;
+                let home = self.home.clone();
+                let (b_cl, r_cl, repo_cl) = (base.clone(), replica_id.clone(), repo.clone());
+                let summary = tokio::task::spawn_blocking(move || workspace::merge_replica_into_base(&home, &b_cl, &r_cl, &repo_cl)).await??;
+                if retire_replica {
+                    let toml = self.remove_replicas_fast(&base, vec![replica_id.clone()], true)?;
+                    self.emit(DaemonToTui::TermSessions { terms: self.terms.summaries() });
+                    let snap = self.snapshot();
+                    self.emit(snap.clone());
+                    let _ = tx.send(snap);
+                    let _ = tx.send(DaemonToTui::BotConfig { bot_id: base.clone(), toml });
+                    let _ = tx.send(DaemonToTui::GitActionDone {
+                        bot_id: base,
+                        repo,
+                        summary: format!("{summary} · removed `{replica_id}`"),
+                    });
+                } else {
+                    let _ = tx.send(DaemonToTui::GitActionDone { bot_id: base, repo: repo.clone(), summary: summary.clone() });
+                    let _ = tx.send(DaemonToTui::GitActionDone { bot_id: replica_id, repo, summary });
+                }
             }
             TuiToDaemon::GetBotFiles { bot_id } => {
                 known(&bot_id)?;

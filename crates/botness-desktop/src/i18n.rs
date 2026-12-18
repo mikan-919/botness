@@ -1005,6 +1005,11 @@ const JA: &[(&str, &str)] = &[
     ("Remove replicas…", "レプリカを選択して削除…"),
     ("×{n} · Remove replicas…", "×{n} · レプリカ削除…"),
     ("+ Add replica", "+ レプリカ追加"),
+    ("Replica @{rep} → primary @{base}", "レプリカ @{rep} → 本体 @{base}"),
+    ("Merge into #1", "本体 #1 へマージ"),
+    ("Merge & remove replica", "#1 へマージして削除"),
+    ("Merge & remove", "マージして削除"),
+    ("Merging @{rep} into @{base}…", "@{rep} の変更を @{base} へマージ中…"),
 ];
 
 #[cfg(test)]

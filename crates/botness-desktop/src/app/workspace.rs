@@ -171,6 +171,33 @@ impl BotnessApp {
                 }))
             };
             sec = sec.child(changes);
+            let base_of_ws = self.bot_base_scope(bot);
+            if base_of_ws != bot && has_changes {
+                let (b_m1, r_m1) = (bot.to_string(), r.path.clone());
+                let (b_m2, r_m2) = (bot.to_string(), r.path.clone());
+                sec = sec.child(
+                    h_flex()
+                        .pl(px(36.))
+                        .pr(px(8.))
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            button(SharedString::from(format!("ws-rep-merge-{ix}")), t("Merge into #1"), Kind::Quiet).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.merge_replica_to_base(&b_m1, &r_m1, false, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            button(SharedString::from(format!("ws-rep-merge-retire-{ix}")), t("Merge & remove"), Kind::Primary).on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.merge_replica_to_base(&b_m2, &r_m2, true, cx);
+                                },
+                            )),
+                        ),
+                );
+            }
             // 開いているときは、Changes の下に変わったファイルを並べる
             if open {
                 for f in r.files.iter().take(12) {

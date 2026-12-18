@@ -1124,6 +1124,44 @@ impl BotnessApp {
                 )
         });
 
+        let base_bot_for_rep = self.bot_base_scope(&bot);
+        let replica_bar = (base_bot_for_rep != bot).then(|| {
+            let (b_m1, r_m1) = (bot.clone(), repo.clone());
+            let (b_m2, r_m2) = (bot.clone(), repo.clone());
+            h_flex()
+                .px_3()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .bg(c(pal::SIDEBAR).opacity(0.6))
+                .border_b_1()
+                .border_color(c(pal::LINE))
+                .text_xs()
+                .child(Icon::from(Ico::GitBranch).size_3p5().text_color(c(pal::GREEN)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(c(pal::MUTED))
+                        .child(tf("Replica @{rep} → primary @{base}", &[("rep", &bot), ("base", &base_bot_for_rep)])),
+                )
+                .child(
+                    button(SharedString::from(format!("rep-merge-{pane_id}")), t("Merge into #1"), Kind::Quiet).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.merge_replica_to_base(&b_m1, &r_m1, false, cx);
+                        },
+                    )),
+                )
+                .child(
+                    button(SharedString::from(format!("rep-merge-retire-{pane_id}")), t("Merge & remove replica"), Kind::Primary).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.merge_replica_to_base(&b_m2, &r_m2, true, cx);
+                        },
+                    )),
+                )
+        });
+
         // 未コミット変更があるときのインライン Commit / Commit & Push バー
         let ship_bar = (is_working && working_dirty > 0).then(|| {
             h_flex()
@@ -1560,6 +1598,7 @@ impl BotnessApp {
             .children(commit_list)
             .children(turn_list)
             .children(host_bar)
+            .children(replica_bar)
             .children(ship_bar)
             .children(review_bar)
             .child(div().flex_1().min_h_0().child(div().child(body).overflow_y_scrollbar()))
@@ -2738,6 +2777,24 @@ impl BotnessApp {
             .is_some_and(|(target, at)| at.elapsed() < Duration::from_secs(8) && actual_pods < *target)
     }
 
+    pub(super) fn merge_replica_to_base(&mut self, replica_id: &str, repo: &str, retire_replica: bool, cx: &mut Context<Self>) {
+        let base = self.bot_base_scope(replica_id);
+        if base == replica_id {
+            return;
+        }
+        if retire_replica {
+            self.pending_merge_retire = Some((replica_id.to_string(), base.clone()));
+            self.pending_scale_out.remove(&base);
+        }
+        self.send(TuiToDaemon::MergeReplicaToBase {
+            replica_id: replica_id.to_string(),
+            repo: repo.to_string(),
+            retire_replica,
+        });
+        self.model.set_status(tf("Merging @{rep} into @{base}…", &[("rep", &replica_id), ("base", &base)]));
+        cx.notify();
+    }
+
     pub(super) fn scale_out_bot(&mut self, bot_or_base: &str, cx: &mut Context<Self>) {
         let base = self.bot_base_scope(bot_or_base);
         let cur = self.effective_replicas_of(&base);
@@ -2867,8 +2924,10 @@ impl BotnessApp {
             let ws = self.bot_ws(&b.bot_id);
             let repo_meta = ws.and_then(|w| w.repos.first()).map(|r| {
                 let (added, removed) = r.files.iter().fold((0u64, 0u64), |(a, d), f| (a + f.added, d + f.removed));
-                (r.branch.clone(), added, removed)
+                (r.path.clone(), r.branch.clone(), added, removed, r.base_ahead)
             });
+            let can_merge_row = !is_primary && repo_meta.as_ref().is_some_and(|(_, _, a, d, ahead)| *a > 0 || *d > 0 || *ahead > 0);
+            let merge_row_target = repo_meta.as_ref().map(|(rp, _, _, _, _)| (b.bot_id.clone(), rp.clone()));
             let rid_toggle = b.bot_id.clone();
 
             h_flex()
@@ -2943,21 +3002,50 @@ impl BotnessApp {
                                 }),
                         )
                         .child(match repo_meta {
-                            Some((branch, added, removed)) => h_flex()
+                            Some((_, branch, added, removed, ahead)) => h_flex()
                                 .gap_1p5()
                                 .items_center()
                                 .text_size(px(11.))
                                 .child(Icon::from(Ico::GitBranch).size_3().text_color(c(pal::FAINT)))
                                 .child(div().min_w_0().truncate().font_family(mono.clone()).text_color(c(pal::MUTED)).child(branch))
+                                .when(added == 0 && removed == 0 && ahead > 0, |d| {
+                                    d.child(div().font_family(mono.clone()).text_color(c(pal::GREEN)).child(format!("↑{ahead}")))
+                                })
                                 .when(added > 0 || removed > 0, |d| {
                                     d.child(div().font_family(mono.clone()).text_color(c(pal::GREEN)).child(format!("+{added}")))
                                         .child(div().font_family(mono.clone()).text_color(c(pal::ROSE)).child(format!("-{removed}")))
                                 })
-                                .when(added == 0 && removed == 0, |d| d.child(div().text_color(c(pal::FAINT)).child(t("clean"))))
+                                .when(added == 0 && removed == 0 && ahead == 0, |d| d.child(div().text_color(c(pal::FAINT)).child(t("clean"))))
                                 .into_any_element(),
                             None => div().text_size(px(11.)).font_family(mono.clone()).text_color(c(pal::FAINT)).child(b.model_label()).into_any_element(),
                         }),
                 )
+                .when(can_merge_row, |d| {
+                    if let Some((m_bid, m_repo)) = merge_row_target {
+                        d.child(
+                            div()
+                                .id(("rm-rep-merge", ix))
+                                .occlude()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(5.))
+                                .bg(c(pal::SURFACE))
+                                .border_1()
+                                .border_color(c(pal::LINE))
+                                .text_size(px(11.))
+                                .cursor_pointer()
+                                .text_color(c(pal::TEXT))
+                                .hover(|s| s.bg(c(pal::HOVER)))
+                                .child(t("Merge into #1"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.merge_replica_to_base(&m_bid, &m_repo, false, cx);
+                                })),
+                        )
+                    } else {
+                        d
+                    }
+                })
                 .child(
                     h_flex()
                         .flex_none()

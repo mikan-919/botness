@@ -365,6 +365,7 @@ pub struct BotnessApp {
     new_bot_modal: NewBotModal,
     remove_replicas_modal: RemoveReplicasModal,
     pending_scale_out: HashMap<String, (u32, std::time::Instant)>,
+    pending_merge_retire: Option<(String, String)>,
     active_race_bots: Vec<String>,
     next_pane_id: PaneId,
     next_split_id: SplitId,
@@ -924,6 +925,7 @@ impl BotnessApp {
                 delete_data: true,
             },
             pending_scale_out: HashMap::new(),
+            pending_merge_retire: None,
             active_race_bots: vec![],
             next_pane_id,
             next_split_id,
@@ -1339,8 +1341,31 @@ impl BotnessApp {
                             _ => {}
                         }
                     }
+                    let switch_after_retire = match (&ev, &self.pending_merge_retire) {
+                        (DaemonToTui::Snapshot { bots, .. }, Some((rep_id, base_id)))
+                            if !bots.iter().any(|b| &b.bot_id == rep_id) && bots.iter().any(|b| &b.bot_id == base_id) =>
+                        {
+                            let focus_was_rep = self.model.selected.as_deref() == Some(rep_id.as_str());
+                            Some((rep_id.clone(), base_id.clone(), focus_was_rep))
+                        }
+                        _ => None,
+                    };
                     for m in self.model.apply(ev) {
                         self.send(m);
+                    }
+                    if let Some((rep_id, base_id, focus_was_rep)) = switch_after_retire {
+                        self.pending_merge_retire = None;
+                        let close_panes: Vec<PaneId> = self
+                            .extra_panes
+                            .iter()
+                            .filter_map(|(&pid, ep)| (ep.bot_id.as_deref() == Some(rep_id.as_str())).then_some(pid))
+                            .collect();
+                        for pid in close_panes {
+                            self.close_pane(pid, window, cx);
+                        }
+                        if focus_was_rep {
+                            self.select_bot(base_id, window, cx);
+                        }
                     }
                     // 接続時・再接続時・Bot 削除後の Snapshot で、消えた Bot のペインや設定画面を片付け、残っているペインを取り寄せる
                     if is_snapshot {

@@ -935,6 +935,91 @@ pub fn sync_to_host_repo(home: &Home, bot_id: &str, focus_root: &Path, repo_rel:
     }
 }
 
+/// 追加レプリカ `replica_id` の変更（未コミット変更があれば自動コミット）を親 Bot `base_id` の対応リポジトリへマージする。
+/// 競合時は `merge --abort` で親 Bot を汚さずにエラーを返す。
+pub fn merge_replica_into_base(home: &Home, base_id: &str, replica_id: &str, repo_rel: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(base_id != replica_id, "`{replica_id}` is already the primary bot");
+    let rep_ws = home.workspace(replica_id);
+    let rep_focus = home.focus_host(replica_id);
+    let rep_repo = if repo_rel == "." { rep_focus.clone() } else { safe_subpath(&rep_focus, repo_rel)? };
+    anyhow::ensure!(rep_repo.join(".git").exists(), "`{repo_rel}` is not a git repository in `{replica_id}`");
+
+    let ws_rel = rep_repo
+        .strip_prefix(&rep_ws)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .map(|s| if s.is_empty() { ".".to_string() } else { s })
+        .ok_or_else(|| anyhow::anyhow!("repository is outside `{replica_id}`'s workspace"))?;
+    let base_ws = home.workspace(base_id);
+    let base_repo = if ws_rel == "." { base_ws } else { safe_subpath(&base_ws, &ws_rel)? };
+    anyhow::ensure!(base_repo.join(".git").exists(), "primary bot `{base_id}` does not have repository `{ws_rel}`");
+
+    let base_dirty = git(&base_repo, &["status", "--porcelain"]).unwrap_or_default();
+    anyhow::ensure!(
+        base_dirty.trim().is_empty(),
+        "primary bot `{base_id}` has uncommitted changes in `{ws_rel}`; commit or discard them in `{base_id}` first"
+    );
+
+    if !status(&rep_focus, repo_rel).files.is_empty() {
+        commit_all(&rep_focus, repo_rel, &format!("Adopt changes from {replica_id}"), false)?;
+    }
+    anyhow::ensure!(has_head(&rep_repo), "replica `{replica_id}` repository has no commits yet");
+
+    let remote_ref = format!("refs/remotes/botness/{replica_id}");
+    let out_fetch = Command::new("git")
+        .args(["-c", "safe.directory=*"])
+        .arg("-C")
+        .arg(&base_repo)
+        .args(["fetch", &rep_repo.to_string_lossy(), &format!("+HEAD:{remote_ref}")])
+        .output()?;
+    anyhow::ensure!(
+        out_fetch.status.success(),
+        "git fetch into `{base_id}` failed: {}",
+        String::from_utf8_lossy(&out_fetch.stderr).trim()
+    );
+
+    let already = has_head(&base_repo)
+        && Command::new("git")
+            .args(["-c", "safe.directory=*"])
+            .arg("-C")
+            .arg(&base_repo)
+            .args(["merge-base", "--is-ancestor", &remote_ref, "HEAD"])
+            .status()
+            .is_ok_and(|s| s.success());
+    let base_branch = git(&base_repo, &["branch", "--show-current"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| base_id.to_string());
+    if already {
+        return Ok(format!("`{base_id}` ({base_branch}) already includes all changes from `{replica_id}`"));
+    }
+
+    let merge = Command::new("git")
+        .args(["-c", "safe.directory=*", "-c", "user.name=botness", "-c", "user.email=botness@localhost"])
+        .arg("-C")
+        .arg(&base_repo)
+        .args(["merge", "--no-edit", &remote_ref])
+        .output()?;
+    if !merge.status.success() {
+        let conflicts = git(&base_repo, &["diff", "--name-only", "--diff-filter=U"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = Command::new("git").args(["-c", "safe.directory=*"]).arg("-C").arg(&base_repo).args(["merge", "--abort"]).output();
+        let detail = if conflicts.is_empty() {
+            String::from_utf8_lossy(&merge.stderr).trim().to_string()
+        } else {
+            format!("conflicts in {conflicts}")
+        };
+        anyhow::bail!("merge conflict into `{base_id}` ({detail}); merge aborted and `{replica_id}` kept intact");
+    }
+
+    Ok(format!("Merged `{replica_id}` into `{base_id}` ({base_branch})"))
+}
+
 /// GitHub リモート URL（SSH / HTTPS）から `owner/repo` スラッグを取り出す
 pub fn parse_github_slug(remote_url: &str) -> Option<String> {
     let u = remote_url.trim().trim_end_matches('/');
@@ -1224,6 +1309,15 @@ mod tests {
         let rep_merge = sync_to_host_repo(&home, "coder-2", &rep_focus, ".", true).unwrap();
         assert!(rep_merge.contains("Merged"), "{rep_merge}");
         assert_eq!(std::fs::read_to_string(repo.join("replica2.rs")).unwrap(), "pub fn r2() -> u32 { 2 }\n");
+
+        // レプリカ coder-2 の未コミット変更もそのまま親 Bot coder (#1) のワークスペースへ自動コミット＆マージできる
+        write_workspace_file(&rep_focus, "from_rep2_uncommitted.rs", "pub const ADOPTED: bool = true;\n").unwrap();
+        let into_base = merge_replica_into_base(&home, "coder", "coder-2", ".").unwrap();
+        assert!(into_base.contains("Merged `coder-2` into `coder`"), "{into_base}");
+        assert_eq!(
+            std::fs::read_to_string(home.focus_host("coder").join("from_rep2_uncommitted.rs")).unwrap(),
+            "pub const ADOPTED: bool = true;\n"
+        );
 
         std::fs::remove_dir_all(&root).unwrap();
     }
