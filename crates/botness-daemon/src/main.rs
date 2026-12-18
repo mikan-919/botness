@@ -7,6 +7,7 @@ mod providers;
 mod push;
 mod relay;
 mod setup;
+mod skills_admin;
 mod term;
 mod usage;
 mod workspace;
@@ -672,6 +673,37 @@ impl Daemon {
         let servers = mcp_admin::collect_servers(&self.home, &by_scope, &global_obs, probe).await;
         let presets = mcp_admin::detect_presets();
         DaemonToTui::McpServers { servers, presets }
+    }
+
+    async fn collect_skills(&self) -> DaemonToTui {
+        let home = self.home.clone();
+        let (skills, host_skills) = tokio::task::spawn_blocking(move || {
+            (skills_admin::list_configured_skills(&home), skills_admin::discover_host_skills())
+        })
+        .await
+        .unwrap_or_default();
+        DaemonToTui::Skills { skills, host_skills }
+    }
+
+    async fn mark_acp_skills_stale(&self, scope: &str) {
+        let target_base = (scope != "global" && !scope.is_empty())
+            .then(|| self.home.deployment_of(scope).map(|(b, _, _, _)| b).unwrap_or_else(|| scope.to_string()));
+        let slot_list: Vec<(String, Arc<Slot>)> = self.slots.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (bot_id, slot) in slot_list {
+            if let Some(ref want) = target_base {
+                let base = self.home.deployment_of(&bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.clone());
+                if &base != want {
+                    continue;
+                }
+            }
+            if let Some(rt) = slot.rt.lock().await.clone() {
+                if let Ok(mut acp) = rt.acp.try_lock() {
+                    if let Some(conn) = acp.as_mut() {
+                        conn.primed = false;
+                    }
+                }
+            }
+        }
     }
 
     /// bots/<id>/routines/*.md を schedules に同期する。cron 式が変わらないものは次の実行時刻を引き継ぐ。
@@ -1519,6 +1551,7 @@ impl Daemon {
                     tokio::spawn(async move {
                         let _ = tx_p.send(me_p.collect_providers(None, false).await);
                         let _ = tx_p.send(me_p.collect_mcp_servers(false).await);
+                        let _ = tx_p.send(me_p.collect_skills().await);
                     });
                 }
                 if let Some(f) = forward.take() {
@@ -2561,6 +2594,36 @@ impl Daemon {
                 self.emit(ev.clone());
                 let _ = tx.send(ev);
             }
+            TuiToDaemon::ListSkills => {
+                let (me, tx) = (self.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let _ = tx.send(me.collect_skills().await);
+                });
+            }
+            TuiToDaemon::UpsertSkill { spec } => {
+                skills_admin::upsert(&self.home, &spec)?;
+                if let Some(prev) = spec.previous_scope.as_deref() {
+                    self.mark_acp_skills_stale(prev).await;
+                }
+                self.mark_acp_skills_stale(&spec.scope).await;
+                let ev = self.collect_skills().await;
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
+            }
+            TuiToDaemon::ImportHostSkill { scope, source_path, slug } => {
+                skills_admin::import_host_skill(&self.home, &scope, &source_path, slug.as_deref())?;
+                self.mark_acp_skills_stale(&scope).await;
+                let ev = self.collect_skills().await;
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
+            }
+            TuiToDaemon::DeleteSkill { scope, slug } => {
+                skills_admin::delete(&self.home, &scope, &slug)?;
+                self.mark_acp_skills_stale(&scope).await;
+                let ev = self.collect_skills().await;
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
+            }
             TuiToDaemon::SetPermissionMode { bot_id, mode } => {
                 known(&bot_id)?;
                 let mode = mode.trim().to_ascii_lowercase();
@@ -2805,6 +2868,11 @@ impl Daemon {
                 diff_text
             };
             out.push_str(&format!("\n\n<attached_file path=\"@diff (uncommitted git diff)\">\n{body}\n</attached_file>"));
+        }
+        for sk_name in skills_admin::extract_skill_mentions(text) {
+            if let Ok(body) = prefix::load_skill(&self.home, bot_id, &sk_name) {
+                out.push_str(&format!("\n\n<attached_skill name=\"{sk_name}\">\n{body}\n</attached_skill>"));
+            }
         }
         out
     }

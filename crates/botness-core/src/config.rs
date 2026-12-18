@@ -1209,6 +1209,17 @@ impl Home {
         let base = self.deployment_of(bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.to_string());
         self.bot_dir(&base).join("mcp.json")
     }
+
+    /// 全 Bot 共通の `~/.botness/skills/`
+    pub fn global_skills_dir(&self) -> PathBuf {
+        self.root.join("skills")
+    }
+
+    /// Bot 個別（複数レプリカの場合は親 `<base>` と共有）の `bots/<base>/skills/`
+    pub fn bot_skills_dir(&self, bot_id: &str) -> PathBuf {
+        let base = self.deployment_of(bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.to_string());
+        self.bot_dir(&base).join("skills")
+    }
 }
 
 pub fn load_mcp_file(path: &Path) -> Result<McpJson, String> {

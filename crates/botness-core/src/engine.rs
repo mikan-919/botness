@@ -340,6 +340,15 @@ impl Engine {
                     pre.push_str(&format!("\n\n# {title}\n{}", body.trim()));
                 }
             }
+            if conn.has_tools {
+                let sk = crate::prefix::skills(&self.home, id);
+                if !sk.is_empty() {
+                    pre.push_str("\n\n# Available skills (call load_skill(name) when relevant)");
+                    for k in sk {
+                        pre.push_str(&format!("\n- {}: {}", k.name, k.description));
+                    }
+                }
+            }
             prompt = format!("{pre}\n\n---\n\n{prompt}");
             conn.primed = true;
         }

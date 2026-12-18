@@ -562,6 +562,10 @@ Gmail、Google Calendar、Google Drive、Notion などのサービスは、そ�
 
 MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホストの環境変数と `~/.botness/.env` から展開します。ツール名は `mcp__<server>__<tool>` になり、既定では呼ぶたびに承認が必要です。起動に失敗したサーバーは飛ばし、TUI にエラーとして表示します。
 
+### skills/（`設定 → スキル` / Bot スタジオ `スキル` GUI またはファイル編集）
+
+デスクトップアプリの **`設定 → スキル`**（`/skills`）または各 Bot の設定スタジオ内 **`スキル`** タブから、全 Bot 共通の `~/.botness/skills/<id>/SKILL.md` と Bot 個別の `~/.botness/bots/<bot_id>/skills/<id>/SKILL.md` を作成・有効／無効切替・Markdown プレビュー編集できます。ホスト上の `~/.claude/skills`・`~/.codex/skills`・`~/.agents/skills` も自動検出し、同梱スクリプトや参照ファイルごとワンクリックで取り込めます。有効なスキルは builtin・ACP 両方の Bot から `load_skill` ツールまたはチャットの `@skill:<id>` メンション補完で利用できます。
+
 ## ツール
 
 | ツール | 実行場所 | 既定の承認 | 説明 |

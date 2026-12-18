@@ -70,6 +70,7 @@ pub enum Cmd {
     Tasks,
     Providers,
     Mcp,
+    Skills,
     Settings,
     ToggleWorkspace,
     ToggleTerminal,
@@ -87,6 +88,7 @@ pub enum Cmd {
     BotSoul,
     BotMemory,
     BotRoutines,
+    BotSkills,
     /// 選んでいる Bot の作業場所をエディタで開く
     OpenEditor,
     Find,

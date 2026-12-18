@@ -34,6 +34,7 @@ mod overlays;
 mod pages;
 mod providers;
 mod routines;
+mod skills;
 pub(crate) mod slash;
 mod split;
 mod theme;
@@ -45,6 +46,7 @@ use helpers::*;
 use mcp::*;
 use providers::*;
 use routines::*;
+use skills::*;
 use split::*;
 /// 色。地は深みのあるグラファイト、文字は陶器色、琥珀は判断待ちだけ
 pub mod pal {
@@ -352,6 +354,8 @@ pub struct BotnessApp {
     providers: ProviderStudio,
     /// ホスト側 MCP サーバー管理スタジオ（Settings → MCP）
     mcp: McpStudio,
+    /// スキル管理スタジオ（Settings → Skills / Bot スタジオ → Skills）
+    skills: SkillStudio,
     /// 二分木タイリング分割（アクティブなペインは selected / list / rows / prompt に直接持ち、他は extra_panes に持つ）
     pane_tree: SplitNode,
     active_pane: PaneId,
@@ -610,8 +614,14 @@ impl BotnessApp {
         };
         let providers = ProviderStudio::new(window, cx);
         let mcp = McpStudio::new(window, cx);
+        let skills = SkillStudio::new(window, cx);
         let subs = vec![
             root_prompt_sub,
+            cx.subscribe_in(&skills.host_filter_input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&diff_comment_input, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     this.commit_diff_comment(false, window, cx);
@@ -861,6 +871,7 @@ impl BotnessApp {
             routines,
             providers,
             mcp,
+            skills,
             saving: false,
             settings_input,
             secret_names: Vec::new(),
@@ -1079,6 +1090,9 @@ impl BotnessApp {
                         self.model.set_status(t("Saved MCP server settings.").into());
                     }
                     self.receive_mcp_servers(servers, presets, window, cx);
+                }
+                DaemonToTui::Skills { skills, host_skills } => {
+                    self.receive_skills(skills, host_skills, window, cx);
                 }
                 DaemonToTui::Models { request_id, models, error } => {
                     if let Some((_, got)) = self.picker_models.as_mut().filter(|(id, _)| *id == request_id) {
@@ -1742,6 +1756,9 @@ impl BotnessApp {
         if self.app_tab == 5 {
             self.send(TuiToDaemon::ListMcpServers { probe: false });
         }
+        if self.app_tab == 6 {
+            self.send(TuiToDaemon::ListSkills);
+        }
         if self.app_tab == 2 {
             self.send(TuiToDaemon::GetHealth);
         }
@@ -1845,6 +1862,10 @@ impl BotnessApp {
             }
             "/mcp" => {
                 self.open_app_settings(Some(5), cx);
+                true
+            }
+            "/skills" => {
+                self.open_app_settings(Some(6), cx);
                 true
             }
             "/mode" => {
@@ -2027,9 +2048,10 @@ impl BotnessApp {
             }
         }
         let files: &[String] = sel.as_ref().and_then(|b| self.model.files.get(b)).map(|(_, f)| f.as_slice()).unwrap_or(&[]);
+        let active_skills = crate::model::active_skills_for_bot(&self.skills.skills, &self.model.bots, sel.as_deref());
         self.mention = found.and_then(|(at, q)| {
             // 話しかけている Bot 自身は出さない
-            let candidates = crate::model::mention_candidates(&self.model.bots, files, &q, sel.as_deref());
+            let candidates = crate::model::mention_candidates_with_skills(&self.model.bots, files, &active_skills, &q, sel.as_deref());
             // 打ち切った名前そのものだけが残ったなら出さない
             if candidates.is_empty() || (candidates.len() == 1 && candidates[0].text == q) {
                 return None;
@@ -2433,6 +2455,10 @@ impl BotnessApp {
                 row.child(icon.size_4().text_color(c(pal::AMBER)))
                     .child(div().font_family(mono.clone()).text_sm().font_weight(FontWeight::MEDIUM).child(format!("@{}", cand.text)))
                     .child(div().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(t(desc)))
+            } else if let Some(ref desc) = cand.skill_desc {
+                row.child(Icon::new(IconName::BookOpen).size_4().text_color(c(pal::GREEN)))
+                    .child(div().font_family(mono.clone()).text_sm().font_weight(FontWeight::MEDIUM).child(format!("@{}", cand.text)))
+                    .child(div().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(desc.clone()))
             } else if cand.is_file {
                 let (dir, name) = cand.text.rsplit_once('/').map(|(d, n)| (format!("{d}/"), n.to_string())).unwrap_or((String::new(), cand.text.clone()));
                 row.child(ico(IconName::File, c(pal::FAINT)))
@@ -2887,6 +2913,7 @@ impl BotnessApp {
         v.push((t("Hire a new bot").into(), "/new".into(), Cmd::NewBot));
         v.push((t("Configure providers").into(), "/providers".into(), Cmd::Providers));
         v.push((t("Configure MCP servers").into(), "/mcp".into(), Cmd::Mcp));
+        v.push((t("Configure skills").into(), "/skills".into(), Cmd::Skills));
         v.push((t("Settings").into(), String::new(), Cmd::Settings));
         v.push((t("Diagnostics").into(), "/health".into(), Cmd::Diagnostics));
         if !self.model.bots.is_empty() {
@@ -2922,6 +2949,7 @@ impl BotnessApp {
             v.push((t("SOUL.md (Role)").into(), "/soul".into(), Cmd::BotSoul));
             v.push((t("MEMORY.md (Memory)").into(), "/memory".into(), Cmd::BotMemory));
             v.push((t("Routines").into(), "/routines".into(), Cmd::BotRoutines));
+            v.push((t("Skills").into(), String::new(), Cmd::BotSkills));
             v.push((t("Edit settings").into(), String::new(), Cmd::BotSettings));
             match b.status {
                 BotStatus::Running => v.push((t("Interrupt").into(), String::new(), Cmd::Interrupt)),
@@ -3005,6 +3033,7 @@ impl BotnessApp {
             Cmd::Tasks => self.open_tasks(cx),
             Cmd::Providers => self.open_app_settings(Some(4), cx),
             Cmd::Mcp => self.open_app_settings(Some(5), cx),
+            Cmd::Skills => self.open_app_settings(Some(6), cx),
             Cmd::Settings => self.open_app_settings(None, cx),
             Cmd::ToggleWorkspace => self.toggle_ws(cx),
             Cmd::ToggleTerminal => self.toggle_term(window, cx),
@@ -3035,6 +3064,7 @@ impl BotnessApp {
             Cmd::BotSoul => self.open_settings_tab(bot, 1, window, cx),
             Cmd::BotMemory => self.open_settings_tab(bot, 2, window, cx),
             Cmd::BotRoutines => self.open_settings_tab(bot, 4, window, cx),
+            Cmd::BotSkills => self.open_settings_tab(bot, 5, window, cx),
             Cmd::OpenEditor => {
                 if let (Some(ed), Some(distro), Some(path)) = (self.editor, self.editor_distro(), self.ws.as_ref().map(|w| w.host_root.clone())) {
                     self.open_in_editor(ed, distro, path, cx);
@@ -3293,7 +3323,7 @@ impl Render for BotnessApp {
             _ if self.app_settings => h_flex()
                 .size_full()
                 .justify_center()
-                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_app_settings(cx)))
+                .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_app_settings(window, cx)))
                 .into_any_element(),
             Some(r) => h_flex()
                 .size_full()

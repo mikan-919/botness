@@ -29,8 +29,10 @@ impl Mode {
 
 #[derive(Debug, Clone)]
 pub struct Skill {
+    pub slug: String,
     pub name: String,
     pub description: String,
+    pub enabled: bool,
     pub path: PathBuf,
 }
 
@@ -54,41 +56,77 @@ fn read(path: PathBuf) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// skills/<name>/SKILL.md または skills/<name>.md。frontmatter の name / description を使う
-pub fn skills(home: &Home, bot_id: &str) -> Vec<Skill> {
-    let dir = home.bot_dir(bot_id).join("skills");
+/// SKILL.md 本文から `(name, description, enabled)` を取り出す
+pub fn parse_skill_markdown(fallback_slug: &str, text: &str) -> (String, String, bool) {
+    let norm = text.replace("\r\n", "\n");
+    let (mut name, mut desc, mut enabled) = (fallback_slug.to_string(), String::new(), true);
+    if let Some(fm) = norm.strip_prefix("---\n").and_then(|r| r.split_once("\n---")).map(|(f, _)| f) {
+        for line in fm.lines() {
+            let clean = line.split_once(" #").map_or(line, |(l, _)| l).trim();
+            if let Some(v) = clean.strip_prefix("name:") {
+                let n = v.trim().trim_matches('"').trim_matches('\'');
+                if !n.is_empty() {
+                    name = n.to_string();
+                }
+            } else if let Some(v) = clean.strip_prefix("description:") {
+                desc = v.trim().trim_matches('"').trim_matches('\'').to_string();
+            } else if let Some(v) = clean.strip_prefix("enabled:") {
+                let b = v.trim().to_ascii_lowercase();
+                enabled = !matches!(b.as_str(), "false" | "no" | "0" | "off");
+            }
+        }
+    }
+    if desc.is_empty() {
+        let body = norm.strip_prefix("---\n").and_then(|r| r.split_once("\n---")).map_or(norm.as_str(), |(_, rest)| rest);
+        desc = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#') && *l != "---").unwrap_or("").to_string();
+    }
+    (name, desc, enabled)
+}
+
+/// 指定ディレクトリ内のスキル一覧を（`enabled: false` も含めて）走査する。`.` 始まりの隠しエントリは無視する
+pub fn scan_skills_dir(dir: &std::path::Path) -> Vec<Skill> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let fname = e.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') {
+            continue;
+        }
         let p = e.path();
-        let (file, fallback) = if p.is_dir() {
-            (p.join("SKILL.md"), e.file_name().to_string_lossy().to_string())
+        let (file, slug) = if p.is_dir() {
+            (p.join("SKILL.md"), fname)
         } else if p.extension().is_some_and(|x| x == "md") {
             (p.clone(), p.file_stem().unwrap().to_string_lossy().to_string())
         } else {
             continue;
         };
         let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let (mut name, mut desc) = (fallback, String::new());
-        if let Some(fm) = text.strip_prefix("---\n").and_then(|r| r.split_once("\n---")).map(|(f, _)| f) {
-            for line in fm.lines() {
-                if let Some(v) = line.strip_prefix("name:") {
-                    name = v.trim().trim_matches('"').to_string();
-                } else if let Some(v) = line.strip_prefix("description:") {
-                    desc = v.trim().trim_matches('"').to_string();
-                }
-            }
-        }
-        if desc.is_empty() {
-            desc = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#') && *l != "---").unwrap_or("").to_string();
-        }
-        out.push(Skill { name, description: desc, path: file });
+        let (name, description, enabled) = parse_skill_markdown(&slug, &text);
+        out.push(Skill { slug, name, description, enabled, path: file });
     }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.name.cmp(&b.name)));
     out
 }
 
+/// 全体 `~/.botness/skills/` と Bot 個別 `bots/<base>/skills/` を合成し、有効（`enabled == true`）なスキル一覧を返す
+pub fn skills(home: &Home, bot_id: &str) -> Vec<Skill> {
+    let mut by_name = std::collections::BTreeMap::<String, Skill>::new();
+    for s in scan_skills_dir(&home.global_skills_dir()) {
+        if s.enabled {
+            by_name.insert(s.name.clone(), s);
+        }
+    }
+    for s in scan_skills_dir(&home.bot_skills_dir(bot_id)) {
+        if s.enabled {
+            by_name.insert(s.name.clone(), s);
+        } else {
+            by_name.remove(&s.name);
+        }
+    }
+    by_name.into_values().collect()
+}
+
 pub fn load_skill(home: &Home, bot_id: &str, name: &str) -> Result<String> {
-    let s = skills(home, bot_id).into_iter().find(|s| s.name == name).ok_or_else(|| anyhow!("unknown skill `{name}`"))?;
+    let s = skills(home, bot_id).into_iter().find(|s| s.name == name || s.slug == name).ok_or_else(|| anyhow!("unknown skill `{name}`"))?;
     Ok(std::fs::read_to_string(&s.path)?)
 }
 

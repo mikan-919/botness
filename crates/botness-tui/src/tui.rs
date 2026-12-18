@@ -159,6 +159,7 @@ impl App {
             | DaemonToTui::MessageImages { .. }
             | DaemonToTui::Providers { .. }
             | DaemonToTui::McpServers { .. }
+            | DaemonToTui::Skills { .. }
             | DaemonToTui::Health { .. } => {}
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::Secrets { .. }

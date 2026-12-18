@@ -496,6 +496,7 @@ impl Model {
             | DaemonToTui::Attached { .. }
             | DaemonToTui::Providers { .. }
             | DaemonToTui::McpServers { .. }
+            | DaemonToTui::Skills { .. }
             | DaemonToTui::Found { .. } => {}
             DaemonToTui::Queue { bot_id, messages } => {
                 self.queue.insert(bot_id, messages);
@@ -545,32 +546,95 @@ pub fn mention_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
     Some((at, &before[start..]))
 }
 
-/// @ の候補。`@` の後ろに入れる文字列、ファイルかどうか、および組み込みコンテキスト添付（`@term` / `@diff`）の説明
+/// @ の候補。`@` の後ろに入れる文字列、ファイルかどうか、および組み込みコンテキスト添付（`@term` / `@diff`）や `@skill:<id>` の説明
 #[derive(Debug, Clone, PartialEq)]
 pub struct Candidate {
     pub text: String,
     pub is_file: bool,
     pub context_desc: Option<&'static str>,
+    pub skill_desc: Option<String>,
 }
 
 /// 候補に出すファイルの数
 const FILE_CANDIDATES: usize = 30;
 
-/// コンテキスト添付（`@term`, `@diff`）→ Bot（前方一致、次に部分一致）→ ファイル（ファイル名の前方一致、次にパスの部分一致）
+/// 指定 Bot で有効なスキル一覧 `(slug, description)` を返す（全体共通 + Bot 専用の上書き・無効化を反映）
+pub fn active_skills_for_bot(
+    skills: &[botness_protocol::SkillSummary],
+    bots: &[BotSummary],
+    bot_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let base = bot_id.map(|id| {
+        bots.iter()
+            .find(|b| b.bot_id == id)
+            .and_then(|b| (!b.group.is_empty()).then_some(b.group.as_str()))
+            .unwrap_or(id)
+    });
+    let mut map = std::collections::BTreeMap::<String, String>::new();
+    for s in skills.iter().filter(|s| s.scope == "global" && s.enabled) {
+        map.insert(s.slug.clone(), s.description.clone());
+    }
+    if let Some(base_id) = base {
+        for s in skills.iter().filter(|s| s.scope == base_id) {
+            if s.enabled {
+                map.insert(s.slug.clone(), s.description.clone());
+            } else {
+                map.remove(&s.slug);
+            }
+        }
+    }
+    map.into_iter().collect()
+}
+
+/// コンテキスト添付（`@term`, `@diff`）→ Bot → スキル（`@skill:<slug>`）→ ファイル
+#[cfg(test)]
 pub fn mention_candidates(bots: &[BotSummary], files: &[String], query: &str, exclude: Option<&str>) -> Vec<Candidate> {
+    mention_candidates_with_skills(bots, files, &[], query, exclude)
+}
+
+pub fn mention_candidates_with_skills(
+    bots: &[BotSummary],
+    files: &[String],
+    skills: &[(String, String)],
+    query: &str,
+    exclude: Option<&str>,
+) -> Vec<Candidate> {
     let q = query.to_lowercase();
     let mut v: Vec<Candidate> = Vec::new();
     for (tok, desc) in [("term", "Attach recent terminal output"), ("diff", "Attach current uncommitted git diff")] {
         if tok.starts_with(&q) && !bots.iter().any(|b| b.bot_id == tok) {
-            v.push(Candidate { text: tok.into(), is_file: false, context_desc: Some(desc) });
+            v.push(Candidate { text: tok.into(), is_file: false, context_desc: Some(desc), skill_desc: None });
         }
     }
+    let push_skills = |v: &mut Vec<Candidate>, needle: &str, limit: usize| {
+        for (slug, desc) in skills
+            .iter()
+            .filter(|(s, _)| needle.is_empty() || s.to_lowercase().starts_with(needle))
+            .chain(skills.iter().filter(|(s, _)| !needle.is_empty() && !s.to_lowercase().starts_with(needle) && s.to_lowercase().contains(needle)))
+            .take(limit)
+        {
+            v.push(Candidate {
+                text: format!("skill:{slug}"),
+                is_file: false,
+                context_desc: None,
+                skill_desc: Some(desc.clone()),
+            });
+        }
+    };
+    let explicit_skill_prefix = (!q.is_empty() && "skill:".starts_with(&q)) || q.starts_with("skill:");
+    if explicit_skill_prefix {
+        let sub = q.strip_prefix("skill:").unwrap_or("");
+        push_skills(&mut v, sub, 24);
+    }
     let ids = || bots.iter().map(|b| b.bot_id.as_str()).filter(|id| Some(*id) != exclude);
-    let bot = |s: &str| Candidate { text: s.into(), is_file: false, context_desc: None };
+    let bot = |s: &str| Candidate { text: s.into(), is_file: false, context_desc: None, skill_desc: None };
     v.extend(ids().filter(|id| id.starts_with(query)).map(bot));
     v.extend(ids().filter(|id| !id.starts_with(query) && id.contains(query)).map(bot));
+    if !explicit_skill_prefix && !q.is_empty() {
+        push_skills(&mut v, &q, 8);
+    }
     let name = |p: &str| p.rsplit('/').next().unwrap_or(p).to_lowercase();
-    let file = |s: &String| Candidate { text: s.clone(), is_file: true, context_desc: None };
+    let file = |s: &String| Candidate { text: s.clone(), is_file: true, context_desc: None, skill_desc: None };
     let first: Vec<&String> = files.iter().filter(|p| name(p).starts_with(&q) || p.to_lowercase().starts_with(&q)).collect();
     let rest = files.iter().filter(|p| !first.contains(p) && p.to_lowercase().contains(&q));
     v.extend(first.iter().copied().chain(rest).take(FILE_CANDIDATES).map(file));
@@ -644,6 +708,15 @@ mod tests {
         assert_eq!(texts(mention_candidates(&[], &files, "fig", None)).len(), 2, "substring of the path");
         assert_eq!(texts(mention_candidates(&[], &[], "te", None)), vec![("term".into(), false)]);
         assert_eq!(texts(mention_candidates(&[], &[], "di", None)), vec![("diff".into(), false)]);
+        let skills = vec![("tdd".to_string(), "Test first".to_string()), ("code-review".to_string(), "Review bugs".to_string())];
+        assert_eq!(
+            texts(super::mention_candidates_with_skills(&bots, &files, &skills, "skill:t", None)),
+            vec![("skill:tdd".into(), false)]
+        );
+        assert_eq!(
+            texts(super::mention_candidates_with_skills(&bots, &files, &skills, "tdd", None)),
+            vec![("skill:tdd".into(), false)]
+        );
     }
 
     use super::*;

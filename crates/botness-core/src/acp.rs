@@ -383,9 +383,19 @@ pub fn tool_output(u: &Value) -> String {
     }
 }
 
-/// MCP ブリッジで ACP エージェントに見せる botness のツール（Bot 間の協調と記憶、秘密の受け取り）
-pub const BRIDGED_TOOLS: [&str; 9] =
-    ["create_shared_task", "mention", "finish_task", "publish_fact", "publish_correction", "expand", "read_memory", "update_memory", "request_secret"];
+/// MCP ブリッジで ACP エージェントに見せる botness のツール（Bot 間の協調・記憶・スキル読み込み・秘密の受け取り）
+pub const BRIDGED_TOOLS: [&str; 10] = [
+    "create_shared_task",
+    "mention",
+    "finish_task",
+    "publish_fact",
+    "publish_correction",
+    "expand",
+    "read_memory",
+    "update_memory",
+    "load_skill",
+    "request_secret",
+];
 
 /// ブリッジで渡した秘密を置くコンテナ内の場所（tmpfs。ホストのディスクには残らない）
 pub const SECRET_DIR: &str = "/dev/shm/botness-secrets";

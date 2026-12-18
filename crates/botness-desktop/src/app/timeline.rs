@@ -1224,6 +1224,7 @@ impl BotnessApp {
         self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
         self.send(TuiToDaemon::ListSecrets { bot_id: bot.clone() });
         self.send(TuiToDaemon::GetBotFiles { bot_id: bot.clone() });
+        self.send(TuiToDaemon::ListSkills);
         self.settings_scroll.set_offset(point(px(0.), px(0.)));
         self.secret_names.clear();
         self.secret_saving = None;
@@ -1260,6 +1261,9 @@ impl BotnessApp {
 
     pub(super) fn switch_settings_tab(&mut self, tab: u8, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_tab = tab;
+        if tab == 5 {
+            self.send(TuiToDaemon::ListSkills);
+        }
         if tab > 0 && tab < 4 {
             let txt = self.bot_file_content_for_tab(tab).to_string();
             let is_empty = txt.trim().is_empty();
@@ -1471,6 +1475,9 @@ impl BotnessApp {
             tf("~/.botness/bots/{bot}/bot.toml. Saving reloads the bot; invalid settings are rolled back.", &[("bot", &bot)])
         } else if tab == 4 {
             tf("Schedule recurring or watched tasks in ~/.botness/bots/{bot}/routines/<name>.md.", &[("bot", &bot)])
+        } else if tab == 5 {
+            let base = self.bot_base_scope(bot);
+            tf("Shared ~/.botness/skills and per-bot ~/.botness/bots/{bot}/skills/<id>/SKILL.md playbooks.", &[("bot", &base)])
         } else {
             tf("~/.botness/bots/{bot}/{file}. Changes take effect on the bot's next turn.", &[("bot", &bot), ("file", &file_name)])
         };
@@ -1481,6 +1488,12 @@ impl BotnessApp {
             let on = self.routines.items.iter().filter(|r| r.enabled).count();
             let total = self.routines.items.len();
             tf("Routines ({on}/{total})", &[("on", &on), ("total", &total)]).into()
+        };
+        let active_sk_count = crate::model::active_skills_for_bot(&self.skills.skills, &self.model.bots, Some(bot)).len();
+        let skills_label: SharedString = if active_sk_count == 0 {
+            t("Skills").into()
+        } else {
+            tf("Skills ({n})", &[("n", &active_sk_count)]).into()
         };
 
         let tab_pill = |id: &'static str, label: SharedString, ix: u8| {
@@ -1517,7 +1530,8 @@ impl BotnessApp {
                     .child(tab_pill("st-tab-soul", t("SOUL.md (Role)").into(), 1))
                     .child(tab_pill("st-tab-mem", t("MEMORY.md (Memory)").into(), 2))
                     .child(tab_pill("st-tab-agents", t("AGENTS.md (Rules)").into(), 3))
-                    .child(tab_pill("st-tab-routines", routines_label, 4)),
+                    .child(tab_pill("st-tab-routines", routines_label, 4))
+                    .child(tab_pill("st-tab-skills", skills_label, 5)),
             )
             .child(div().flex_1())
             .when(tab > 0 && tab < 4, |d| {
@@ -1567,7 +1581,14 @@ impl BotnessApp {
                 )
             });
 
-        let body: AnyElement = if tab == 4 {
+        let body: AnyElement = if tab == 5 {
+            div()
+                .id("bot-skills-scroll")
+                .size_full()
+                .child(self.render_bot_skills_studio(bot, window, cx))
+                .overflow_y_scrollbar()
+                .into_any_element()
+        } else if tab == 4 {
             self.render_routines_studio(bot, window, cx)
         } else if tab > 0 {
             if self.bot_file_preview {
@@ -1654,6 +1675,15 @@ impl BotnessApp {
                     button("save-settings", if self.saving { t("Saving…") } else { t("Save and reload") }, Kind::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
                 )
+        } else if tab == 5 {
+            h_flex()
+                .px_8()
+                .py_4()
+                .gap_3()
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Ctrl+S to save · Type @skill:<id> in chat or let the bot call load_skill")))
+                .child(div().flex_1())
         } else if tab == 4 {
             let can_save = self.routines.creating_new || self.routines.selected.is_some();
             h_flex()

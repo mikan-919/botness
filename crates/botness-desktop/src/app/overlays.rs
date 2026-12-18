@@ -35,6 +35,7 @@ impl BotnessApp {
             Cmd::Tasks => Ico::Package.into(),
             Cmd::Providers => Ico::Brain.into(),
             Cmd::Mcp => Ico::Package.into(),
+            Cmd::Skills | Cmd::BotSkills => IconName::BookOpen.into(),
             Cmd::Settings => IconName::Settings.into(),
             Cmd::Diagnostics => IconName::Info.into(),
             Cmd::ToggleWorkspace => IconName::PanelRight.into(),

@@ -1144,7 +1144,7 @@ impl BotnessApp {
     }
 
     /// 全体の設定画面。Bot（Deployment）の一覧・レプリカ数スケール・削除、config.toml の編集
-    pub(super) fn render_app_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_app_settings(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         // 1 Bot (Deployment) = 1 行に統合。右側の [−] ×N [+] でレプリカ数を直接調整し、削除も一括で行える
         let mut seen_deployments: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1374,6 +1374,9 @@ impl BotnessApp {
                     if idx == 5 {
                         this.send(TuiToDaemon::ListMcpServers { probe: false });
                     }
+                    if idx == 6 {
+                        this.send(TuiToDaemon::ListSkills);
+                    }
                     cx.notify();
                 }))
         };
@@ -1463,11 +1466,19 @@ impl BotnessApp {
                     .border_color(c(pal::LINE))
                     .child(tab("tab-providers", t("Providers"), 4))
                     .child(tab("tab-mcp", t("MCP"), 5))
+                    .child(tab("tab-skills", t("Skills"), 6))
                     .child(tab("tab-bots", t("Bots"), 0))
                     .child(tab("tab-config", "config.toml", 1))
                     .child(tab("tab-diag", t("Diagnostics"), 2))
                     .child(tab("tab-envs", t("Environments"), 3)),
             );
+        if self.app_tab == 6 {
+            return v_flex()
+                .size_full()
+                .child(head)
+                .child(div().id("settings-skills-scroll").flex_1().min_h_0().child(self.render_skills_tab(window, cx)).overflow_y_scrollbar())
+                .into_any_element();
+        }
         if self.app_tab == 5 {
             return v_flex()
                 .size_full()

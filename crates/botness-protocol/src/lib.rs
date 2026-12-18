@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -987,6 +987,24 @@ pub enum TuiToDaemon {
         scope: String,
         name: String,
     },
+    /// 設定済みスキル一覧（全体 `~/.botness/skills/`・Bot 個別 `bots/<id>/skills/`）とホスト取込候補（`~/.claude/skills` 等）を返す
+    ListSkills,
+    /// スキル（`SKILL.md`）を保存・有効／無効更新する
+    UpsertSkill {
+        spec: Box<SkillUpsert>,
+    },
+    /// ホスト上のスキル（`~/.claude/skills`・`~/.codex/skills`・`~/.agents/skills` 等）を指定スコープへ取り込む
+    ImportHostSkill {
+        scope: String,
+        source_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+    },
+    /// スキルを削除する
+    DeleteSkill {
+        scope: String,
+        slug: String,
+    },
     /// Bot の実行権限モード（"ask" | "auto" | "plan"）を切り替える（[policy] の範囲内）
     SetPermissionMode {
         bot_id: String,
@@ -1275,6 +1293,49 @@ pub enum DaemonToTui {
         servers: Vec<McpServerSummary>,
         presets: Vec<McpPresetSummary>,
     },
+    /// ListSkills / UpsertSkill / ImportHostSkill / DeleteSkill の結果
+    Skills {
+        skills: Vec<SkillSummary>,
+        host_skills: Vec<HostSkillSummary>,
+    },
+}
+
+/// 設定済みのスキル（`SKILL.md`）1 件
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillSummary {
+    /// `"global"`（`~/.botness/skills`）または Bot ID（`bots/<id>/skills`）
+    pub scope: String,
+    /// ディレクトリ名またはファイル名スラッグ（例: `"code-review"`）
+    pub slug: String,
+    /// フロントマター `name:`（無ければ `slug`）
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub content: String,
+}
+
+/// ホスト上で検出されたワンクリック取込可能な既存スキル（`~/.claude/skills`・`~/.codex/skills`・`~/.agents/skills` 等）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HostSkillSummary {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    /// `"claude"` | `"codex"` | `"agents"` | `"ghq"`
+    pub source: String,
+    pub source_path: String,
+}
+
+/// GUI からスキルを作成・更新するときの入力
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillUpsert {
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_slug: Option<String>,
+    pub slug: String,
+    pub enabled: bool,
+    pub content: String,
 }
 
 /// 設定済みの MCP サーバー 1 件の設定と稼働状態
