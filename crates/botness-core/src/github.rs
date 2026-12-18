@@ -20,6 +20,15 @@ pub fn verify(secret: &str, body: &[u8], sig: Option<&str>) -> bool {
     m.verify_slice(&want).is_ok()
 }
 
+/// テスト発火用に `sha256=<hex>` の `X-Hub-Signature-256` ヘッダー値を生成する
+pub fn sign(secret: &str, body: &[u8]) -> String {
+    let mut m = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC の鍵は任意長");
+    m.update(body);
+    let bytes = m.finalize().into_bytes();
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256={hex}")
+}
+
 /// x-github-event の付いた知らせの要点（イベント、action、リポジトリ、番号、題、URL、送り主）。本文より前に置く
 pub fn summary(event: &str, v: &Value) -> String {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).filter(|x| !x.is_empty());

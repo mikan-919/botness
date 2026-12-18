@@ -39,6 +39,7 @@ pub(crate) mod slash;
 mod split;
 mod theme;
 mod timeline;
+mod triggers;
 mod workspace;
 use ade::*;
 pub use helpers::bot_color;
@@ -48,6 +49,7 @@ use providers::*;
 use routines::*;
 use skills::*;
 use split::*;
+use triggers::*;
 /// 色。地は深みのあるグラファイト、文字は陶器色、琥珀は判断待ちだけ
 pub mod pal {
     pub const BG: u32 = 0x0B0B0D;
@@ -356,6 +358,8 @@ pub struct BotnessApp {
     mcp: McpStudio,
     /// スキル管理スタジオ（Settings → Skills / Bot スタジオ → Skills）
     skills: SkillStudio,
+    /// Webhook トリガー管理スタジオ（Bot スタジオ → Triggers）
+    triggers: TriggerStudio,
     /// 二分木タイリング分割（アクティブなペインは selected / list / rows / prompt に直接持ち、他は extra_panes に持つ）
     pane_tree: SplitNode,
     active_pane: PaneId,
@@ -618,6 +622,7 @@ impl BotnessApp {
         let providers = ProviderStudio::new(window, cx);
         let mcp = McpStudio::new(window, cx);
         let skills = SkillStudio::new(window, cx);
+        let triggers = TriggerStudio::new(window, cx);
         let subs = vec![
             root_prompt_sub,
             cx.subscribe_in(&skills.host_filter_input, window, |_, _, ev: &InputEvent, _, cx| {
@@ -875,6 +880,7 @@ impl BotnessApp {
             providers,
             mcp,
             skills,
+            triggers,
             saving: false,
             settings_input,
             secret_names: Vec::new(),
@@ -1104,6 +1110,9 @@ impl BotnessApp {
                 }
                 DaemonToTui::Skills { skills, host_skills } => {
                     self.receive_skills(skills, host_skills, window, cx);
+                }
+                DaemonToTui::Webhooks { bot_id, relay_configured, webhooks, recent_calls, revealed_secret } => {
+                    self.receive_webhooks(bot_id, relay_configured, webhooks, recent_calls, revealed_secret, window, cx);
                 }
                 DaemonToTui::Models { request_id, models, error } => {
                     if let Some((_, got)) = self.picker_models.as_mut().filter(|(id, _)| *id == request_id) {
@@ -2017,6 +2026,23 @@ impl BotnessApp {
             "/routines" => {
                 if let Some(bot) = self.model.selected.clone() {
                     self.open_settings_tab(bot, 4, window, cx);
+                }
+                true
+            }
+            "/triggers" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    self.open_settings_tab(bot, 6, window, cx);
+                }
+                true
+            }
+            "/learn" => {
+                if let Some(bot) = self.model.selected.clone() {
+                    let suggested = if arg.is_empty() { "reusable-workflow" } else { arg };
+                    let prompt = format!(
+                        "[learn skill `{suggested}`] Distill the verified workflow, exact commands, invariants, and gotchas from our recent session into a reusable `SKILL.md` playbook. \
+                         Output a single fenced ```markdown block starting with YAML frontmatter (`---\\nname: {suggested}\\ndescription: <concise trigger condition>\\n---`) followed by concise step-by-step instructions."
+                    );
+                    self.send(TuiToDaemon::SendPrompt { bot_id: bot, request_id: request_id(), content: prompt });
                 }
                 true
             }
@@ -2998,6 +3024,7 @@ impl BotnessApp {
             v.push((t("MEMORY.md (Memory)").into(), "/memory".into(), Cmd::BotMemory));
             v.push((t("Routines").into(), "/routines".into(), Cmd::BotRoutines));
             v.push((t("Skills").into(), String::new(), Cmd::BotSkills));
+            v.push((t("Triggers (Webhooks)").into(), "/triggers".into(), Cmd::BotTriggers));
             v.push((t("Edit settings").into(), String::new(), Cmd::BotSettings));
             match b.status {
                 BotStatus::Running => v.push((t("Interrupt").into(), String::new(), Cmd::Interrupt)),
@@ -3113,6 +3140,7 @@ impl BotnessApp {
             Cmd::BotMemory => self.open_settings_tab(bot, 2, window, cx),
             Cmd::BotRoutines => self.open_settings_tab(bot, 4, window, cx),
             Cmd::BotSkills => self.open_settings_tab(bot, 5, window, cx),
+            Cmd::BotTriggers => self.open_settings_tab(bot, 6, window, cx),
             Cmd::OpenEditor => {
                 if let (Some(ed), Some(distro), Some(path)) = (self.editor, self.editor_distro(), self.ws.as_ref().map(|w| w.host_root.clone())) {
                     self.open_in_editor(ed, distro, path, cx);

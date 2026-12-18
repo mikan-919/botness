@@ -497,6 +497,7 @@ impl Model {
             | DaemonToTui::Providers { .. }
             | DaemonToTui::McpServers { .. }
             | DaemonToTui::Skills { .. }
+            | DaemonToTui::Webhooks { .. }
             | DaemonToTui::Found { .. } => {}
             DaemonToTui::Queue { bot_id, messages } => {
                 self.queue.insert(bot_id, messages);

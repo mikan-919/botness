@@ -10,6 +10,7 @@ mod setup;
 mod skills_admin;
 mod term;
 mod usage;
+mod webhooks_admin;
 mod workspace;
 
 use anyhow::{bail, Context, Result};
@@ -683,6 +684,15 @@ impl Daemon {
         .await
         .unwrap_or_default();
         DaemonToTui::Skills { skills, host_skills }
+    }
+
+    fn webhook_base_url(&self) -> Option<String> {
+        self.relay.as_ref().map(|r| format!("{}/h/{}", r.url, botness_relay::room_of(&r.secret)))
+    }
+
+    fn collect_bot_webhooks(&self, bot_id: &str, revealed_secret: Option<(String, String)>) -> DaemonToTui {
+        let wb = self.webhook_base_url();
+        webhooks_admin::collect_webhooks(&self.home, bot_id, wb.as_deref(), revealed_secret)
     }
 
     async fn mark_acp_skills_stale(&self, scope: &str) {
@@ -1518,6 +1528,7 @@ impl Daemon {
             let keep = lines.len().saturating_sub(200);
             let _ = std::fs::create_dir_all(self.home.run_dir(&bot));
             let _ = std::fs::write(&path, lines[keep..].join("\n") + "\n");
+            self.emit(self.collect_bot_webhooks(&bot, None));
         };
         // secret のある Webhook は署名が合わなければ捨てる（GitHub は X-Hub-Signature-256、Slack は X-Slack-Signature）
         if let Some(s) = hook.secret() {
@@ -2857,6 +2868,26 @@ impl Daemon {
                 let ev = self.collect_skills().await;
                 self.emit(ev.clone());
                 let _ = tx.send(ev);
+            }
+            TuiToDaemon::ListWebhooks { bot_id } => {
+                let _ = tx.send(self.collect_bot_webhooks(&bot_id, None));
+            }
+            TuiToDaemon::UpsertWebhook { spec } => {
+                let revealed = webhooks_admin::upsert(&self.home, &spec)?;
+                let caller_ev = self.collect_bot_webhooks(&spec.bot_id, revealed);
+                let _ = tx.send(caller_ev);
+                self.emit(self.collect_bot_webhooks(&spec.bot_id, None));
+            }
+            TuiToDaemon::DeleteWebhook { bot_id, name } => {
+                webhooks_admin::delete(&self.home, &bot_id, &name)?;
+                let ev = self.collect_bot_webhooks(&bot_id, None);
+                self.emit(ev.clone());
+                let _ = tx.send(ev);
+            }
+            TuiToDaemon::TestWebhook { bot_id, name } => {
+                let env_bytes = webhooks_admin::build_test_webhook_envelope(&self.home, &bot_id, &name)?;
+                self.webhook(&env_bytes)?;
+                let _ = tx.send(self.collect_bot_webhooks(&bot_id, None));
             }
             TuiToDaemon::SetPermissionMode { bot_id, mode } => {
                 known(&bot_id)?;

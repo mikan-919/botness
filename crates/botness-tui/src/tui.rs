@@ -160,6 +160,7 @@ impl App {
             | DaemonToTui::Providers { .. }
             | DaemonToTui::McpServers { .. }
             | DaemonToTui::Skills { .. }
+            | DaemonToTui::Webhooks { .. }
             | DaemonToTui::Health { .. } => {}
             DaemonToTui::BotConfig { .. }
             | DaemonToTui::Secrets { .. }

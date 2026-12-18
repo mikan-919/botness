@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1021,6 +1021,24 @@ pub enum TuiToDaemon {
         scope: String,
         slug: String,
     },
+    /// 指定 Bot の Webhook トリガー一覧（`bots/<base>/webhooks.json`）と直近の着信ログ（`webhook-calls.jsonl`）を返す
+    ListWebhooks {
+        bot_id: String,
+    },
+    /// 指定 Bot の Webhook トリガーを作成・更新する
+    UpsertWebhook {
+        spec: Box<WebhookUpsert>,
+    },
+    /// 指定 Bot の Webhook トリガーを削除する
+    DeleteWebhook {
+        bot_id: String,
+        name: String,
+    },
+    /// 指定 Bot の Webhook トリガーにテストペイロードを送信して署名・フィルタ通過と Bot 起動を検証する
+    TestWebhook {
+        bot_id: String,
+        name: String,
+    },
     /// Bot の実行権限モード（"ask" | "auto" | "plan"）を切り替える（[policy] の範囲内）
     SetPermissionMode {
         bot_id: String,
@@ -1314,6 +1332,52 @@ pub enum DaemonToTui {
         skills: Vec<SkillSummary>,
         host_skills: Vec<HostSkillSummary>,
     },
+    /// ListWebhooks / UpsertWebhook / DeleteWebhook / TestWebhook の結果
+    Webhooks {
+        bot_id: String,
+        relay_configured: bool,
+        webhooks: Vec<WebhookSummary>,
+        recent_calls: Vec<WebhookCallLog>,
+        /// 新規作成またはシークレット再生成の直後だけ一度返す署名シークレット（`(hook_name, secret)`）
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revealed_secret: Option<(String, String)>,
+    },
+}
+
+/// 設定済みの Webhook トリガー 1 件
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebhookSummary {
+    pub name: String,
+    pub id: String,
+    pub url: String,
+    pub signed: bool,
+    /// `key = val1, val2` 形式（または JSON 形式）のフィルタ条件行
+    pub filter_lines: String,
+}
+
+/// 直近の Webhook 着信ログ 1 件（`webhook-calls.jsonl`）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebhookCallLog {
+    pub at: String,
+    pub hook: String,
+    /// `"delivered"` | `"filtered"` | `"bad_signature"`
+    pub result: String,
+    pub note: String,
+}
+
+/// GUI から Webhook トリガーを作成・更新するときの入力
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebhookUpsert {
+    pub bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_name: Option<String>,
+    pub name: String,
+    /// `"none"` | `"auto"` | `"keep"` | `"rotate"` | `"custom"`
+    pub secret_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_secret: Option<String>,
+    /// 1 行 1 条件 `header.x-github-event = pull_request, issue_comment` または `action = opened`
+    pub filter_lines: String,
 }
 
 /// 設定済みのスキル（`SKILL.md`）1 件

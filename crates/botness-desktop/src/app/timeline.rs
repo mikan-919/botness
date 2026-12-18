@@ -582,11 +582,35 @@ impl BotnessApp {
             );
         }
         if let Some(a) = answer {
+            let skill_draft = skills::extract_skill_draft(&a);
             items.push(
                 div().w_full().min_w_0().pt_2().pb_0p5().text_color(c(pal::TEXT)).child(md(format!("md-answer-{key}"), &a, window, cx)).into_any_element(),
             );
-            // 返答を丸ごと写すボタン（行に乗せたときだけ、返答の下の左に）
-            items.push(h_flex().child(copy_button(format!("copy-answer-{key}"), a, "turn")).into_any_element());
+            // 返答を丸ごと写すボタン（行に乗せたときだけ）＋ SKILL.md ドラフト検出時はワンクリック保存ボタン
+            let mut act_row = h_flex().gap_2().items_center().child(copy_button(format!("copy-answer-{key}"), a, "turn"));
+            if let Some((slug, skill_md)) = skill_draft {
+                let lbl = tf("+ Save skill `{name}`", &[("name", &slug)]);
+                act_row = act_row.child(
+                    div()
+                        .id(SharedString::from(format!("save-skill-draft-{key}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(c(pal::GREEN).opacity(0.14))
+                        .border_1()
+                        .border_color(c(pal::GREEN).opacity(0.45))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(pal::GREEN))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(pal::GREEN).opacity(0.22)))
+                        .child(lbl)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_skill_draft_in_studio(slug.clone(), skill_md.clone(), "global".into(), window, cx);
+                        })),
+                );
+            }
+            items.push(act_row.into_any_element());
         }
         if !active {
             // この作業で書き込んだファイル（T3 Code の「Changed files」）。畳んだ行に名前を並べ、開くとパス（押すとコピー）
@@ -1221,10 +1245,17 @@ impl BotnessApp {
         self.routines.confirm_delete = None;
         self.routines.name_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.routines.body_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.triggers.items.clear();
+        self.triggers.recent_calls.clear();
+        self.triggers.selected = None;
+        self.triggers.creating_new = false;
+        self.triggers.confirm_delete = None;
+        self.triggers.revealed_secret = None;
         self.send(TuiToDaemon::GetBotConfig { bot_id: bot.clone() });
         self.send(TuiToDaemon::ListSecrets { bot_id: bot.clone() });
         self.send(TuiToDaemon::GetBotFiles { bot_id: bot.clone() });
         self.send(TuiToDaemon::ListSkills);
+        self.send(TuiToDaemon::ListWebhooks { bot_id: bot.clone() });
         self.settings_scroll.set_offset(point(px(0.), px(0.)));
         self.secret_names.clear();
         self.secret_saving = None;
@@ -1263,6 +1294,11 @@ impl BotnessApp {
         self.settings_tab = tab;
         if tab == 5 {
             self.send(TuiToDaemon::ListSkills);
+        }
+        if tab == 6 {
+            if let Some(b) = self.settings.clone() {
+                self.send(TuiToDaemon::ListWebhooks { bot_id: b });
+            }
         }
         if tab > 0 && tab < 4 {
             let txt = self.bot_file_content_for_tab(tab).to_string();
@@ -1478,6 +1514,9 @@ impl BotnessApp {
         } else if tab == 5 {
             let base = self.bot_base_scope(bot);
             tf("Shared ~/.botness/skills and per-bot ~/.botness/bots/{bot}/skills/<id>/SKILL.md playbooks.", &[("bot", &base)])
+        } else if tab == 6 {
+            let base = self.bot_base_scope(bot);
+            tf("Receive external HTTP webhooks via E2EE relay (~/.botness/bots/{bot}/webhooks.json).", &[("bot", &base)])
         } else {
             tf("~/.botness/bots/{bot}/{file}. Changes take effect on the bot's next turn.", &[("bot", &bot), ("file", &file_name)])
         };
@@ -1495,13 +1534,18 @@ impl BotnessApp {
         } else {
             tf("Skills ({n})", &[("n", &active_sk_count)]).into()
         };
+        let triggers_label: SharedString = if self.triggers.items.is_empty() {
+            t("Triggers").into()
+        } else {
+            tf("Triggers ({n})", &[("n", &self.triggers.items.len())]).into()
+        };
 
         let tab_pill = |id: &'static str, label: SharedString, ix: u8| {
             let on = tab == ix;
             div()
                 .id(id)
                 .h(px(28.))
-                .px_3()
+                .px_2p5()
                 .flex()
                 .items_center()
                 .rounded(px(6.))
@@ -1520,6 +1564,7 @@ impl BotnessApp {
             .gap_3()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .p_0p5()
                     .gap_0p5()
                     .rounded(px(8.))
@@ -1531,7 +1576,8 @@ impl BotnessApp {
                     .child(tab_pill("st-tab-mem", t("MEMORY.md (Memory)").into(), 2))
                     .child(tab_pill("st-tab-agents", t("AGENTS.md (Rules)").into(), 3))
                     .child(tab_pill("st-tab-routines", routines_label, 4))
-                    .child(tab_pill("st-tab-skills", skills_label, 5)),
+                    .child(tab_pill("st-tab-skills", skills_label, 5))
+                    .child(tab_pill("st-tab-triggers", triggers_label, 6)),
             )
             .child(div().flex_1())
             .when(tab > 0 && tab < 4, |d| {
@@ -1581,7 +1627,14 @@ impl BotnessApp {
                 )
             });
 
-        let body: AnyElement = if tab == 5 {
+        let body: AnyElement = if tab == 6 {
+            div()
+                .id("bot-triggers-scroll")
+                .size_full()
+                .child(self.render_bot_triggers_studio(bot, cx))
+                .overflow_y_scrollbar()
+                .into_any_element()
+        } else if tab == 5 {
             div()
                 .id("bot-skills-scroll")
                 .size_full()
@@ -1675,6 +1728,15 @@ impl BotnessApp {
                     button("save-settings", if self.saving { t("Saving…") } else { t("Save and reload") }, Kind::Primary)
                         .on_click(cx.listener(|this, _, _, cx| this.save_settings(cx))),
                 )
+        } else if tab == 6 {
+            h_flex()
+                .px_8()
+                .py_4()
+                .gap_3()
+                .border_t_1()
+                .border_color(c(pal::LINE))
+                .child(div().text_xs().text_color(c(pal::FAINT)).child(t("Ctrl+S to save · Payloads arrive via the E2EE relay without opening local ports")))
+                .child(div().flex_1())
         } else if tab == 5 {
             h_flex()
                 .px_8()

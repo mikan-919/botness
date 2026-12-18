@@ -564,7 +564,11 @@ MCP サーバーは daemon（ホスト側）で起動し、`${VAR}` はホスト
 
 ### skills/（`設定 → スキル` / Bot スタジオ `スキル` GUI またはファイル編集）
 
-デスクトップアプリの **`設定 → スキル`**（`/skills`）または各 Bot の設定スタジオ内 **`スキル`** タブから、全 Bot 共通の `~/.botness/skills/<id>/SKILL.md` と Bot 個別の `~/.botness/bots/<bot_id>/skills/<id>/SKILL.md` を作成・有効／無効切替・Markdown プレビュー編集できます。ホスト上の `~/.claude/skills`・`~/.codex/skills`・`~/.agents/skills` も自動検出し、同梱スクリプトや参照ファイルごとワンクリックで取り込めます。有効なスキルは builtin・ACP 両方の Bot から `load_skill` ツールまたはチャットの `@skill:<id>` メンション補完で利用できます。
+デスクトップアプリの **`設定 → スキル`**（`/skills`）または各 Bot の設定スタジオ内 **`スキル`** タブから、全 Bot 共通の `~/.botness/skills/<id>/SKILL.md` と Bot 個別の `~/.botness/bots/<bot_id>/skills/<id>/SKILL.md` を作成・有効／無効切替・Markdown プレビュー編集できます。ホスト上の `~/.claude/skills`・`~/.codex/skills`・`~/.agents/skills` も自動検出し、同梱スクリプトや参照ファイルごとワンクリックで取り込めます。有効なスキルは builtin・ACP 両方の Bot から `load_skill` ツールまたはチャットの `@skill:<id>` メンション補完で利用でき、会話で `/learn [skill-id]` を実行すると直近の作業手順を抽出した `SKILL.md` からワンクリックで保存できます。
+
+### webhooks.json（Bot スタジオ `トリガー` GUI）
+
+各 Bot の設定スタジオ内 **`トリガー`** タブ（`/triggers`）から、ローカルポートを開放せずに E2EE リレー経由で外部 HTTP イベント（GitHub PR / CI 失敗、Slack、Linear、汎用 Webhook）を受ける公開 URL を発行できます。HMAC 署名シークレットの自動生成・ワンクリックコピー、ヘッダー／JSON ペイロード条件フィルタ、`▶` によるテスト発火、および直近の着信ログ（配信済・フィルタ除外・署名不一致）を画面上で確認できます。
 
 ## ツール
 

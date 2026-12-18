@@ -896,16 +896,82 @@ impl BotnessApp {
 
         pane.child(footer).into_any_element()
     }
+
+    pub(super) fn open_skill_draft_in_studio(&mut self, slug: String, markdown: String, scope: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_app_settings(Some(6), cx);
+        self.skills.creating_new = true;
+        self.skills.preview_mode = true;
+        self.skills.confirm_delete = None;
+        self.skills.form_error = None;
+        self.skills.edit_scope = scope;
+        self.skills.edit_enabled = true;
+        self.skills.slug_input.update(cx, |s, cx| s.set_value(slug, window, cx));
+        self.skills.content_input.update(cx, |s, cx| s.set_value(markdown, window, cx));
+        cx.notify();
+    }
+}
+
+/// Bot の返答内にある `SKILL.md` 形式のコードブロック（または本文）から `(slug, markdown)` を抽出する
+pub(super) fn extract_skill_draft(answer: &str) -> Option<(String, String)> {
+    let sanitize = |raw: &str| -> String {
+        raw.trim()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string()
+    };
+    let check_candidate = |block: &str| -> Option<(String, String)> {
+        let trimmed = block.trim();
+        let (Some((name, _)), body) = split_skill_frontmatter(trimmed) else { return None };
+        if name.is_empty() || body.trim().is_empty() {
+            return None;
+        }
+        let slug = sanitize(&name);
+        if slug.is_empty() {
+            return None;
+        }
+        Some((slug, format!("{trimmed}\n")))
+    };
+
+    // まず ```...``` コードブロック内を探す（4 バッククォート以上にも対応）
+    let mut in_fence: Option<usize> = None;
+    let mut buf = String::new();
+    for line in answer.lines() {
+        let t = line.trim_start();
+        let ticks = t.chars().take_while(|&c| c == '`').count();
+        if let Some(open_ticks) = in_fence {
+            if ticks >= open_ticks && t[ticks..].trim().is_empty() {
+                if let Some(found) = check_candidate(&buf) {
+                    return Some(found);
+                }
+                buf.clear();
+                in_fence = None;
+                continue;
+            }
+            buf.push_str(line);
+            buf.push('\n');
+        } else if ticks >= 3 {
+            in_fence = Some(ticks);
+            buf.clear();
+        }
+    }
+    check_candidate(answer)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::split_skill_frontmatter;
+    use super::{extract_skill_draft, split_skill_frontmatter};
 
     #[test]
     fn splits_yaml_frontmatter_for_preview() {
         let (meta, body) = split_skill_frontmatter("---\nname: tdd\ndescription: \"Write tests first\"\n---\n\n# Steps\n1. Red\n");
         assert_eq!(meta, Some(("tdd".into(), "Write tests first".into())));
         assert_eq!(body, "\n# Steps\n1. Red\n");
+
+        let reply = "Here is the distilled skill:\n\n```markdown\n---\nname: fix-flaky-test\ndescription: Reproduce and eliminate test flakiness\n---\n\n# Steps\n1. Loop 50x\n```\n";
+        let (slug, md) = extract_skill_draft(reply).expect("extracts fenced SKILL.md");
+        assert_eq!(slug, "fix-flaky-test");
+        assert!(md.starts_with("---\nname: fix-flaky-test\n"));
     }
 }
