@@ -357,7 +357,7 @@ impl BotnessApp {
                     }),
             );
 
-        let mut left_col = v_flex().w(px(300.)).flex_none().gap_2();
+        let mut left_col = v_flex().w(px(248.)).flex_none().gap_2();
         left_col = left_col.child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::MUTED)).child(t("Configured servers")));
 
         if self.mcp.servers.is_empty() {
@@ -547,7 +547,7 @@ impl BotnessApp {
             .pb_8()
             .gap_2()
             .child(toolbar)
-            .child(h_flex().px_8().gap_5().items_start().child(left_col).child(div().flex_1().min_w_0().child(right_col)))
+            .child(h_flex().px_8().gap_4().items_start().child(left_col).child(div().flex_1().min_w_0().child(right_col)))
             .into_any_element()
     }
 
@@ -716,7 +716,7 @@ impl BotnessApp {
             Some(t("Optional: writes KEY=VALUE to ~/.botness/.env (0600) and links ${KEY} automatically").into()),
             h_flex()
                 .gap_2()
-                .child(div().w(px(230.)).flex_none().child(Input::new(&self.mcp.secret_env_input).font_family(mono.clone()).text_xs()))
+                .child(div().w(px(176.)).flex_none().child(Input::new(&self.mcp.secret_env_input).font_family(mono.clone()).text_xs()))
                 .child(div().flex_1().min_w_0().child(Input::new(&self.mcp.secret_val_input).text_xs()))
                 .into_any_element(),
         ));

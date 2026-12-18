@@ -717,7 +717,7 @@ impl BotnessApp {
                 .into_any_element()
         };
 
-        let mut left_col = v_flex().w(px(300.)).flex_none().gap_2();
+        let mut left_col = v_flex().w(px(248.)).flex_none().gap_2();
         let acp_cards: Vec<(usize, &ProviderSummary)> = self.providers.items.iter().enumerate().filter(|(_, p)| p.kind == "acp").collect();
         let api_cards: Vec<(usize, &ProviderSummary)> = self.providers.items.iter().enumerate().filter(|(_, p)| p.kind != "acp").collect();
 
@@ -741,7 +741,7 @@ impl BotnessApp {
             .pb_8()
             .gap_2()
             .child(toolbar)
-            .child(h_flex().px_8().gap_5().items_start().child(left_col).child(div().flex_1().min_w_0().child(right_col)))
+            .child(h_flex().px_8().gap_4().items_start().child(left_col).child(div().flex_1().min_w_0().child(right_col)))
             .into_any_element()
     }
 
