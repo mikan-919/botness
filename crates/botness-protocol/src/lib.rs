@@ -172,7 +172,7 @@ pub enum EntryLifecycle {
 
 /// クライアントと daemon の互換性を確認するためのプロトコル版。TuiToDaemon / DaemonToTui に種類を足したら上げる
 /// （古い daemon は知らない要求を読めず、`unknown variant` のエラーを返す。版が違えばデスクトップアプリは接続したときに知らせる）
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -721,6 +721,14 @@ pub enum TuiToDaemon {
         replicas: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_replicas: Option<u32>,
+    },
+    /// 指定した追加レプリカ（`<base>-2..`）を選択的にスケールイン（停止・除外）する。
+    /// `delete_data == true` の場合はワークスペース・コンテナ・会話履歴も `~/.botness/trash/` へ退避して削除する
+    RemoveBotReplicas {
+        bot_id: String,
+        replica_ids: Vec<String>,
+        #[serde(default)]
+        delete_data: bool,
     },
     /// Bot の SOUL.md / MEMORY.md / AGENTS.md と定期ルーチン一覧を BotFiles で返す
     GetBotFiles {

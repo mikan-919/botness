@@ -121,7 +121,8 @@ impl BotnessApp {
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let root_id = if !b.group.is_empty() { b.group.clone() } else { b.bot_id.clone() };
-        let cur_rep = b.replicas.max(1);
+        let has_secondaries = self.model.bots.iter().any(|x| x.group == root_id && x.bot_id != root_id);
+        let preselect_id = (b.bot_id != root_id).then(|| b.bot_id.clone());
         let (weak, id, status) = (cx.entity().downgrade(), b.bot_id.clone(), b.status);
         move |menu, _, _| {
             let item = |label: &'static str, icon: Icon, f: fn(&mut BotnessApp, String, &mut Window, &mut Context<BotnessApp>)| {
@@ -134,8 +135,7 @@ impl BotnessApp {
                 })
             };
             let (weak_up, root_up) = (weak.clone(), root_id.clone());
-            let (weak_dn, root_dn) = (weak.clone(), root_id.clone());
-            let (weak_one, root_one) = (weak.clone(), root_id.clone());
+            let (weak_dn, root_dn, pre_dn) = (weak.clone(), root_id.clone(), preselect_id.clone());
             let (weak_del, root_del) = (weak.clone(), root_id.clone());
             menu.item(item(if is_split { t("Close pane") } else { t("Split right") }, Icon::from(Ico::Columns2), |this, id, window, cx| {
                 this.toggle_split_bot_axis(id, SplitAxis::Horizontal, window, cx)
@@ -172,23 +172,14 @@ impl BotnessApp {
             .separator()
             .item(PopupMenuItem::new(t("Scale up (+1 replica)")).icon(Icon::new(IconName::Plus)).on_click(move |_, _, cx| {
                 let _ = weak_up.update(cx, |this, cx| {
-                    this.send(TuiToDaemon::SetBotReplicas { bot_id: root_up.clone(), replicas: (cur_rep + 1).min(32), max_replicas: None });
-                    cx.notify();
+                    this.scale_out_bot(&root_up, cx);
                 });
             }))
-            .when(cur_rep > 1, |m| {
-                m.item(PopupMenuItem::new(t("Scale down (-1 replica)")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
+            .when(has_secondaries, |m| {
+                let pre = pre_dn.clone();
+                m.item(PopupMenuItem::new(t("Remove replicas…")).icon(Icon::from(Ico::Trash)).on_click(move |_, _, cx| {
                     let _ = weak_dn.update(cx, |this, cx| {
-                        this.send(TuiToDaemon::SetBotReplicas { bot_id: root_dn.clone(), replicas: cur_rep.saturating_sub(1).max(1), max_replicas: None });
-                        cx.notify();
-                    });
-                }))
-            })
-            .when(cur_rep > 2, |m| {
-                m.item(PopupMenuItem::new(t("Scale to 1 replica")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
-                    let _ = weak_one.update(cx, |this, cx| {
-                        this.send(TuiToDaemon::SetBotReplicas { bot_id: root_one.clone(), replicas: 1, max_replicas: None });
-                        cx.notify();
+                        this.open_remove_replicas_modal(&root_dn, pre.as_deref(), cx);
                     });
                 }))
             })
@@ -210,7 +201,6 @@ impl BotnessApp {
         let bots: Vec<&botness_protocol::BotSummary> = members.iter().filter_map(|i| self.model.bots.get(*i)).collect();
         let root_bot = bots.iter().copied().find(|b| b.replica_index <= 1).or_else(|| bots.first().copied());
         let display_name = root_bot.filter(|b| b.replica_index <= 1).map(|b| b.name.clone()).unwrap_or_else(|| name.clone());
-        let desired_rep = root_bot.map(|b| b.replicas.max(1)).unwrap_or(bots.len().max(1) as u32);
         let blocking: usize = bots.iter().map(|b| b.open_blocking_items).sum();
         // 見出しの状態は、いちばん目を引くもの（エラー > 判断待ち > 作業中）。休んでいるだけなら何も出さない
         let status =
@@ -236,8 +226,9 @@ impl BotnessApp {
             from_pane: None,
             tool: None,
         };
-        let active_count = bots.len() as u32;
-        let rep_label = if active_count != desired_rep { format!("×{active_count}→{desired_rep}") } else { format!("×{desired_rep}") };
+        let shown_rep = self.effective_replicas_of(&name);
+        let scaling_out = self.is_scaling_out(&name);
+        let rep_label = format!("×{shown_rep}");
         // T3 Code のフォルダの見出しと同じく、名前は中太の明るい字にしてレプリカの行と分ける
         h_flex()
             .id(("group", rix))
@@ -267,62 +258,57 @@ impl BotnessApp {
                     .occlude()
                     .flex_none()
                     .items_center()
-                    .gap(px(1.))
-                    .px(px(2.))
-                    .py(px(1.))
-                    .rounded(px(5.))
-                    .bg(c(pal::SURFACE))
-                    .border_1()
-                    .border_color(c(pal::LINE))
+                    .gap(px(2.))
                     .child(
-                        div()
-                            .id(("group-scale-dn", rix))
-                            .w(px(15.))
-                            .h(px(16.))
-                            .flex()
+                        h_flex()
+                            .id(("group-scale-manage", rix))
+                            .h(px(18.))
+                            .px(px(5.))
+                            .gap_1()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(3.))
-                            .text_xs()
-                            .text_color(if desired_rep > 1 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
-                            .when(desired_rep > 1, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                            .child("−")
+                            .rounded(px(4.))
+                            .bg(c(pal::SURFACE))
+                            .border_1()
+                            .border_color(c(pal::LINE))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT)))
+                            .when(scaling_out, |d| {
+                                d.child(
+                                    Icon::new(IconName::LoaderCircle)
+                                        .size(px(10.))
+                                        .text_color(c(pal::MUTED))
+                                        .with_animation(("grp-scale-spin", rix), gpui::Animation::new(Duration::from_millis(900)).repeat(), |el, delta| {
+                                            el.transform(gpui::Transformation::rotate(gpui::percentage(delta)))
+                                        }),
+                                )
+                            })
+                            .child(div().font_family(mono).text_size(px(10.5)).text_color(c(pal::MUTED)).child(rep_label))
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Remove replicas…")).build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if desired_rep > 1 {
-                                    this.send(TuiToDaemon::SetBotReplicas {
-                                        bot_id: scale_dn_id.clone(),
-                                        replicas: desired_rep.saturating_sub(1).max(1),
-                                        max_replicas: None,
-                                    });
-                                    cx.notify();
-                                }
+                                this.open_remove_replicas_modal(&scale_dn_id, None, cx);
                             })),
                     )
-                    .child(div().px(px(3.)).font_family(mono).text_size(px(10.5)).text_color(c(pal::MUTED)).child(rep_label))
                     .child(
                         div()
                             .id(("group-scale-up", rix))
-                            .w(px(15.))
-                            .h(px(16.))
+                            .w(px(18.))
+                            .h(px(18.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(3.))
+                            .rounded(px(4.))
+                            .bg(c(pal::SURFACE))
+                            .border_1()
+                            .border_color(c(pal::LINE))
                             .text_xs()
-                            .text_color(if desired_rep < 32 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
-                            .when(desired_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                            .text_color(if shown_rep < 32 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
+                            .when(shown_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
                             .child("+")
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Scale up (+1 replica)")).build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                if desired_rep < 32 {
-                                    this.send(TuiToDaemon::SetBotReplicas {
-                                        bot_id: scale_up_id.clone(),
-                                        replicas: (desired_rep + 1).min(32),
-                                        max_replicas: None,
-                                    });
-                                    cx.notify();
-                                }
+                                this.scale_out_bot(&scale_up_id, cx);
                             })),
                     ),
             )
@@ -353,32 +339,17 @@ impl BotnessApp {
             .context_menu(move |menu, _, _| {
                 let (weak_up, g_up) = (weak.clone(), grp_menu_name.clone());
                 let (weak_dn, g_dn) = (weak.clone(), grp_menu_name.clone());
-                let (weak_one, g_one) = (weak.clone(), grp_menu_name.clone());
                 let (weak_cfg, g_cfg) = (weak.clone(), grp_menu_name.clone());
                 let (weak_del, g_del) = (weak.clone(), grp_menu_name.clone());
                 menu.item(PopupMenuItem::new(t("Scale up (+1 replica)")).icon(Icon::new(IconName::Plus)).on_click(move |_, _, cx| {
                     let _ = weak_up.update(cx, |this, cx| {
-                        this.send(TuiToDaemon::SetBotReplicas { bot_id: g_up.clone(), replicas: (desired_rep + 1).min(32), max_replicas: None });
-                        cx.notify();
+                        this.scale_out_bot(&g_up, cx);
                     });
                 }))
-                .when(desired_rep > 1, |m| {
-                    m.item(PopupMenuItem::new(t("Scale down (-1 replica)")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
+                .when(shown_rep > 1, |m| {
+                    m.item(PopupMenuItem::new(t("Remove replicas…")).icon(Icon::from(Ico::Trash)).on_click(move |_, _, cx| {
                         let _ = weak_dn.update(cx, |this, cx| {
-                            this.send(TuiToDaemon::SetBotReplicas {
-                                bot_id: g_dn.clone(),
-                                replicas: desired_rep.saturating_sub(1).max(1),
-                                max_replicas: None,
-                            });
-                            cx.notify();
-                        });
-                    }))
-                })
-                .when(desired_rep > 2, |m| {
-                    m.item(PopupMenuItem::new(t("Scale to 1 replica")).icon(Icon::new(IconName::Minus)).on_click(move |_, _, cx| {
-                        let _ = weak_one.update(cx, |this, cx| {
-                            this.send(TuiToDaemon::SetBotReplicas { bot_id: g_one.clone(), replicas: 1, max_replicas: None });
-                            cx.notify();
+                            this.open_remove_replicas_modal(&g_dn, None, cx);
                         });
                     }))
                 })
@@ -504,6 +475,48 @@ impl BotnessApp {
                             .tooltip(|window, cx| {
                                 gpui_component::tooltip::Tooltip::new(t("Autoscales replicas when tasks queue up")).build(window, cx)
                             }),
+                    )
+                })
+                .when(!nested, |d| {
+                    let up_id = b.bot_id.clone();
+                    let scaling = self.is_scaling_out(&up_id);
+                    let target_rep = self.effective_replicas_of(&up_id);
+                    d.child(
+                        h_flex()
+                            .id(("bot-scale-up", ix))
+                            .occlude()
+                            .flex_none()
+                            .h(px(17.))
+                            .px_1()
+                            .gap_0p5()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .bg(c(pal::SURFACE))
+                            .border_1()
+                            .border_color(c(pal::LINE))
+                            .text_xs()
+                            .text_color(c(pal::MUTED))
+                            .cursor_pointer()
+                            .when(!scaling, |el| el.opacity(0.).group_hover("bot-row", |s| s.opacity(1.)))
+                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                            .when(scaling, |el| {
+                                el.child(
+                                    Icon::new(IconName::LoaderCircle)
+                                        .size(px(10.))
+                                        .text_color(c(pal::MUTED))
+                                        .with_animation(("bot-scale-spin", ix), gpui::Animation::new(Duration::from_millis(900)).repeat(), |i, delta| {
+                                            i.transform(gpui::Transformation::rotate(gpui::percentage(delta)))
+                                        }),
+                                )
+                                .child(div().font_family(mono.clone()).text_size(px(10.)).child(format!("×{target_rep}")))
+                            })
+                            .when(!scaling, |el| el.child("+"))
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Scale up (+1 replica)")).build(window, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.scale_out_bot(&up_id, cx);
+                            })),
                     )
                 })
                 .when(in_split_view, |d| {
@@ -1170,11 +1183,6 @@ impl BotnessApp {
             let max_rep = b.max_replicas.max(desired_rep);
             let confirming = self.confirm_delete.as_deref() == Some(root_id.as_str());
             let model = b.model_label();
-            let rep_label = if active_pods as u32 != desired_rep {
-                format!("×{active_pods}→{desired_rep}")
-            } else {
-                format!("×{desired_rep}")
-            };
             let row = h_flex()
                 .id(("settings-bot", row_ix))
                 .px_4()
@@ -1246,70 +1254,48 @@ impl BotnessApp {
                 let dn_id = root_id.clone();
                 let up_id = root_id.clone();
                 let del_id = root_id.clone();
-                row.child(
-                    h_flex()
-                        .id(("settings-replicas", row_ix))
+                let shown_rep = self.effective_replicas_of(&root_id);
+                let has_secondaries = active_pods > 1;
+                row.when(has_secondaries, |r| {
+                    r.child(
+                        div()
+                            .id(("settings-rep-rm", row_ix))
+                            .occlude()
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(c(pal::BG))
+                            .border_1()
+                            .border_color(c(pal::LINE))
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(c(pal::MUTED))
+                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                            .child(tf("×{n} · Remove replicas…", &[("n", &shown_rep)]))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_remove_replicas_modal(&dn_id, None, cx);
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .id(("settings-rep-up", row_ix))
                         .occlude()
-                        .items_center()
-                        .gap_1()
-                        .px_1p5()
-                        .py_0p5()
+                        .px_2p5()
+                        .py_1()
                         .rounded(px(6.))
                         .bg(c(pal::BG))
                         .border_1()
                         .border_color(c(pal::LINE))
-                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Replicas")).build(window, cx))
-                        .child(
-                            div()
-                                .id(("settings-rep-dn", row_ix))
-                                .w(px(20.))
-                                .h(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .text_xs()
-                                .text_color(if desired_rep > 1 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
-                                .when(desired_rep > 1, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                                .child("−")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if desired_rep > 1 {
-                                        this.send(TuiToDaemon::SetBotReplicas {
-                                            bot_id: dn_id.clone(),
-                                            replicas: desired_rep.saturating_sub(1).max(1),
-                                            max_replicas: None,
-                                        });
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(div().min_w(px(26.)).text_center().font_family(mono.clone()).text_xs().text_color(c(pal::TEXT)).child(rep_label))
-                        .child(
-                            div()
-                                .id(("settings-rep-up", row_ix))
-                                .w(px(20.))
-                                .h(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .text_xs()
-                                .text_color(if desired_rep < 32 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
-                                .when(desired_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                                .child("+")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if desired_rep < 32 {
-                                        this.send(TuiToDaemon::SetBotReplicas {
-                                            bot_id: up_id.clone(),
-                                            replicas: (desired_rep + 1).min(32),
-                                            max_replicas: None,
-                                        });
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
+                        .text_xs()
+                        .text_color(if shown_rep < 32 { c(pal::TEXT) } else { c(pal::FAINT).opacity(0.4) })
+                        .when(shown_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER))))
+                        .child(t("+ Add replica"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.scale_out_bot(&up_id, cx);
+                        })),
                 )
                 .child(
                     div()

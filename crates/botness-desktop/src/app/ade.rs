@@ -146,6 +146,13 @@ pub(crate) struct NewBotModal {
     pub _subs: Vec<Subscription>,
 }
 
+pub(crate) struct RemoveReplicasModal {
+    pub open: bool,
+    pub base_id: String,
+    pub checked: HashSet<String>,
+    pub delete_data: bool,
+}
+
 pub(crate) const BOT_TEMPLATES: &[(&str, &str, &str, &str, u32)] = &[
     ("builder", "builder", "Feature Builder", "Implements features end-to-end, runs tests & linters, and commits cleanly.", 0x5E9EFF),
     ("reviewer", "reviewer", "Code Reviewer (Read-only)", "Audits diffs, invariants, edge cases, and security in kernel read-only mode.", 0xE2A54A),
@@ -2694,6 +2701,481 @@ impl BotnessApp {
                                             button("nb-create", t("Create bot"), Kind::Primary)
                                                 .when(!ready, |el| el.opacity(0.4))
                                                 .on_click(cx.listener(|this, _, window, cx| this.submit_new_bot_modal(window, cx))),
+                                        ),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+        .with_priority(3)
+        .into_any_element()
+    }
+
+    pub(super) fn effective_replicas_of(&self, bot_or_base: &str) -> u32 {
+        let base = self.bot_base_scope(bot_or_base);
+        let actual_pods = self.model.bots.iter().filter(|b| b.bot_id == base || b.group == base).count() as u32;
+        let reported = self
+            .model
+            .bots
+            .iter()
+            .find(|b| b.bot_id == base)
+            .map(|b| b.replicas.max(1))
+            .unwrap_or(1)
+            .max(actual_pods)
+            .max(1);
+        self.pending_scale_out
+            .get(&base)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(8))
+            .map(|(target, _)| (*target).max(reported))
+            .unwrap_or(reported)
+    }
+
+    pub(super) fn is_scaling_out(&self, bot_or_base: &str) -> bool {
+        let base = self.bot_base_scope(bot_or_base);
+        let actual_pods = self.model.bots.iter().filter(|b| b.bot_id == base || b.group == base).count() as u32;
+        self.pending_scale_out
+            .get(&base)
+            .is_some_and(|(target, at)| at.elapsed() < Duration::from_secs(8) && actual_pods < *target)
+    }
+
+    pub(super) fn scale_out_bot(&mut self, bot_or_base: &str, cx: &mut Context<Self>) {
+        let base = self.bot_base_scope(bot_or_base);
+        let cur = self.effective_replicas_of(&base);
+        if cur >= 32 {
+            return;
+        }
+        let next = (cur + 1).min(32);
+        self.pending_scale_out.insert(base.clone(), (next, std::time::Instant::now()));
+        self.collapsed_groups.remove(&base);
+        self.send(TuiToDaemon::SetBotReplicas { bot_id: base.clone(), replicas: next, max_replicas: None });
+        self.model.set_status(tf("Scaling {bot} to ×{n}…", &[("bot", &base), ("n", &next)]));
+        cx.notify();
+    }
+
+    pub(super) fn open_remove_replicas_modal(&mut self, bot_or_base: &str, preselect_replica: Option<&str>, cx: &mut Context<Self>) {
+        let base = self.bot_base_scope(bot_or_base);
+        let members: Vec<String> = self
+            .model
+            .bots
+            .iter()
+            .filter(|b| b.bot_id == base || b.group == base)
+            .map(|b| b.bot_id.clone())
+            .collect();
+        let secondaries: Vec<String> = members.iter().filter(|id| *id != &base).cloned().collect();
+        if secondaries.is_empty() {
+            return;
+        }
+        for id in &members {
+            if self.bot_ws(id).is_none() {
+                self.send(TuiToDaemon::GetWorkspace { bot_id: id.clone() });
+            }
+        }
+        let mut checked = HashSet::new();
+        if let Some(pre) = preselect_replica.filter(|p| *p != base && secondaries.iter().any(|s| s == p)) {
+            checked.insert(pre.to_string());
+        } else if secondaries.len() == 1 {
+            checked.insert(secondaries[0].clone());
+        }
+        self.palette_open = false;
+        self.new_bot_modal.open = false;
+        self.repo_modal.open = false;
+        self.remove_replicas_modal.open = true;
+        self.remove_replicas_modal.base_id = base;
+        self.remove_replicas_modal.checked = checked;
+        self.remove_replicas_modal.delete_data = true;
+        cx.notify();
+    }
+
+    pub(super) fn close_remove_replicas_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remove_replicas_modal.open = false;
+        self.remove_replicas_modal.checked.clear();
+        self.focus_pane_target_safe(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn submit_remove_replicas_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let base = self.remove_replicas_modal.base_id.clone();
+        let mut replica_ids: Vec<String> = self.remove_replicas_modal.checked.iter().filter(|id| *id != &base).cloned().collect();
+        replica_ids.sort();
+        if replica_ids.is_empty() {
+            return;
+        }
+        let delete_data = self.remove_replicas_modal.delete_data;
+        self.remove_replicas_modal.open = false;
+        self.remove_replicas_modal.checked.clear();
+        self.pending_scale_out.remove(&base);
+
+        // 削除対象のレプリカをアクティブペインで開いていた場合は親 Bot へ即座に切り替える
+        if self.model.selected.as_ref().is_some_and(|sel| replica_ids.contains(sel)) {
+            self.select_bot(base.clone(), window, cx);
+        }
+        let close_panes: Vec<PaneId> = self
+            .extra_panes
+            .iter()
+            .filter_map(|(&pid, ep)| ep.bot_id.as_ref().filter(|id| replica_ids.contains(id)).map(|_| pid))
+            .collect();
+        for pid in close_panes {
+            self.close_pane(pid, window, cx);
+        }
+
+        // Snapshot 到着を待たずサイドバーから 0ms で除外してグループ表示も即座に整える
+        self.model.bots.retain(|b| !replica_ids.contains(&b.bot_id));
+        let remaining = self.model.bots.iter().filter(|b| b.bot_id == base || b.group == base).count().max(1) as u32;
+        for b in &mut self.model.bots {
+            if b.bot_id == base || b.group == base {
+                b.replicas = remaining;
+                if remaining <= 1 {
+                    b.group.clear();
+                }
+            }
+        }
+
+        let removed_count = replica_ids.len();
+        self.send(TuiToDaemon::RemoveBotReplicas { bot_id: base.clone(), replica_ids, delete_data });
+        self.model.set_status(tf("Removed {n} replica(s) from {bot}", &[("n", &removed_count), ("bot", &base)]));
+        self.focus_pane_target_safe(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn render_remove_replicas_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let base = self.remove_replicas_modal.base_id.clone();
+        let mut members: Vec<&botness_protocol::BotSummary> =
+            self.model.bots.iter().filter(|b| b.bot_id == base || b.group == base).collect();
+        members.sort_by_key(|b| (b.bot_id != base, b.replica_index, b.bot_id.clone()));
+
+        let display_name = members
+            .iter()
+            .find(|b| b.bot_id == base)
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| base.clone());
+        let secondary_ids: Vec<String> = members.iter().filter(|b| b.bot_id != base).map(|b| b.bot_id.clone()).collect();
+        let idle_secondary_ids: Vec<String> = members
+            .iter()
+            .filter(|b| b.bot_id != base && !matches!(b.status, BotStatus::Running | BotStatus::WaitingItem))
+            .map(|b| b.bot_id.clone())
+            .collect();
+        let selected_count = self.remove_replicas_modal.checked.iter().filter(|id| secondary_ids.contains(id)).count();
+        let has_running_selected = members
+            .iter()
+            .any(|b| b.status == BotStatus::Running && self.remove_replicas_modal.checked.contains(&b.bot_id));
+        let delete_data = self.remove_replicas_modal.delete_data;
+
+        let rows = members.iter().enumerate().map(|(ix, b)| {
+            let is_primary = b.bot_id == base;
+            let on = !is_primary && self.remove_replicas_modal.checked.contains(&b.bot_id);
+            let ws = self.bot_ws(&b.bot_id);
+            let repo_meta = ws.and_then(|w| w.repos.first()).map(|r| {
+                let (added, removed) = r.files.iter().fold((0u64, 0u64), |(a, d), f| (a + f.added, d + f.removed));
+                (r.branch.clone(), added, removed)
+            });
+            let rid_toggle = b.bot_id.clone();
+
+            h_flex()
+                .id(("rm-rep-row", ix))
+                .px_3()
+                .py_2p5()
+                .gap_2p5()
+                .items_center()
+                .rounded(px(9.))
+                .border_1()
+                .when(is_primary, |d| d.bg(c(pal::BG).opacity(0.6)).border_color(c(pal::LINE)))
+                .when(!is_primary && on, |d| d.cursor_pointer().bg(c(pal::ROSE).opacity(0.1)).border_color(c(pal::ROSE).opacity(0.45)))
+                .when(!is_primary && !on, |d| d.cursor_pointer().bg(c(pal::BG)).border_color(c(pal::LINE)).hover(|s| s.bg(c(pal::HOVER))))
+                .child(if is_primary {
+                    div()
+                        .size(px(16.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(c(pal::SURFACE))
+                        .text_size(px(10.))
+                        .text_color(c(pal::FAINT))
+                        .child("1")
+                        .into_any_element()
+                } else {
+                    div()
+                        .size(px(16.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .border_1()
+                        .when(on, |d| {
+                            d.bg(c(pal::ROSE).opacity(0.22))
+                                .border_color(c(pal::ROSE))
+                                .child(Icon::new(IconName::Check).size_3().text_color(c(pal::ROSE)))
+                        })
+                        .when(!on, |d| d.bg(c(pal::SIDEBAR)).border_color(c(pal::FAINT)))
+                        .into_any_element()
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(pal::TEXT))
+                                        .child(format!("#{}  @{}", b.replica_index.max(1), b.bot_id)),
+                                )
+                                .when(is_primary, |d| {
+                                    d.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(c(pal::SURFACE))
+                                            .text_size(px(10.))
+                                            .text_color(c(pal::MUTED))
+                                            .child(t("Primary (kept)")),
+                                    )
+                                }),
+                        )
+                        .child(match repo_meta {
+                            Some((branch, added, removed)) => h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .text_size(px(11.))
+                                .child(Icon::from(Ico::GitBranch).size_3().text_color(c(pal::FAINT)))
+                                .child(div().min_w_0().truncate().font_family(mono.clone()).text_color(c(pal::MUTED)).child(branch))
+                                .when(added > 0 || removed > 0, |d| {
+                                    d.child(div().font_family(mono.clone()).text_color(c(pal::GREEN)).child(format!("+{added}")))
+                                        .child(div().font_family(mono.clone()).text_color(c(pal::ROSE)).child(format!("-{removed}")))
+                                })
+                                .when(added == 0 && removed == 0, |d| d.child(div().text_color(c(pal::FAINT)).child(t("clean"))))
+                                .into_any_element(),
+                            None => div().text_size(px(11.)).font_family(mono.clone()).text_color(c(pal::FAINT)).child(b.model_label()).into_any_element(),
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1p5()
+                        .items_center()
+                        .child(status_dot(("rm-rep-dot", ix), b.status))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(if b.status == BotStatus::Running { c(pal::AMBER) } else { c(pal::MUTED) })
+                                .child(status_word(b.status)),
+                        ),
+                )
+                .when(!is_primary, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.remove_replicas_modal.checked.remove(&rid_toggle) {
+                            this.remove_replicas_modal.checked.insert(rid_toggle.clone());
+                        }
+                        cx.notify();
+                    }))
+                })
+        });
+
+        let del_entire_base = base.clone();
+        let submit_label: SharedString = if selected_count == 0 {
+            t("Select replicas to remove").into()
+        } else {
+            tf("Remove {n} selected", &[("n", &selected_count)]).into()
+        };
+
+        deferred(
+            div()
+                .id("remove-replicas-backdrop")
+                .occlude()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::black().opacity(0.55))
+                .flex()
+                .justify_center()
+                .pt(px(72.))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_remove_replicas_modal(window, cx)))
+                .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_remove_replicas_modal(window, cx)))
+                .child(
+                    v_flex()
+                        .id("remove-replicas-card")
+                        .occlude()
+                        .w(px(540.))
+                        .h_auto()
+                        .rounded(px(13.))
+                        .bg(c(pal::SIDEBAR))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            h_flex()
+                                .px_4()
+                                .py_3()
+                                .gap_2()
+                                .items_center()
+                                .border_b_1()
+                                .border_color(c(pal::LINE))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(pal::TEXT))
+                                        .child(tf("Remove replicas of {name}", &[("name", &display_name)])),
+                                )
+                                .when(secondary_ids.len() >= 2 && !idle_secondary_ids.is_empty(), |d| {
+                                    let idle_to_pick = idle_secondary_ids.clone();
+                                    d.child(
+                                        div()
+                                            .id("rm-rep-select-idle")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(5.))
+                                            .bg(c(pal::BG))
+                                            .border_1()
+                                            .border_color(c(pal::LINE))
+                                            .text_xs()
+                                            .cursor_pointer()
+                                            .text_color(c(pal::MUTED))
+                                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                            .child(t("Select idle"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                for id in &idle_to_pick {
+                                                    this.remove_replicas_modal.checked.insert(id.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("rm-rep-close-x")
+                                        .p_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .text_color(c(pal::FAINT))
+                                        .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                                        .child(Icon::new(IconName::Close).size_3p5())
+                                        .on_click(cx.listener(|this, _, window, cx| this.close_remove_replicas_modal(window, cx))),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .p_4()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(pal::MUTED))
+                                        .child(t("Select which worker replicas to remove. Unselected replicas continue running uninterrupted.")),
+                                )
+                                .child(div().max_h(px(280.)).child(v_flex().gap_1p5().children(rows)).overflow_y_scrollbar())
+                                .when(has_running_selected, |d| {
+                                    d.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(8.))
+                                            .bg(c(pal::AMBER_BG))
+                                            .border_1()
+                                            .border_color(c(pal::AMBER).opacity(0.45))
+                                            .text_xs()
+                                            .text_color(c(pal::AMBER))
+                                            .child(t("A currently running replica is selected — removing it will interrupt its in-progress turn.")),
+                                    )
+                                })
+                                .child(
+                                    h_flex()
+                                        .id("rm-rep-delete-data-tog")
+                                        .px_3()
+                                        .py_2()
+                                        .gap_2p5()
+                                        .items_start()
+                                        .rounded(px(8.))
+                                        .bg(c(pal::BG))
+                                        .border_1()
+                                        .border_color(c(pal::LINE))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(c(pal::HOVER)))
+                                        .child(
+                                            div()
+                                                .mt(px(2.))
+                                                .size(px(15.))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .when(delete_data, |d| {
+                                                    d.bg(c(pal::TEXT).opacity(0.14))
+                                                        .border_color(c(pal::TEXT))
+                                                        .child(Icon::new(IconName::Check).size_3().text_color(c(pal::TEXT)))
+                                                })
+                                                .when(!delete_data, |d| d.bg(c(pal::SIDEBAR)).border_color(c(pal::FAINT))),
+                                        )
+                                        .child(
+                                            v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(c(pal::TEXT))
+                                                        .child(t("Also delete workspace & conversation history (moves to ~/.botness/trash/)")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(c(pal::FAINT))
+                                                        .child(t("Uncheck to stop only the replica container and keep its files for future scale-out.")),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.remove_replicas_modal.delete_data = !this.remove_replicas_modal.delete_data;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    h_flex()
+                                        .pt_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .id("rm-rep-del-bot")
+                                                .text_xs()
+                                                .cursor_pointer()
+                                                .text_color(c(pal::FAINT))
+                                                .hover(|s| s.text_color(c(pal::ROSE)))
+                                                .child(t("Delete entire bot…"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.close_remove_replicas_modal(window, cx);
+                                                    this.open_app_settings(Some(0), cx);
+                                                    this.confirm_delete = Some(del_entire_base.clone());
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(div().flex_1())
+                                        .child(
+                                            button("rm-rep-cancel", t("Cancel"), Kind::Quiet)
+                                                .on_click(cx.listener(|this, _, window, cx| this.close_remove_replicas_modal(window, cx))),
+                                        )
+                                        .child(
+                                            button("rm-rep-submit", submit_label, Kind::Danger)
+                                                .when(selected_count == 0, |el| el.opacity(0.4))
+                                                .on_click(cx.listener(|this, _, window, cx| this.submit_remove_replicas_modal(window, cx))),
                                         ),
                                 ),
                         ),

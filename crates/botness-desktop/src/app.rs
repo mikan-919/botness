@@ -363,6 +363,8 @@ pub struct BotnessApp {
     tool_panes: HashMap<PaneId, ToolPane>,
     repo_modal: RepoModal,
     new_bot_modal: NewBotModal,
+    remove_replicas_modal: RemoveReplicasModal,
+    pending_scale_out: HashMap<String, (u32, std::time::Instant)>,
     active_race_bots: Vec<String>,
     next_pane_id: PaneId,
     next_split_id: SplitId,
@@ -915,6 +917,13 @@ impl BotnessApp {
             tool_panes: HashMap::new(),
             repo_modal,
             new_bot_modal,
+            remove_replicas_modal: RemoveReplicasModal {
+                open: false,
+                base_id: String::new(),
+                checked: HashSet::new(),
+                delete_data: true,
+            },
+            pending_scale_out: HashMap::new(),
             active_race_bots: vec![],
             next_pane_id,
             next_split_id,
@@ -1335,6 +1344,20 @@ impl BotnessApp {
                     }
                     // 接続時・再接続時・Bot 削除後の Snapshot で、消えた Bot のペインや設定画面を片付け、残っているペインを取り寄せる
                     if is_snapshot {
+                        let bots_snap = &self.model.bots;
+                        self.pending_scale_out.retain(|base, (target, at)| {
+                            let actual = bots_snap.iter().filter(|b| &b.bot_id == base || &b.group == base).count() as u32;
+                            at.elapsed() < Duration::from_secs(8) && actual < *target
+                        });
+                        if self.remove_replicas_modal.open {
+                            let base = self.remove_replicas_modal.base_id.clone();
+                            let valid_secondaries: HashSet<String> =
+                                self.model.bots.iter().filter(|b| b.group == base && b.bot_id != base).map(|b| b.bot_id.clone()).collect();
+                            self.remove_replicas_modal.checked.retain(|id| valid_secondaries.contains(id));
+                            if valid_secondaries.is_empty() {
+                                self.remove_replicas_modal.open = false;
+                            }
+                        }
                         if self.settings.as_ref().is_some_and(|s| !self.model.bots.iter().any(|b| &b.bot_id == s)) {
                             self.settings = None;
                         }
@@ -3517,6 +3540,7 @@ impl Render for BotnessApp {
             .children(self.palette_open.then(|| self.render_palette(cx)))
             .children(self.repo_modal.open.then(|| self.render_repo_modal(cx)))
             .children(self.new_bot_modal.open.then(|| self.render_new_bot_modal(cx)))
+            .children(self.remove_replicas_modal.open.then(|| self.render_remove_replicas_modal(cx)))
             // キーボードの操作（割り当ては keys.rs）
             .key_context("BotnessApp")
             .track_focus(&self.focus)

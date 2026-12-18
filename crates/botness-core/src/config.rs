@@ -1612,6 +1612,16 @@ mod policy_tests {
         assert_eq!(home.scale_up_group("builder").unwrap().as_deref(), Some("builder-4"));
         assert_eq!(home.scale_up_group("builder").unwrap(), None);
 
+        // Selective scale-in (removing middle replica `builder-2` and `builder-4`, keeping `builder` + `builder-3`)
+        std::fs::remove_dir_all(home.bot_dir("builder-2")).unwrap();
+        std::fs::remove_dir_all(home.bot_dir("builder-4")).unwrap();
+        std::fs::write(home.bot_dir("builder").join("bot.toml"), "name = \"Feature Builder\"\nmodel_provider = \"a\"\nreplicas = 2\nmax_replicas = 4\n").unwrap();
+        home.sync_groups().unwrap();
+        assert_eq!(home.list_bots(), vec!["builder", "builder-3"]);
+        assert_eq!(home.ui_group_name("builder-3"), "builder");
+        assert_eq!(home.scale_up_group("builder").unwrap().as_deref(), Some("builder-2"));
+        assert_eq!(home.list_bots(), vec!["builder", "builder-2", "builder-3"]);
+
         // Legacy groups/<g>/ auto-migration to bots/<g>/
         let lg = home.groups_dir().join("arcade");
         std::fs::create_dir_all(&lg).unwrap();

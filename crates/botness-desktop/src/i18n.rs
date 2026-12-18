@@ -976,6 +976,35 @@ const JA: &[(&str, &str)] = &[
     ),
     ("Delete skill", "スキルを削除"),
     ("Enabled", "有効"),
+    // レプリカ即時スケールアウト & 選択削除（スケールイン）モーダル
+    ("Scaling {bot} to ×{n}…", "{bot} を ×{n} へスケールアウト中…"),
+    ("Removed {n} replica(s) from {bot}", "{bot} のレプリカを {n} 台削除しました"),
+    ("Primary (kept)", "本体（維持）"),
+    ("clean", "変更なし"),
+    ("Select replicas to remove", "削除するレプリカを選択"),
+    ("Remove {n} selected", "選択した {n} 台を削除"),
+    ("Remove replicas of {name}", "{name} のレプリカを選択して削除"),
+    ("Select idle", "待機中を選択"),
+    (
+        "Select which worker replicas to remove. Unselected replicas continue running uninterrupted.",
+        "削除（スケールイン）する追加レプリカを選択してください。選択しないレプリカは中断せずそのまま稼働を続けます。",
+    ),
+    (
+        "A currently running replica is selected — removing it will interrupt its in-progress turn.",
+        "実行中のレプリカが選択されています — 削除すると進行中のターンが中断されます。",
+    ),
+    (
+        "Also delete workspace & conversation history (moves to ~/.botness/trash/)",
+        "ワークスペースと会話履歴も削除（~/.botness/trash/ へ退避）",
+    ),
+    (
+        "Uncheck to stop only the replica container and keep its files for future scale-out.",
+        "オフにするとコンテナ停止のみ行い、再度スケールアウトした際にファイルと履歴を引き継ぎます。",
+    ),
+    ("Delete entire bot…", "Bot 全体を削除…"),
+    ("Remove replicas…", "レプリカを選択して削除…"),
+    ("×{n} · Remove replicas…", "×{n} · レプリカ削除…"),
+    ("+ Add replica", "+ レプリカ追加"),
 ];
 
 #[cfg(test)]

@@ -1153,23 +1153,95 @@ impl Daemon {
     /// Kubernetes Deployment / StatefulSet の Reconcile ループ相当:
     /// `bots/<base>/bot.toml` の `replicas` に合わせて不足レプリカを起動し、アイドル状態の余剰レプリカを末尾から停止（ワークスペースと履歴は温存）する
     async fn reconcile_deployment(self: &Arc<Self>, base: &str) -> Result<()> {
+        self.reconcile_deployment_inner(base, false).await
+    }
+
+    async fn reconcile_deployment_inner(self: &Arc<Self>, base: &str, async_scale: bool) -> Result<()> {
         let Some((min_rep, _max_rep)) = self.home.deployment_spec(base) else {
             return Ok(());
         };
         self.home.sync_groups()?;
         for m in self.home.deployment_members(base).unwrap_or_default() {
             if self.slot(&m).is_none() && self.registering.lock().unwrap().insert(m.clone()) {
-                let res = self.register(&m, true).await;
-                self.registering.lock().unwrap().remove(&m);
-                res?;
+                if !async_scale {
+                    let res = self.register(&m, true).await;
+                    self.registering.lock().unwrap().remove(&m);
+                    res?;
+                } else {
+                    let cfg = match config::load_bot(&self.home, Some(&m)).map_err(anyhow::Error::msg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.registering.lock().unwrap().remove(&m);
+                            return Err(e);
+                        }
+                    };
+                    let existed = self.store.with(|db| db.bot(&m))?;
+                    self.store.with(|db| db.upsert_bot(&m, &cfg.name, &cfg.provider_name, &cfg.model_id, cfg.context_window))?;
+                    let _ = self.sync_schedules(&m, true);
+                    let slot = {
+                        let mut slots = self.slots.lock().unwrap();
+                        slots
+                            .entry(m.clone())
+                            .or_insert_with(|| {
+                                Arc::new(Slot {
+                                    id: m.clone(),
+                                    rt: tokio::sync::Mutex::new(None),
+                                    worker: Mutex::default(),
+                                    cancel: Mutex::new(CancellationToken::new()),
+                                })
+                            })
+                            .clone()
+                    };
+                    let me = self.clone();
+                    let base_cl = base.to_string();
+                    let m_cl = m.clone();
+                    tokio::spawn(async move {
+                        let provisioned = if me.home.deployment_of(&m_cl).is_some_and(|(_, idx, _, _)| idx >= 2) {
+                            let home = me.home.clone();
+                            let b_cl = base_cl.clone();
+                            let r_cl = m_cl.clone();
+                            tokio::task::spawn_blocking(move || workspace::provision_replica_from_base(&home, &b_cl, &r_cl))
+                                .await
+                                .ok()
+                                .and_then(|r| match r {
+                                    Ok(v) => Some(v),
+                                    Err(e) => {
+                                        eprintln!("botnessd: {m_cl}: replica workspace provisioning skipped: {e}");
+                                        None
+                                    }
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            vec![]
+                        };
+                        let still_active = me.slot(&m_cl).is_some_and(|s| Arc::ptr_eq(&s, &slot));
+                        let stay_down = existed.as_ref().is_some_and(|b| matches!(b.status, BotStatus::Stopped | BotStatus::Sleeping));
+                        if still_active && (!stay_down || existed.is_none()) {
+                            if let Err(e) = me.start_inner(&slot, cfg, false).await {
+                                me.error(&format!("start replica {m_cl}"), &e);
+                            } else if !me.slot(&m_cl).is_some_and(|s| Arc::ptr_eq(&s, &slot)) {
+                                let _ = runner::stop_container(&me.home.container_name(&m_cl)).await;
+                            } else {
+                                if !provisioned.is_empty() {
+                                    me.finish_replica_provisioning(&m_cl, &provisioned).await;
+                                }
+                                me.kick(&m_cl);
+                                me.dispatch.notify_one();
+                            }
+                        }
+                        me.registering.lock().unwrap().remove(&m_cl);
+                        me.emit(me.snapshot());
+                    });
+                }
             }
         }
         let tasks = self.store.with(|db| db.shared_tasks(None)).unwrap_or_default();
         let has_open_work = tasks.iter().any(|t| t.target_bot == base && matches!(t.status.as_str(), "open" | "claimed"));
         if !has_open_work {
             let mut extra = self.home.existing_deployment_replica_indices(base);
+            let excess = (1 + extra.len()).saturating_sub(min_rep);
             extra.sort_unstable_by(|a, b| b.cmp(a));
-            for idx in extra.into_iter().filter(|&i| i > min_rep) {
+            for idx in extra.into_iter().take(excess) {
                 let rep_id = format!("{base}-{idx}");
                 let busy = self.slot(&rep_id).is_some_and(|s| s.worker.lock().unwrap().running)
                     || self.store.with(|db| Ok(!db.pending(&rep_id)?.is_empty() || db.open_blocking(&rep_id)? > 0)).unwrap_or(false);
@@ -1177,14 +1249,25 @@ impl Daemon {
                     continue;
                 }
                 let removed = self.slots.lock().unwrap().remove(&rep_id);
-                if let Some(slot) = removed {
-                    let _ = self.stop(&slot).await;
-                }
                 if self.home.replica_parent_of(&rep_id).is_some() {
                     let _ = std::fs::remove_dir_all(self.home.bot_dir(&rep_id));
                 }
-                self.registering.lock().unwrap().remove(&rep_id);
-                eprintln!("botnessd: scaled in replica {rep_id} (workspace & history preserved)");
+                if async_scale {
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        if let Some(slot) = removed {
+                            let _ = me.stop(&slot).await;
+                        }
+                        me.registering.lock().unwrap().remove(&rep_id);
+                        eprintln!("botnessd: scaled in replica {rep_id} (workspace & history preserved)");
+                    });
+                } else {
+                    if let Some(slot) = removed {
+                        let _ = self.stop(&slot).await;
+                    }
+                    self.registering.lock().unwrap().remove(&rep_id);
+                    eprintln!("botnessd: scaled in replica {rep_id} (workspace & history preserved)");
+                }
             }
         }
         Ok(())
@@ -2269,16 +2352,136 @@ impl Daemon {
                 }
                 let toml = doc.to_string();
                 std::fs::write(&path, &toml)?;
-                if let Err(e) = self.reload_with_group(&base).await {
+                if let Err(e) = config::load_bot(&self.home, Some(&base)).map_err(anyhow::Error::msg) {
                     std::fs::write(&path, &old)?;
-                    let _ = self.reload(&base).await;
                     return Err(e.context("replica update rejected"));
                 }
-                self.reconcile_deployment(&base).await?;
+                self.reconcile_deployment_inner(&base, true).await?;
                 let snap = self.snapshot();
                 self.emit(snap.clone());
                 let _ = tx.send(snap);
                 let _ = tx.send(DaemonToTui::BotConfig { bot_id: base, toml });
+            }
+            TuiToDaemon::RemoveBotReplicas { bot_id, replica_ids, delete_data } => {
+                let base = self.home.deployment_of(&bot_id).map(|(b, _, _, _)| b).unwrap_or_else(|| bot_id.clone());
+                let Some((cur_rep, cur_max)) = self.home.deployment_spec(&base) else {
+                    anyhow::bail!("unknown bot `{base}`");
+                };
+                let prefix = format!("{base}-");
+                let mut targets: Vec<String> = Vec::new();
+                for raw in replica_ids {
+                    let rid = raw.trim().to_string();
+                    let is_child = rid != base
+                        && (self.home.replica_parent_of(&rid).is_some_and(|(b, _)| b == base)
+                            || rid.strip_prefix(&prefix).and_then(|s| s.parse::<usize>().ok()).is_some_and(|i| i >= 2));
+                    anyhow::ensure!(is_child, "`{rid}` is not a secondary replica of `{base}`");
+                    if !targets.contains(&rid) {
+                        targets.push(rid);
+                    }
+                }
+                anyhow::ensure!(!targets.is_empty(), "select at least one replica to remove");
+
+                let trash_root = if delete_data {
+                    let tr = self.home.root.join("trash").join(format!("{base}-replicas-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+                    std::fs::create_dir_all(&tr)?;
+                    Some(tr)
+                } else {
+                    None
+                };
+
+                let mut bg_jobs: Vec<(String, Option<Arc<Slot>>, Option<PathBuf>)> = Vec::with_capacity(targets.len());
+                for rid in &targets {
+                    self.registering.lock().unwrap().insert(rid.clone());
+                    let removed_slot = self.slots.lock().unwrap().remove(rid);
+                    if let Some(ref slot) = removed_slot {
+                        slot.cancel.lock().unwrap().cancel();
+                    }
+                    self.terms.close_for_bot(rid);
+                    self.ports.close_for_bot(rid);
+                    self.provider_probes.lock().unwrap().remove(rid);
+
+                    if let Some(ref tr) = trash_root {
+                        let sub = tr.join(format!("replica-{rid}"));
+                        std::fs::create_dir_all(&sub)?;
+                        let bdir = self.home.bot_dir(rid);
+                        if bdir.exists() {
+                            let _ = std::fs::rename(&bdir, sub.join("bot")).or_else(|_| std::fs::remove_dir_all(&bdir));
+                        }
+                        // マウント中でも親ディレクトリ rename が通れば即座に退避、EBUSY ならコンテナ削除直後に退避する
+                        let mut deferred_sub = None;
+                        for (src, name) in [(self.home.workspace(rid), "workspace"), (self.home.run_dir(rid), "run")] {
+                            if src.exists() && std::fs::rename(&src, sub.join(name)).is_err() {
+                                deferred_sub = Some(sub.clone());
+                            }
+                        }
+                        self.store.tx(|db| db.delete_bot(rid))?;
+                        bg_jobs.push((rid.clone(), removed_slot, deferred_sub));
+                    } else {
+                        let bdir = self.home.bot_dir(rid);
+                        if bdir.exists() {
+                            let _ = std::fs::remove_dir_all(&bdir);
+                        }
+                        let _ = self.engine.set_status(rid, BotStatus::Stopped);
+                        bg_jobs.push((rid.clone(), removed_slot, None));
+                    }
+                }
+
+                let remaining = (1 + self.home.existing_deployment_replica_indices(&base).len()).clamp(1, 32);
+                let new_max = if cur_max > cur_rep { cur_max.max(remaining) } else { remaining };
+                let path = self.home.bot_dir(&base).join("bot.toml");
+                let old = std::fs::read_to_string(&path)?;
+                let mut doc = old.parse::<toml_edit::DocumentMut>().context("parse bot.toml")?;
+                doc.remove("workers");
+                doc.remove("max_workers");
+                if remaining == 1 && new_max == 1 {
+                    doc.remove("replicas");
+                    doc.remove("max_replicas");
+                } else {
+                    doc["replicas"] = toml_edit::value(remaining as i64);
+                    if new_max > remaining {
+                        doc["max_replicas"] = toml_edit::value(new_max as i64);
+                    } else {
+                        doc.remove("max_replicas");
+                    }
+                }
+                let toml = doc.to_string();
+                std::fs::write(&path, &toml)?;
+
+                self.emit(DaemonToTui::TermSessions { terms: self.terms.summaries() });
+                let snap = self.snapshot();
+                self.emit(snap.clone());
+                let _ = tx.send(snap);
+                let _ = tx.send(DaemonToTui::BotConfig { bot_id: base, toml });
+
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let mut handles = Vec::with_capacity(bg_jobs.len());
+                    for (rid, slot_opt, deferred_sub) in bg_jobs {
+                        let me_i = me.clone();
+                        handles.push(tokio::spawn(async move {
+                            if let Some(slot) = slot_opt {
+                                let _ = slot.rt.lock().await.take();
+                            }
+                            let cname = me_i.home.container_name(&rid);
+                            if delete_data {
+                                let _ = runner::remove_container(&cname).await;
+                                if let Some(sub) = deferred_sub {
+                                    for (src, name) in [(me_i.home.workspace(&rid), "workspace"), (me_i.home.run_dir(&rid), "run")] {
+                                        if src.exists() {
+                                            let _ = std::fs::rename(&src, sub.join(name));
+                                        }
+                                    }
+                                }
+                            } else {
+                                let _ = runner::stop_container(&cname).await;
+                            }
+                            me_i.registering.lock().unwrap().remove(&rid);
+                        }));
+                    }
+                    for h in handles {
+                        let _ = h.await;
+                    }
+                });
             }
             TuiToDaemon::GetBotFiles { bot_id } => {
                 known(&bot_id)?;
