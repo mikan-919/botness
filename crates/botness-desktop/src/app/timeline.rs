@@ -162,9 +162,9 @@ impl BotnessApp {
                             div()
                                 .max_w(relative(0.8))
                                 .min_w_0()
-                                .px_4()
-                                .py_2p5()
-                                .rounded(px(16.))
+                                .px_3p5()
+                                .py_2()
+                                .rounded(px(14.))
                                 .bg(c(pal::SURFACE))
                                 .border_1()
                                 .border_color(c(pal::LINE))
@@ -183,9 +183,9 @@ impl BotnessApp {
                             div()
                                 .max_w(relative(0.8))
                                 .min_w_0()
-                                .px_4()
-                                .py_2p5()
-                                .rounded(px(16.))
+                                .px_3p5()
+                                .py_2()
+                                .rounded(px(14.))
                                 .bg(c(pal::SURFACE))
                                 .border_1()
                                 .border_color(c(pal::LINE))
@@ -1540,65 +1540,58 @@ impl BotnessApp {
             tf("Triggers ({n})", &[("n", &self.triggers.items.len())]).into()
         };
 
-        let tab_pill = |id: &'static str, label: SharedString, ix: u8| {
+        let tab_item = |id: &'static str, label: SharedString, ix: u8| {
             let on = tab == ix;
             div()
                 .id(id)
-                .h(px(28.))
-                .px_2p5()
-                .flex()
-                .items_center()
-                .rounded(px(6.))
+                .mr_4()
+                .pb_2p5()
+                .mb(px(-1.))
+                .border_b_2()
+                .border_color(if on { c(pal::TEXT) } else { gpui::transparent_black() })
                 .text_xs()
+                .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).font_weight(FontWeight::SEMIBOLD))
-                .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
+                .text_color(if on { c(pal::TEXT) } else { c(pal::MUTED) })
+                .hover(|s| s.text_color(c(pal::TEXT)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| this.switch_settings_tab(ix, window, cx)))
         };
 
         let tabs_row = h_flex()
-            .px_8()
-            .pb_3()
-            .items_center()
-            .gap_3()
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .p_0p5()
-                    .gap_0p5()
-                    .rounded(px(8.))
-                    .bg(c(pal::SIDEBAR))
-                    .border_1()
-                    .border_color(c(pal::LINE))
-                    .child(tab_pill("st-tab-toml", t("Config (bot.toml)").into(), 0))
-                    .child(tab_pill("st-tab-soul", t("SOUL.md (Role)").into(), 1))
-                    .child(tab_pill("st-tab-mem", t("MEMORY.md (Memory)").into(), 2))
-                    .child(tab_pill("st-tab-agents", t("AGENTS.md (Rules)").into(), 3))
-                    .child(tab_pill("st-tab-routines", routines_label, 4))
-                    .child(tab_pill("st-tab-skills", skills_label, 5))
-                    .child(tab_pill("st-tab-triggers", triggers_label, 6)),
-            )
+            .mx_8()
+            .mb_4()
+            .border_b_1()
+            .border_color(c(pal::LINE))
+            .items_end()
+            .child(tab_item("st-tab-toml", "bot.toml".into(), 0))
+            .child(tab_item("st-tab-soul", "SOUL.md".into(), 1))
+            .child(tab_item("st-tab-mem", "MEMORY.md".into(), 2))
+            .child(tab_item("st-tab-agents", "AGENTS.md".into(), 3))
+            .child(tab_item("st-tab-routines", routines_label, 4))
+            .child(tab_item("st-tab-skills", skills_label, 5))
+            .child(tab_item("st-tab-triggers", triggers_label, 6))
             .child(div().flex_1())
             .when(tab > 0 && tab < 4, |d| {
                 let preview = self.bot_file_preview;
                 d.child(
                     h_flex()
-                        .p_0p5()
-                        .gap_0p5()
+                        .mb_1p5()
+                        .p(px(2.))
+                        .gap(px(2.))
                         .rounded(px(7.))
-                        .bg(c(pal::SIDEBAR))
+                        .bg(c(pal::BG))
                         .border_1()
                         .border_color(c(pal::LINE))
                         .child(
                             div()
                                 .id("bf-mode-preview")
-                                .px_2p5()
-                                .py_1()
+                                .px_2()
+                                .py_0p5()
                                 .rounded(px(5.))
                                 .text_xs()
                                 .cursor_pointer()
-                                .when(preview, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .when(preview, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).font_weight(FontWeight::MEDIUM))
                                 .when(!preview, |el| el.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
                                 .child(t("Preview"))
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1609,12 +1602,12 @@ impl BotnessApp {
                         .child(
                             div()
                                 .id("bf-mode-edit")
-                                .px_2p5()
-                                .py_1()
+                                .px_2()
+                                .py_0p5()
                                 .rounded(px(5.))
                                 .text_xs()
                                 .cursor_pointer()
-                                .when(!preview, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
+                                .when(!preview, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).font_weight(FontWeight::MEDIUM))
                                 .when(preview, |el| el.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
                                 .child(t("Edit"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1772,32 +1765,7 @@ impl BotnessApp {
 
         v_flex()
             .size_full()
-            .child(
-                h_flex()
-                    .px_8()
-                    .pt(px(SIDE_TOP))
-                    .pb_3()
-                    .gap_4()
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .line_height(rems(1.9))
-                                    .child(tf("{name} settings", &[("name", &self.model.name_of(bot))])),
-                            )
-                            .child(div().text_sm().text_color(c(pal::MUTED)).child(subtitle)),
-                    )
-                    .child(button("close-settings", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                        this.settings = None;
-                        this.saving = false;
-                        cx.notify();
-                    }))),
-            )
+            .child(self.overlay_header(tf("{name} settings", &[("name", &self.model.name_of(bot))]), Some(subtitle), cx))
             .child(tabs_row)
             .child(div().flex_1().min_h_0().px_8().pb_4().child(body))
             .child(footer)
@@ -1848,32 +1816,16 @@ impl BotnessApp {
                         button("comment-save", t("Save comment"), Kind::Quiet).on_click(cx.listener(|this, _, window, cx| this.submit_action(window, cx))),
                     ))
                 })
-        });
+                .into_any_element()
+        })
+        .collect::<Vec<_>>();
+        let rev_sub = match r.comments.len() {
+            0 => t("Click a line to leave a comment.").to_string(),
+            n => tf("{n} comment(s)", &[("n", &n)]),
+        };
         v_flex()
             .size_full()
-            .child(
-                h_flex()
-                    .px_8()
-                    .pt(px(SIDE_TOP))
-                    .pb_4()
-                    .gap_4()
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(div().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(r.title.clone()))
-                            .child(div().text_sm().text_color(c(pal::MUTED)).child(match r.comments.len() {
-                                0 => t("Click a line to leave a comment.").to_string(),
-                                n => tf("{n} comment(s)", &[("n", &n)]),
-                            })),
-                    )
-                    .child(button("close-review", t("Back to conversation"), Kind::Quiet).on_click(cx.listener(|this, _, _, cx| {
-                        this.review = None;
-                        this.action = None;
-                        cx.notify();
-                    }))),
-            )
+            .child(self.overlay_header(r.title.clone(), Some(rev_sub), cx))
             .child(
                 div().flex_1().min_h_0().child(
                     v_flex()

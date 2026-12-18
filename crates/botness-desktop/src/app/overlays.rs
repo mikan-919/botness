@@ -97,12 +97,12 @@ impl BotnessApp {
         });
         let n = entries.len();
         deferred(
-            div().absolute().size_full().top_0().left_0().flex().justify_center().items_start().pt(px(96.)).bg(gpui::black().opacity(0.35)).child(
+            div().absolute().size_full().top_0().left_0().flex().justify_center().items_start().pt(px(88.)).bg(gpui::black().opacity(0.48)).child(
                 v_flex()
                     .id("palette")
                     .occlude()
                     .w(px(580.))
-                    .rounded(px(16.))
+                    .rounded(px(14.))
                     .bg(c(pal::SIDEBAR))
                     .border_1()
                     .border_color(gpui::white().opacity(0.10))

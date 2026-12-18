@@ -1120,6 +1120,13 @@ const JA: &[(&str, &str)] = &[
     ("Delivered", "配信済"),
     ("Bad signature", "署名不一致"),
     ("Filtered", "フィルタ除外"),
+    // UI 整理（General タブ・空会話クイックスタート）
+    ("General", "一般"),
+    ("Interface & notifications", "表示・通知設定"),
+    ("Replica #{n} of @{base}", "@{base} の並列レプリカ #{n}"),
+    ("mention file / skill", "ファイル・スキル引用"),
+    ("commands", "コマンド"),
+    ("palette", "パレット"),
 ];
 
 #[cfg(test)]

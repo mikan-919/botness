@@ -3417,7 +3417,7 @@ impl Render for BotnessApp {
                 .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_inbox(window, cx)))
                 .into_any_element(),
             _ if self.usage_page => {
-                h_flex().size_full().justify_center().child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_usage())).into_any_element()
+                h_flex().size_full().justify_center().child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_usage(cx))).into_any_element()
             }
             _ if self.tasks_page => h_flex()
                 .size_full()
@@ -3429,7 +3429,7 @@ impl Render for BotnessApp {
                 h_flex()
                     .size_full()
                     .justify_center()
-                    .child(div().h_full().w_full().max_w(px(COLUMN + 120.)).min_w_0().child(self.render_settings(&bot, window, cx)))
+                    .child(div().h_full().w_full().max_w(px(COLUMN)).min_w_0().child(self.render_settings(&bot, window, cx)))
                     .into_any_element()
             }
             None => {
@@ -3606,6 +3606,25 @@ impl Render for BotnessApp {
                     }
                 },
             ))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.palette_open || this.repo_modal.open || this.new_bot_modal.open || this.remove_replicas_modal.open {
+                    return;
+                }
+                if this.app_settings
+                    || this.inbox
+                    || this.usage_page
+                    || this.activity_page
+                    || this.tasks_page
+                    || this.settings.is_some()
+                    || this.review.is_some()
+                {
+                    this.clear_overlay_pages();
+                    this.saving = false;
+                    this.action = None;
+                    this.focus_pane_target_safe(window, cx);
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::keys::FindInConversation, window, cx| this.open_find(window, cx)))
             .on_action(cx.listener(|this, _: &crate::keys::OpenEvents, _, cx| this.open_activity(cx)))
             .on_action(cx.listener(|this, _: &crate::keys::OpenInbox, _, cx| this.open_inbox(cx)))

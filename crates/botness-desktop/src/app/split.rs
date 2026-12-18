@@ -1554,16 +1554,19 @@ impl BotnessApp {
             (act, foot)
         };
 
+        let prompt_focused = pane_prompt.read(cx).focus_handle(cx).is_focused(window);
         let border_col = if decision.is_some() {
             c(pal::AMBER)
+        } else if prompt_focused {
+            c(pal::FAINT).opacity(0.65)
         } else if !multi || is_active {
             c(pal::LINE)
         } else {
-            c(pal::LINE).opacity(0.65)
+            c(pal::LINE).opacity(0.6)
         };
         let composer = v_flex()
-            .rounded(px(18.))
-            .bg(c(pal::SURFACE).opacity(if !multi || is_active { 0.92 } else { 0.65 }))
+            .rounded(px(14.))
+            .bg(c(pal::SURFACE).opacity(if !multi || is_active { 0.96 } else { 0.68 }))
             .border_1()
             .border_color(border_col)
             .shadow_md()
@@ -1615,7 +1618,9 @@ impl BotnessApp {
             h_flex().absolute().left_0().right_0().bottom(px(16.)).justify_center().child(btn).into_any_element()
         });
 
-        let timeline_list = if is_active {
+        let timeline_list = if pane_rows_len == 0 && !is_running {
+            self.render_empty_conversation(pane_id, &bot_id_str, cx)
+        } else if is_active {
             list(pane_list, cx.processor(Self::render_row)).size_full().pb_4().into_any_element()
         } else {
             list(pane_list, cx.processor(move |this, ix, window, cx| this.render_extra_pane_row(pane_id, ix, window, cx))).size_full().pb_4().into_any_element()
@@ -1989,14 +1994,16 @@ impl BotnessApp {
                     .items_center()
                     .min_w_0()
                     .when(multi && !is_active, |d| d.opacity(0.66))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(c(pal::FAINT))
-                            .opacity(if multi { 0.55 } else { 0.35 })
-                            .group_hover(hdr_group.clone(), |s| s.opacity(1.).text_color(c(pal::MUTED)))
-                            .child(Icon::from(Ico::GripVertical).size_3p5()),
-                    )
+                    .when(multi, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(c(pal::FAINT))
+                                .opacity(0.55)
+                                .group_hover(hdr_group.clone(), |s| s.opacity(1.).text_color(c(pal::MUTED)))
+                                .child(Icon::from(Ico::GripVertical).size_3p5()),
+                        )
+                    })
                     .child(tool_icon.size_3p5().text_color(c(pal::MUTED)))
                     .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 18.))
                     .child(div().text_xs().text_color(c(pal::MUTED)).truncate().child(b.name.clone()))
@@ -2017,55 +2024,90 @@ impl BotnessApp {
                     tool: None,
                 };
                 let hdr_mono = cx.theme().mono_font_family.clone();
-                let harness_tag = if b.harness.is_empty() { "builtin".to_string() } else { b.harness.clone() };
+                let external_harness = b.harness.starts_with("acp:").then(|| b.harness.clone());
+                let replica_tag = (!b.group.is_empty() && b.replica_index > 1).then(|| format!("#{}", b.replica_index));
                 let primary_branch = self.bot_ws(&b.bot_id).and_then(|w| w.repos.first().map(|r| (r.branch.clone(), r.host_repo.is_some())));
+                let id_hdr_repo = b.bot_id.clone();
                 let row = h_flex()
                     .gap_2()
                     .items_center()
                     .min_w_0()
                     .when(multi && !is_active, |d| d.opacity(0.66))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(c(pal::FAINT))
-                            .opacity(if multi { 0.55 } else { 0.35 })
-                            .group_hover(hdr_group.clone(), |s| s.opacity(1.).text_color(c(pal::MUTED)))
-                            .child(Icon::from(Ico::GripVertical).size_3p5()),
-                    )
+                    .when(multi, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(c(pal::FAINT))
+                                .opacity(0.55)
+                                .group_hover(hdr_group.clone(), |s| s.opacity(1.).text_color(c(pal::MUTED)))
+                                .child(Icon::from(Ico::GripVertical).size_3p5()),
+                        )
+                    })
                     .child(avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 22.))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).truncate().child(b.name.clone()))
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(4.))
-                            .bg(c(pal::BG))
-                            .border_1()
-                            .border_color(c(pal::LINE))
-                            .font_family(hdr_mono.clone())
-                            .text_xs()
-                            .text_color(c(pal::FAINT))
-                            .child(harness_tag),
-                    )
+                    .when_some(replica_tag, |d, rep| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(c(pal::BG))
+                                .border_1()
+                                .border_color(c(pal::LINE))
+                                .font_family(hdr_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(c(pal::MUTED))
+                                .child(rep),
+                        )
+                    })
+                    .when_some(external_harness, |d, h_tag| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(c(pal::BG))
+                                .border_1()
+                                .border_color(c(pal::LINE))
+                                .font_family(hdr_mono.clone())
+                                .text_size(px(11.))
+                                .text_color(c(pal::FAINT))
+                                .child(h_tag),
+                        )
+                    })
                     .when_some(primary_branch, |d, (br, linked)| {
                         d.child(
                             h_flex()
+                                .id(("hdr-branch-pill", pane_id))
+                                .occlude()
                                 .flex_none()
                                 .px_1p5()
                                 .py_0p5()
                                 .gap_1()
                                 .items_center()
-                                .rounded(px(4.))
+                                .rounded(px(5.))
                                 .bg(c(pal::BG))
                                 .border_1()
                                 .border_color(c(pal::LINE))
                                 .font_family(hdr_mono)
-                                .text_xs()
+                                .text_size(px(11.))
                                 .text_color(c(pal::MUTED))
+                                .cursor_pointer()
+                                .hover(|s| s.border_color(c(pal::FAINT)).text_color(c(pal::TEXT)))
                                 .child(Icon::from(Ico::GitBranch).size_3().text_color(c(pal::FAINT)))
                                 .child(br)
-                                .when(linked, |el| el.child(div().text_color(c(pal::GREEN)).child("⇄"))),
+                                .when(linked, |el| el.child(Icon::from(Ico::Refresh).size(px(10.)).text_color(c(pal::GREEN))))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Connect repository")).build(window, cx))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.activate_pane(pane_id, false, window, cx);
+                                    if this.model.selected.as_deref() != Some(id_hdr_repo.as_str()) {
+                                        this.select_bot(id_hdr_repo.clone(), window, cx);
+                                    }
+                                    this.open_repo_modal(false, None, window, cx);
+                                })),
                         )
                     })
                     .when(!matches!(b.status, BotStatus::Idle), |d| {
@@ -2428,18 +2470,6 @@ impl BotnessApp {
                         })),
                 );
 
-                let id_repo = b.bot_id.clone();
-                dock =
-                    dock.child(tool(("tb-repo", pane_id), Icon::new(Ico::FolderOpen), t("Connect repository"), false).size(px(25.)).rounded(px(6.)).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.activate_pane(pane_id, false, window, cx);
-                            if this.model.selected.as_deref() != Some(id_repo.as_str()) {
-                                this.select_bot(id_repo.clone(), window, cx);
-                            }
-                            this.open_repo_modal(false, None, window, cx);
-                        }),
-                    ));
-
                 actions = actions.child(dock);
 
                 if multi && self.active_race_bots.len() >= 2 && self.active_race_bots.contains(&b.bot_id) && !self.tool_panes.contains_key(&pane_id) {
@@ -2493,21 +2523,37 @@ impl BotnessApp {
                     _ => {}
                 }
 
-                let id_soul = b.bot_id.clone();
-                actions = actions.child(tool(("tb-soul", pane_id), Icon::from(Ico::Brain), t("SOUL & Memory"), false).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.activate_pane(pane_id, false, window, cx);
-                        this.open_settings_tab(id_soul.clone(), 1, window, cx);
-                    },
-                )));
-
                 let id_set = b.bot_id.clone();
-                actions = actions.child(tool(("tb-settings", pane_id), Icon::new(IconName::Settings), t("Edit settings"), false).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.activate_pane(pane_id, false, window, cx);
-                        this.open_settings(id_set.clone(), window, cx);
-                    },
-                )));
+                let id_set_menu = b.bot_id.clone();
+                let weak_studio = cx.entity().downgrade();
+                actions = actions.child(
+                    tool(("tb-settings", pane_id), Icon::new(IconName::Settings2), t("Edit settings"), false)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_pane(pane_id, false, window, cx);
+                            this.open_settings(id_set.clone(), window, cx);
+                        }))
+                        .context_menu(move |mut menu, _, _| {
+                            for (tab_ix, lbl, icon) in [
+                                (0u8, "bot.toml", Icon::new(IconName::Settings2)),
+                                (1u8, "SOUL.md", Icon::from(Ico::Brain)),
+                                (2u8, "MEMORY.md", Icon::from(Ico::FileText)),
+                                (3u8, "AGENTS.md", Icon::from(Ico::Code)),
+                                (4u8, t("Routines"), Icon::from(Ico::Refresh)),
+                                (5u8, t("Skills"), Icon::new(IconName::BookOpen)),
+                                (6u8, t("Triggers"), Icon::new(IconName::Globe)),
+                            ] {
+                                let w = weak_studio.clone();
+                                let bid = id_set_menu.clone();
+                                menu = menu.item(PopupMenuItem::new(lbl).icon(icon).on_click(move |_, window, cx| {
+                                    let _ = w.update(cx, |this, cx| {
+                                        this.activate_pane(pane_id, false, window, cx);
+                                        this.open_settings_tab(bid.clone(), tab_ix, window, cx);
+                                    });
+                                }));
+                            }
+                            menu
+                        }),
+                );
 
                 if !multi {
                     actions = actions.child(
@@ -2615,6 +2661,129 @@ impl BotnessApp {
                     .border_color(c(pal::LINE))
                     .child(div().px_3().py_1p5().text_xs().text_color(c(pal::FAINT)).child(t("Pick a bot for this pane")))
                     .children(rows),
+            )
+            .into_any_element()
+    }
+
+    /// まだ会話が始まっていない Bot ペイン中央に出す静かなウェルカム＆クイックスタートカード
+    fn render_empty_conversation(&self, pane_id: PaneId, bot_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let Some(b) = self.model.bots.iter().find(|x| x.bot_id == bot_id).cloned() else {
+            return div().size_full().into_any_element();
+        };
+        let ws = self.bot_ws(bot_id);
+        let branch = ws.and_then(|w| w.repos.first().map(|r| r.branch.clone()));
+        let accent = bot_color(&b.bot_id, b.color.as_deref());
+        let is_secondary = !b.group.is_empty() && b.bot_id != b.group;
+
+        let chip = |id: (&'static str, u64), icon: Icon, label: String| {
+            h_flex()
+                .id(id)
+                .h(px(28.))
+                .px_2p5()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(7.))
+                .bg(c(pal::SIDEBAR))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .text_xs()
+                .text_color(c(pal::MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT).opacity(0.6)).text_color(c(pal::TEXT)))
+                .child(icon.size_3p5().text_color(c(pal::FAINT)))
+                .child(label)
+        };
+
+        let (b_repo, b_files, b_studio) = (b.bot_id.clone(), b.bot_id.clone(), b.bot_id.clone());
+        let repo_lbl = branch.unwrap_or_else(|| t("Connect repository").to_string());
+        let chips = h_flex()
+            .flex_wrap()
+            .justify_center()
+            .gap_2()
+            .child(chip(("empty-repo", pane_id), Icon::from(Ico::GitBranch), repo_lbl).on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_pane(pane_id, false, window, cx);
+                if this.model.selected.as_deref() != Some(b_repo.as_str()) {
+                    this.select_bot(b_repo.clone(), window, cx);
+                }
+                this.open_repo_modal(false, None, window, cx);
+            })))
+            .child(chip(("empty-files", pane_id), Icon::from(Ico::FileText), t("Files").to_string()).on_click(cx.listener(move |this, _, window, cx| {
+                this.open_or_focus_tool_pane(Some(pane_id), b_files.clone(), AdeToolSpec::Files { path: None }, SplitAxis::Horizontal, window, cx);
+            })))
+            .child(chip(("empty-term", pane_id), Icon::new(IconName::SquareTerminal), t("Terminal").to_string()).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.activate_pane(pane_id, false, window, cx);
+                    this.toggle_term(window, cx);
+                },
+            )))
+            .child(chip(("empty-soul", pane_id), Icon::from(Ico::Brain), "SOUL.md".to_string()).on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_pane(pane_id, false, window, cx);
+                this.open_settings_tab(b_studio.clone(), 1, window, cx);
+            })));
+
+        let kbd = |s: &'static str| {
+            div()
+                .px_1p5()
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(c(pal::SIDEBAR))
+                .border_1()
+                .border_color(c(pal::LINE))
+                .font_family(mono.clone())
+                .text_size(px(10.5))
+                .text_color(c(pal::MUTED))
+                .child(s)
+        };
+
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .pb_4()
+            .child(
+                v_flex()
+                    .max_w(px(460.))
+                    .items_center()
+                    .gap_3p5()
+                    .child(avatar(accent, b.icon.as_deref(), &b.name, 40.))
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::TEXT)).child(b.name.clone()))
+                            .child(div().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(b.model_label()))
+                            .when(is_secondary, |d| {
+                                d.child(
+                                    div()
+                                        .mt_0p5()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_full()
+                                        .bg(c(pal::SIDEBAR))
+                                        .border_1()
+                                        .border_color(c(pal::LINE))
+                                        .text_size(px(11.))
+                                        .text_color(c(pal::MUTED))
+                                        .child(tf("Replica #{n} of @{base}", &[("n", &b.replica_index.max(2)), ("base", &b.group)])),
+                                )
+                            }),
+                    )
+                    .child(chips)
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .gap_3()
+                            .flex_wrap()
+                            .justify_center()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(c(pal::FAINT))
+                            .child(h_flex().gap_1().items_center().child(kbd("@")).child(t("mention file / skill")))
+                            .child(h_flex().gap_1().items_center().child(kbd("/")).child(t("commands")))
+                            .child(h_flex().gap_1().items_center().child(kbd("Ctrl+K")).child(t("palette"))),
+                    ),
             )
             .into_any_element()
     }

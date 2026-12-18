@@ -210,9 +210,9 @@ impl BotnessApp {
         let mono = cx.theme().mono_font_family.clone();
         let selected_item = self.routines.selected.as_ref().and_then(|sel| self.routines.items.iter().find(|r| &r.name == sel));
 
-        // 左列: ルーチン一覧 + 新規作成ボタン
+        // 左列: ルーチン一覧 + 新規作成ボタン（MCP / Skills / Triggers と同じ 248px 幅）
         let left_col = v_flex()
-            .w(px(264.))
+            .w(px(248.))
             .flex_none()
             .h_full()
             .min_h_0()
@@ -312,13 +312,14 @@ impl BotnessApp {
                                         d.child(
                                             div()
                                                 .id(("rt-run", ix))
-                                                .px_1p5()
-                                                .py_0p5()
+                                                .size(px(22.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .rounded(px(5.))
-                                                .text_xs()
                                                 .text_color(c(pal::MUTED))
                                                 .hover(|s| s.bg(c(pal::BG)).text_color(c(pal::TEXT)))
-                                                .child("▶")
+                                                .child(Icon::from(Ico::Play).size_3())
                                                 .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Run now")).build(window, cx))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();

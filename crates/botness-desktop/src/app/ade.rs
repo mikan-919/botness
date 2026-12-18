@@ -854,21 +854,24 @@ impl BotnessApp {
 
         if !recent_commits.is_empty() {
             let commit_lbl = match &scope {
-                DiffScope::Commit(sha) => format!("{} ▾", &sha[..sha.len().min(7)]),
-                _ => format!("{} ▾", t("Commits")),
+                DiffScope::Commit(sha) => sha[..sha.len().min(7)].to_string(),
+                _ => t("Commits").to_string(),
             };
             let is_commit = matches!(scope, DiffScope::Commit(_));
             scope_bar = scope_bar.child(
-                div()
+                h_flex()
                     .id(("ds-commits", pane_id))
                     .px_2()
                     .py_0p5()
+                    .gap_1()
+                    .items_center()
                     .rounded(px(5.))
                     .text_xs()
                     .cursor_pointer()
                     .when(is_commit || commits_open, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
                     .when(!is_commit && !commits_open, |el| el.text_color(c(pal::FAINT)).hover(|s| s.text_color(c(pal::TEXT))))
                     .child(commit_lbl)
+                    .child(Icon::new(IconName::ChevronDown).size_3())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ToolPane::Diff(t)) = this.tool_panes.get_mut(&pane_id) {
                             t.commits_open = !t.commits_open;
@@ -883,21 +886,24 @@ impl BotnessApp {
             let is_turn = matches!(scope, DiffScope::Checkpoint(_));
             let turn_lbl = match &scope {
                 DiffScope::Checkpoint(cid) => {
-                    checkpoints.iter().find(|c| &c.checkpoint_id == cid).map(|c| format!("#{} ▾", c.turn)).unwrap_or_else(|| format!("{} ▾", t("Turns")))
+                    checkpoints.iter().find(|c| &c.checkpoint_id == cid).map(|c| format!("#{}", c.turn)).unwrap_or_else(|| t("Turns").to_string())
                 }
-                _ => format!("{} ▾", t("Turns")),
+                _ => t("Turns").to_string(),
             };
             scope_bar = scope_bar.child(
-                div()
+                h_flex()
                     .id(("ds-turns", pane_id))
                     .px_2()
                     .py_0p5()
+                    .gap_1()
+                    .items_center()
                     .rounded(px(5.))
                     .text_xs()
                     .cursor_pointer()
                     .when(is_turn || turns_open, |el| el.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
                     .when(!is_turn && !turns_open, |el| el.text_color(c(pal::FAINT)).hover(|s| s.text_color(c(pal::TEXT))))
                     .child(turn_lbl)
+                    .child(Icon::new(IconName::ChevronDown).size_3())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(ToolPane::Diff(t)) = this.tool_panes.get_mut(&pane_id) {
                             t.turns_open = !t.turns_open;
@@ -1559,10 +1565,12 @@ impl BotnessApp {
                                             .child(
                                                 div()
                                                     .id(("diff-c-rm", (pane_id as usize) * 1024 + ci))
+                                                    .p_0p5()
+                                                    .rounded(px(4.))
                                                     .cursor_pointer()
                                                     .text_color(c(pal::FAINT))
-                                                    .hover(|s| s.text_color(c(pal::ROSE)))
-                                                    .child("×")
+                                                    .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::ROSE)))
+                                                    .child(Icon::new(IconName::Close).size_3())
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if ci < this.diff_draft_comments.len() {
                                                             this.diff_draft_comments.remove(ci);
@@ -2549,10 +2557,10 @@ impl BotnessApp {
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(gpui::black().opacity(0.55))
+                .bg(gpui::black().opacity(0.48))
                 .flex()
                 .justify_center()
-                .pt(px(64.))
+                .pt(px(68.))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_new_bot_modal(window, cx)))
                 .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_new_bot_modal(window, cx)))
                 .child(
@@ -2561,10 +2569,10 @@ impl BotnessApp {
                         .occlude()
                         .w(px(610.))
                         .h_auto()
-                        .rounded(px(13.))
+                        .rounded(px(14.))
                         .bg(c(pal::SIDEBAR))
                         .border_1()
-                        .border_color(c(pal::LINE))
+                        .border_color(gpui::white().opacity(0.10))
                         .shadow_lg()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -2640,13 +2648,15 @@ impl BotnessApp {
                                                         .child(
                                                             div()
                                                                 .id("nb-rep-dec")
-                                                                .px_1p5()
+                                                                .size(px(20.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
                                                                 .rounded(px(4.))
                                                                 .cursor_pointer()
-                                                                .text_xs()
                                                                 .text_color(c(pal::MUTED))
                                                                 .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                                                .child("−")
+                                                                .child(Icon::new(IconName::Minus).size_3())
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.new_bot_modal.replicas = this.new_bot_modal.replicas.saturating_sub(1).max(1);
                                                                     if this.new_bot_modal.max_replicas < this.new_bot_modal.replicas {
@@ -2659,13 +2669,15 @@ impl BotnessApp {
                                                         .child(
                                                             div()
                                                                 .id("nb-rep-inc")
-                                                                .px_1p5()
+                                                                .size(px(20.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
                                                                 .rounded(px(4.))
                                                                 .cursor_pointer()
-                                                                .text_xs()
                                                                 .text_color(c(pal::MUTED))
                                                                 .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                                                .child("+")
+                                                                .child(Icon::new(IconName::Plus).size_3())
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.new_bot_modal.replicas = (this.new_bot_modal.replicas + 1).min(16);
                                                                     if this.new_bot_modal.max_replicas < this.new_bot_modal.replicas {
@@ -2693,13 +2705,15 @@ impl BotnessApp {
                                                         .child(
                                                             div()
                                                                 .id("nb-maxrep-dec")
-                                                                .px_1p5()
+                                                                .size(px(20.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
                                                                 .rounded(px(4.))
                                                                 .cursor_pointer()
-                                                                .text_xs()
                                                                 .text_color(c(pal::MUTED))
                                                                 .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                                                .child("−")
+                                                                .child(Icon::new(IconName::Minus).size_3())
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.new_bot_modal.max_replicas =
                                                                         this.new_bot_modal.max_replicas.saturating_sub(1).max(this.new_bot_modal.replicas);
@@ -2712,13 +2726,15 @@ impl BotnessApp {
                                                         .child(
                                                             div()
                                                                 .id("nb-maxrep-inc")
-                                                                .px_1p5()
+                                                                .size(px(20.))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
                                                                 .rounded(px(4.))
                                                                 .cursor_pointer()
-                                                                .text_xs()
                                                                 .text_color(c(pal::MUTED))
                                                                 .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                                                .child("+")
+                                                                .child(Icon::new(IconName::Plus).size_3())
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.new_bot_modal.max_replicas = (this.new_bot_modal.max_replicas + 1).min(32);
                                                                     cx.notify();
@@ -3096,10 +3112,10 @@ impl BotnessApp {
                         .occlude()
                         .w(px(540.))
                         .h_auto()
-                        .rounded(px(13.))
+                        .rounded(px(14.))
                         .bg(c(pal::SIDEBAR))
                         .border_1()
-                        .border_color(c(pal::LINE))
+                        .border_color(gpui::white().opacity(0.10))
                         .shadow_lg()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
@@ -3274,7 +3290,7 @@ impl BotnessApp {
         .into_any_element()
     }
 
-    fn focus_pane_target_safe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_pane_target_safe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tool_panes.contains_key(&self.active_pane) {
             self.prompt.update(cx, |s, cx| s.focus(window, cx));
         } else {
@@ -3524,7 +3540,7 @@ impl BotnessApp {
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(gpui::black().opacity(0.52))
+                .bg(gpui::black().opacity(0.48))
                 .flex()
                 .justify_center()
                 .pt(px(68.))
@@ -3537,10 +3553,10 @@ impl BotnessApp {
                         .w(px(580.))
                         .h_auto()
                         .max_h(px(560.))
-                        .rounded(px(12.))
+                        .rounded(px(14.))
                         .bg(c(pal::SIDEBAR))
                         .border_1()
-                        .border_color(c(pal::LINE))
+                        .border_color(gpui::white().opacity(0.10))
                         .shadow_lg()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(

@@ -375,15 +375,16 @@ impl BotnessApp {
                                 .child(
                                     div()
                                         .id(("trig-test-run", ix))
-                                        .px_1p5()
-                                        .py_0p5()
+                                        .size(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .rounded(px(4.))
                                         .bg(c(pal::BG))
-                                        .text_size(px(10.))
                                         .cursor_pointer()
                                         .text_color(c(pal::MUTED))
                                         .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                                        .child("▶")
+                                        .child(Icon::from(Ico::Play).size(px(10.)))
                                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Send test event")).build(window, cx))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();

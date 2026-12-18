@@ -23,9 +23,57 @@ impl BotnessApp {
         }
         v_flex()
             .size_full()
-            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Shared tasks")))
+            .child(self.overlay_header(t("Shared tasks"), None, cx))
             .child(div().id("tasks-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
             .into_any_element()
+    }
+
+    /// オーバーレイ画面（設定・受信箱・イベント・タスク・使用量）の共通ヘッダ。
+    /// Windows のカスタムタイトルバー領域（SIDE_TOP）を避けつつ、右端に会話へ戻る導線を揃える
+    pub(super) fn overlay_header(&self, title: impl Into<SharedString>, subtitle: Option<String>, cx: &Context<Self>) -> Div {
+        let top_pad = if OWN_TITLEBAR { SIDE_TOP } else { 28. };
+        h_flex()
+            .flex_none()
+            .px_8()
+            .pt(px(top_pad))
+            .pb_3()
+            .gap_4()
+            .items_center()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.55)).text_color(c(pal::TEXT)).child(title.into()))
+                    .when_some(subtitle, |d, sub| d.child(div().text_xs().text_color(c(pal::MUTED)).truncate().child(sub))),
+            )
+            .child(
+                h_flex()
+                    .id("overlay-back-btn")
+                    .occlude()
+                    .h(px(28.))
+                    .px_2p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(7.))
+                    .bg(c(pal::SURFACE).opacity(0.45))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(pal::MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT).opacity(0.55)).text_color(c(pal::TEXT)))
+                    .child(Icon::new(IconName::ChevronLeft).size_3p5())
+                    .child(t("Back to conversation"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_overlay_pages();
+                        this.saving = false;
+                        this.action = None;
+                        this.focus_pane_target_safe(window, cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     /// 共有タスクの状態の印と語。進行中は回る印、あなたの承認を待つ段は挙手（琥珀）、失敗は ×、終わったものはチェック、
@@ -304,7 +352,7 @@ impl BotnessApp {
                             .text_xs()
                             .text_color(if shown_rep < 32 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
                             .when(shown_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                            .child("+")
+                            .child(Icon::new(IconName::Plus).size(px(11.)))
                             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Scale up (+1 replica)")).build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -454,7 +502,8 @@ impl BotnessApp {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_sm()
+                        .when(nested, |d| d.font_family(mono.clone()).text_xs())
+                        .when(!nested, |d| d.text_sm())
                         .text_color(name_color)
                         .font_weight(if is_sel || unread || b.status == BotStatus::Running { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                         .child(label),
@@ -511,7 +560,7 @@ impl BotnessApp {
                                 )
                                 .child(div().font_family(mono.clone()).text_size(px(10.)).child(format!("×{target_rep}")))
                             })
-                            .when(!scaling, |el| el.child("+"))
+                            .when(!scaling, |el| el.child(Icon::new(IconName::Plus).size(px(11.))))
                             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Scale up (+1 replica)")).build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -552,9 +601,10 @@ impl BotnessApp {
             v_flex()
                 .id(("bot", ix))
                 .group("bot-row")
+                .relative()
                 .mx_2()
                 .mb(px(SIDE_ROW_GAP))
-                .pl(px(if nested { ROW_PAD + 18. } else { ROW_PAD + 2. }))
+                .pl(px(if nested { ROW_PAD + 20. } else { ROW_PAD + 2. }))
                 .pr(px(ROW_PAD))
                 .h(px(if nested { BOT_NESTED_H } else { BOT_CARD_H }))
                 .justify_center()
@@ -562,6 +612,10 @@ impl BotnessApp {
                 .rounded(px(9.))
                 .cursor_pointer()
                 .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
+                .when(nested, |d| {
+                    d.child(div().absolute().left(px(ROW_PAD + 7.)).top(px(-2.)).bottom(px(-2.)).w(px(1.)).bg(c(pal::LINE)))
+                        .child(div().absolute().left(px(ROW_PAD + 7.)).top(px(BOT_NESTED_H * 0.5)).w(px(7.)).h(px(1.)).bg(c(pal::LINE)))
+                })
                 .child(top_line)
                 .child(sub_line)
                 .on_drag(bot_drag, |drag, _, _, cx| {
@@ -639,11 +693,14 @@ impl BotnessApp {
                 .items_center()
                 .justify_center()
                 .rounded(px(6.))
+                .border_1()
                 .text_xs()
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                .when(!on && amber && count > 0, |d| d.bg(c(pal::AMBER_BG)).text_color(c(pal::AMBER)))
-                .when(!on && !(amber && count > 0), |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+                .when(on, |d| d.bg(c(pal::SURFACE)).border_color(c(pal::LINE)).text_color(c(pal::TEXT)))
+                .when(!on && amber && count > 0, |d| d.bg(c(pal::AMBER_BG)).border_color(c(pal::AMBER).opacity(0.35)).text_color(c(pal::AMBER)))
+                .when(!on && !(amber && count > 0), |d| {
+                    d.border_color(gpui::transparent_black()).text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
+                })
                 .child(icon.size_3p5())
                 .when(count > 0, |d| d.child(div().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).child(count.to_string())))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
@@ -798,7 +855,18 @@ impl BotnessApp {
                     .pr_2p5()
                     .gap_1p5()
                     .items_center()
-                    .child(div().flex_none().text_base().font_weight(FontWeight::SEMIBOLD).child("botness"))
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().size(px(7.)).rounded_full().bg(match self.model.conn {
+                                Conn::Connected => c(pal::GREEN),
+                                Conn::Connecting => c(pal::AMBER),
+                                Conn::Disconnected(_) => c(pal::ROSE),
+                            }))
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("botness")),
+                    )
                     .child(
                         div()
                             .id("env-label")
@@ -1053,7 +1121,7 @@ impl BotnessApp {
         }
         v_flex()
             .size_full()
-            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Waiting on you")))
+            .child(self.overlay_header(t("Waiting on you"), None, cx))
             .child(div().id("inbox-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
             .into_any_element()
     }
@@ -1124,7 +1192,7 @@ impl BotnessApp {
         }
         v_flex()
             .size_full()
-            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Events")))
+            .child(self.overlay_header(t("Events"), None, cx))
             .child(div().id("activity-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
             .into_any_element()
     }
@@ -1136,7 +1204,7 @@ impl BotnessApp {
     }
 
     /// 使用量のページ。今日の合計、直近の Bot ごと・日ごとの合計
-    pub(super) fn render_usage(&self) -> AnyElement {
+    pub(super) fn render_usage(&self, cx: &Context<Self>) -> AnyElement {
         let mut by_bot = usage_by(&self.model.usage, |r| r.bot_name.clone());
         by_bot.sort_by(|a, b| b.1.cost.unwrap_or(0.).total_cmp(&a.1.cost.unwrap_or(0.)).then((b.1.input + b.1.output).cmp(&(a.1.input + a.1.output))));
         let by_day = usage_by(&self.model.usage, |r| r.day.clone());
@@ -1151,7 +1219,7 @@ impl BotnessApp {
             .child(usage_table(t("Day"), by_day));
         v_flex()
             .size_full()
-            .child(div().px_8().pt_8().pb_2().text_2xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.9)).child(t("Usage")))
+            .child(self.overlay_header(t("Usage"), None, cx))
             .child(div().id("usage-list").flex_1().min_h_0().child(body).overflow_y_scrollbar())
             .into_any_element()
     }
@@ -1334,17 +1402,18 @@ impl BotnessApp {
                     d.child(div().px_4().pb_3().pl(px(50.)).text_xs().text_color(c(pal::ROSE)).child(warn_txt))
                 })
         });
-        // 下線で今のタブを示す（上の選択肢のボタンと見分ける）
+        // 下線で今のタブを示す（上の見出しと分けて全タブで高さが揺れないようにする）
         let tab = |id: &'static str, label: &'static str, idx: u8| {
             let on = self.app_tab == idx;
             div()
                 .id(id)
                 .mr_5()
-                .pb_2()
+                .pb_2p5()
                 .mb(px(-1.))
                 .border_b_2()
                 .border_color(if on { c(pal::TEXT) } else { gpui::transparent_black() })
-                .text_sm()
+                .text_xs()
+                .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
                 .cursor_pointer()
                 .text_color(if on { c(pal::TEXT) } else { c(pal::MUTED) })
                 .hover(|s| s.text_color(c(pal::TEXT)))
@@ -1357,6 +1426,11 @@ impl BotnessApp {
                     if idx == 3 {
                         this.load_wsl_distros(cx);
                     }
+                    if idx == 4 && this.providers.items.is_empty() {
+                        let probe_bot_id = this.providers.probed_bot_id.clone().or_else(|| this.model.selected.clone());
+                        this.providers.probing = true;
+                        this.send(TuiToDaemon::GetProviders { probe_bot_id, refresh_probe: true });
+                    }
                     if idx == 5 {
                         this.send(TuiToDaemon::ListMcpServers { probe: false });
                     }
@@ -1366,98 +1440,185 @@ impl BotnessApp {
                     cx.notify();
                 }))
         };
-        // 選択肢の行。見出しの幅をそろえ、選択肢は枠に入れて並べる
-        let option_row = |label: &'static str, options: Vec<AnyElement>| {
-            h_flex().gap_3().items_center().child(div().w(px(140.)).flex_none().text_sm().text_color(c(pal::MUTED)).child(label)).child(segmented(options))
-        };
-        let option = |id: SharedString, on: bool| segment(id, on);
-        let langs = crate::i18n::Lang::ALL
-            .into_iter()
-            .map(|l| {
-                option(SharedString::from(format!("lang-{l:?}")), crate::i18n::chosen() == l)
-                    .child(l.label())
-                    .on_click(cx.listener(move |this, _, window, cx| this.set_language(l, window, cx)))
-                    .into_any_element()
-            })
-            .collect();
-        // テーマは地の色の四角に差し色の点を入れた見本を添える
-        let themes = theme::THEMES
-            .iter()
-            .map(|th| {
-                let id = th.id;
-                let swatch = div()
-                    .size(px(14.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(4.))
-                    .bg(rgb(th.bg))
-                    .border_1()
-                    .border_color(rgb(th.line))
-                    .child(div().size(px(5.)).rounded_full().bg(rgb(th.amber)));
-                option(SharedString::from(format!("theme-{id}")), theme::current().id == id)
-                    .child(swatch)
-                    .child(th.label)
-                    .on_click(cx.listener(move |_this, _, _, cx| {
-                        theme::select(id);
-                        crate::apply_theme(cx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        let lines = OUTPUT_LINE_CHOICES
-            .into_iter()
-            .map(|n| {
-                option(SharedString::from(format!("outlines-{n}")), self.output_lines == n)
-                    .child(n.to_string())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.output_lines = n;
-                        let _ = botness_client::save_setting("tool_output_lines", &n.to_string());
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        // アプリが前に出ていないときの OS の通知（Orca の通知の設定）
-        let notifies = [("all", t("All")), ("items", t("Waiting on you only")), ("off", t("Off"))]
-            .into_iter()
-            .map(|(v, label)| {
-                option(SharedString::from(format!("notify-{v}")), self.notify == v)
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.notify = v;
-                        let _ = botness_client::save_setting("notify", v);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
         let head = v_flex()
             .flex_none()
-            .px_8()
-            .pt_5()
-            .pb_2()
-            .gap_2()
-            .child(div().pb_0p5().text_xl().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.6)).child(t("Settings")))
-            .child(option_row(t("Language"), langs))
-            .child(option_row(t("Theme"), themes))
-            .child(option_row(t("Tool output lines"), lines))
-            .child(option_row(t("Notifications"), notifies))
+            .child(self.overlay_header(t("Settings"), None, cx))
             .child(
                 h_flex()
-                    .mt_2()
+                    .px_8()
+                    .mb_4()
                     .border_b_1()
                     .border_color(c(pal::LINE))
+                    .child(tab("tab-general", t("General"), 7))
                     .child(tab("tab-providers", t("Providers"), 4))
                     .child(tab("tab-mcp", t("MCP"), 5))
                     .child(tab("tab-skills", t("Skills"), 6))
                     .child(tab("tab-bots", t("Bots"), 0))
-                    .child(tab("tab-config", "config.toml", 1))
+                    .child(tab("tab-envs", t("Environments"), 3))
                     .child(tab("tab-diag", t("Diagnostics"), 2))
-                    .child(tab("tab-envs", t("Environments"), 3)),
+                    .child(tab("tab-config", "config.toml", 1)),
             );
+        if self.app_tab == 7 {
+            let option_row = |label: &'static str, options: Vec<AnyElement>, first: bool| {
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_4()
+                    .items_center()
+                    .when(!first, |d| d.border_t_1().border_color(c(pal::LINE)))
+                    .child(div().w(px(176.)).flex_none().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(pal::TEXT)).child(label))
+                    .child(div().flex_1().min_w_0().flex().justify_end().child(segmented(options)))
+            };
+            let option = |id: SharedString, on: bool| segment(id, on);
+            let langs = crate::i18n::Lang::ALL
+                .into_iter()
+                .map(|l| {
+                    option(SharedString::from(format!("lang-{l:?}")), crate::i18n::chosen() == l)
+                        .child(l.label())
+                        .on_click(cx.listener(move |this, _, window, cx| this.set_language(l, window, cx)))
+                        .into_any_element()
+                })
+                .collect();
+            let lines = OUTPUT_LINE_CHOICES
+                .into_iter()
+                .map(|n| {
+                    option(SharedString::from(format!("outlines-{n}")), self.output_lines == n)
+                        .child(n.to_string())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.output_lines = n;
+                            let _ = botness_client::save_setting("tool_output_lines", &n.to_string());
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            let notifies = [("all", t("All")), ("items", t("Waiting on you only")), ("off", t("Off"))]
+                .into_iter()
+                .map(|(v, label)| {
+                    option(SharedString::from(format!("notify-{v}")), self.notify == v)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.notify = v;
+                            let _ = botness_client::save_setting("notify", v);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+
+            let theme_grid = v_flex().gap_2p5().children(theme::THEMES.chunks(3).enumerate().map(|(rix, trio)| {
+                h_flex().id(("theme-row", rix)).gap_2p5().children(trio.iter().map(|th| {
+                    let id = th.id;
+                    let on = theme::current().id == id;
+                    let mini_window = h_flex()
+                        .w_full()
+                        .h(px(38.))
+                        .rounded(px(6.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(th.line))
+                        .bg(rgb(th.bg))
+                        .child(
+                            v_flex()
+                                .w(px(38.))
+                                .h_full()
+                                .p_1p5()
+                                .gap_1()
+                                .bg(rgb(th.sidebar))
+                                .border_r_1()
+                                .border_color(rgb(th.line))
+                                .child(div().w(px(18.)).h(px(4.)).rounded_full().bg(Hsla::from(rgb(th.muted)).opacity(0.65)))
+                                .child(div().w_full().h(px(8.)).rounded(px(2.)).bg(rgb(th.surface)))
+                                .child(div().w(px(22.)).h(px(4.)).rounded_full().bg(Hsla::from(rgb(th.faint)).opacity(0.5))),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .h_full()
+                                .p_1p5()
+                                .justify_between()
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .child(div().size(px(5.)).rounded_full().bg(rgb(th.green)))
+                                        .child(div().w(px(28.)).h(px(4.)).rounded_full().bg(Hsla::from(rgb(th.text)).opacity(0.75))),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(10.))
+                                        .px_1p5()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(3.))
+                                        .bg(rgb(th.surface))
+                                        .border_1()
+                                        .border_color(rgb(th.line))
+                                        .child(div().w(px(24.)).h(px(3.)).rounded_full().bg(Hsla::from(rgb(th.muted)).opacity(0.6)))
+                                        .child(div().size(px(4.)).rounded_full().bg(rgb(th.amber))),
+                                ),
+                        );
+                    v_flex()
+                        .id(SharedString::from(format!("theme-{id}")))
+                        .flex_1()
+                        .min_w_0()
+                        .p_2p5()
+                        .gap_2()
+                        .rounded(px(10.))
+                        .cursor_pointer()
+                        .border_1()
+                        .when(on, |d| d.bg(c(pal::SURFACE)).border_color(c(pal::FAINT)))
+                        .when(!on, |d| d.bg(c(pal::SIDEBAR)).border_color(c(pal::LINE)).hover(|s| s.bg(c(pal::HOVER))))
+                        .child(mini_window)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_xs().font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM }).text_color(c(pal::TEXT)).child(th.label))
+                                .when(on, |d| d.child(Icon::new(IconName::Check).size_3p5().text_color(c(pal::GREEN)))),
+                        )
+                        .on_click(cx.listener(move |_this, _, _, cx| {
+                            theme::select(id);
+                            crate::apply_theme(cx);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                }))
+            }));
+
+            let general_body = v_flex()
+                .px_8()
+                .pb_8()
+                .gap_5()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::MUTED)).child(t("Theme")))
+                        .child(theme_grid),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::MUTED)).child(t("Interface & notifications")))
+                        .child(
+                            v_flex()
+                                .rounded(px(12.))
+                                .overflow_hidden()
+                                .bg(c(pal::SIDEBAR))
+                                .border_1()
+                                .border_color(c(pal::LINE))
+                                .child(option_row(t("Language"), langs, true))
+                                .child(option_row(t("Tool output lines"), lines, false))
+                                .child(option_row(t("Notifications"), notifies, false)),
+                        ),
+                );
+            return v_flex()
+                .size_full()
+                .child(head)
+                .child(div().id("settings-general-scroll").flex_1().min_h_0().child(general_body).overflow_y_scrollbar())
+                .into_any_element();
+        }
         if self.app_tab == 6 {
             return v_flex()
                 .size_full()
@@ -1783,10 +1944,10 @@ impl BotnessApp {
         };
         let model_btn = h_flex()
             .id(("inline-model-btn", pane_id))
-            .h(px(26.))
+            .h(px(24.))
             .gap_1()
             .px_2()
-            .rounded(px(7.))
+            .rounded(px(6.))
             .items_center()
             .cursor_pointer()
             .text_color(c(pal::MUTED))
@@ -1800,22 +1961,27 @@ impl BotnessApp {
                 this.toggle_model_picker(window, cx);
             }));
 
+        let is_plan = b.permission_mode == "plan";
+        let is_auto = b.permission_mode == "auto";
         let (perm_dot, perm_label) = match b.permission_mode.as_str() {
-            "plan" => (c(pal::FAINT), "Plan"),
+            "plan" => (c(pal::MUTED), "Plan"),
             "auto" => (c(pal::GREEN), "Auto"),
             _ => (c(pal::AMBER), "Ask"),
         };
         let mode_btn = h_flex()
             .id(("inline-mode-btn", pane_id))
-            .h(px(26.))
+            .h(px(24.))
             .gap_1p5()
             .px_2()
-            .rounded(px(7.))
+            .rounded(px(6.))
             .items_center()
             .cursor_pointer()
-            .text_color(c(pal::MUTED))
+            .when(is_plan, |d| d.bg(c(pal::BG)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)))
+            .when(is_auto, |d| d.bg(c(pal::GREEN).opacity(0.11)).text_color(c(pal::GREEN)))
+            .when(!is_plan && !is_auto, |d| d.text_color(c(pal::MUTED)))
             .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-            .child(div().size(px(6.)).rounded_full().bg(perm_dot))
+            .when(is_plan, |d| d.child(Icon::new(IconName::Eye).size_3().text_color(c(pal::MUTED))))
+            .when(!is_plan, |d| d.child(div().size(px(6.)).rounded_full().bg(perm_dot)))
             .child(perm_label)
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Permission mode")).build(window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1827,10 +1993,10 @@ impl BotnessApp {
         let bot_repo = bot_id.clone();
         let repo_btn = h_flex()
             .id(("inline-repo-btn", pane_id))
-            .h(px(26.))
+            .h(px(24.))
             .gap_1()
             .px_2()
-            .rounded(px(7.))
+            .rounded(px(6.))
             .items_center()
             .cursor_pointer()
             .text_color(c(pal::MUTED))
@@ -1860,10 +2026,10 @@ impl BotnessApp {
             row = row.child(
                 h_flex()
                     .id(("inline-race-btn", pane_id))
-                    .h(px(26.))
+                    .h(px(24.))
                     .gap_1()
                     .px_2()
-                    .rounded(px(7.))
+                    .rounded(px(6.))
                     .items_center()
                     .cursor_pointer()
                     .text_color(c(pal::MUTED))
@@ -1894,10 +2060,11 @@ impl BotnessApp {
         let stash_useful = self.stash_open || !self.prompt_stash.is_empty();
         if stash_useful {
             let stash_label = if self.prompt_stash.is_empty() { t("Stash").to_string() } else { tf("Stash ({n})", &[("n", &self.prompt_stash.len())]) };
-            let stash_btn = div()
+            let stash_btn = h_flex()
                 .id(("inline-stash-btn", pane_id))
+                .h(px(24.))
                 .px_2()
-                .py_1()
+                .items_center()
                 .rounded(px(6.))
                 .cursor_pointer()
                 .when(self.stash_open && self.active_pane == pane_id, |d| d.bg(c(pal::BG)).text_color(c(pal::TEXT)))
@@ -1915,7 +2082,7 @@ impl BotnessApp {
         let used = self.context_used(&b.bot_id);
         if used > 0 && b.context_window > 0 {
             let frac = (used as f32 / b.context_window as f32).min(1.);
-            if frac >= 0.40 {
+            if frac >= 0.15 {
                 let tip = tf("Context {used} of {window} tokens", &[("used", &fmt_tokens(used)), ("window", &fmt_tokens(b.context_window))]);
                 let color = if frac >= 0.75 { c(pal::AMBER) } else { c(pal::MUTED) };
                 row = row.child(

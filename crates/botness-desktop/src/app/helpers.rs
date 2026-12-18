@@ -67,32 +67,53 @@ pub(super) fn badge(n: usize, amber: bool) -> Div {
 
 /// 選択肢を枠に入れて並べる（設定の言語・テーマ・承認モードなど）。中身は segment で作る
 pub(super) fn segmented(options: impl IntoIterator<Item = AnyElement>) -> Div {
-    h_flex().flex_wrap().p_0p5().gap_0p5().rounded(px(8.)).bg(c(pal::SIDEBAR)).border_1().border_color(c(pal::LINE)).children(options)
+    h_flex().flex_wrap().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(c(pal::BG)).border_1().border_color(c(pal::LINE)).children(options)
 }
 
 /// segmented の選択肢 1 つ。選んでいるものは背景を上げる
 pub(super) fn segment(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .h(px(26.))
+        .px_2p5()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .rounded(px(6.))
+        .text_xs()
+        .cursor_pointer()
+        .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)).font_weight(FontWeight::MEDIUM))
+        .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
+}
+
+/// 統一された高さ・角丸・微細な輪郭を持つアクションボタン
+pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
+    let base = div()
+        .id(id)
         .h(px(28.))
         .px_3()
         .flex()
         .items_center()
-        .gap_2()
-        .rounded(px(6.))
-        .text_sm()
+        .justify_center()
+        .rounded(px(7.))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .when(on, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-        .when(!on, |d| d.text_color(c(pal::MUTED)).hover(|s| s.text_color(c(pal::TEXT))))
-}
-
-/// 文字だけの控えめなボタン。主操作だけ明るい色で塗る
-pub(super) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
-    let base = div().id(id).px_3().py_1().rounded(px(6.)).text_sm().cursor_pointer().whitespace_nowrap();
+        .whitespace_nowrap();
     match kind {
-        Kind::Primary => base.bg(c(pal::TEXT)).text_color(c(pal::BG)).font_weight(FontWeight::MEDIUM).hover(|s| s.bg(c(pal::MUTED))),
-        Kind::Quiet => base.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))),
-        Kind::Danger => base.text_color(c(pal::ROSE)).hover(|s| s.bg(c(pal::DEL_BG))),
+        Kind::Primary => base.bg(c(pal::TEXT)).text_color(c(pal::BG)).hover(|s| s.opacity(0.88)),
+        Kind::Quiet => base
+            .bg(c(pal::SURFACE).opacity(0.45))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .text_color(c(pal::MUTED))
+            .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT).opacity(0.55)).text_color(c(pal::TEXT))),
+        Kind::Danger => base
+            .bg(c(pal::DEL_BG).opacity(0.75))
+            .border_1()
+            .border_color(c(pal::ROSE).opacity(0.32))
+            .text_color(c(pal::ROSE))
+            .hover(|s| s.bg(c(pal::DEL_BG)).border_color(c(pal::ROSE).opacity(0.6))),
     }
     .child(label.into())
 }
@@ -329,8 +350,10 @@ pub(super) fn avatar(color: Hsla, icon: Option<&str>, name: &str, size: f32) -> 
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(size * 0.24))
-        .bg(color.opacity(0.16))
+        .rounded(px(size * 0.25))
+        .bg(color.opacity(0.14))
+        .border_1()
+        .border_color(color.opacity(0.28))
         .text_color(color)
         .text_size(px(size * scale))
         .font_weight(FontWeight::SEMIBOLD)
