@@ -1127,6 +1127,10 @@ const JA: &[(&str, &str)] = &[
     ("mention file / skill", "ファイル・スキル引用"),
     ("commands", "コマンド"),
     ("palette", "パレット"),
+    ("Search or command…", "検索・コマンド…"),
+    ("Primary · Idle", "本体 · 待機中"),
+    ("Primary · Stopped", "本体 · 停止中"),
+    ("Stopped", "停止中"),
 ];
 
 #[cfg(test)]

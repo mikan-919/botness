@@ -243,17 +243,17 @@ impl BotnessApp {
         }
     }
 
-    /// 複数レプリカを持つ Bot（Deployment）の見出しの行。左の矢印で開閉し、行の [−] ×N [+] で即スケールできる
+    /// 複数レプリカを持つ Bot（Deployment）の見出しの行。アバターを保持しつつ開閉・レプリカ増設・選択削除ができる
     fn group_row(&self, rix: usize, name: String, members: &[usize], cx: &mut Context<Self>) -> AnyElement {
         let open = !self.collapsed_groups.contains(&name);
         let bots: Vec<&botness_protocol::BotSummary> = members.iter().filter_map(|i| self.model.bots.get(*i)).collect();
         let root_bot = bots.iter().copied().find(|b| b.replica_index <= 1).or_else(|| bots.first().copied());
         let display_name = root_bot.filter(|b| b.replica_index <= 1).map(|b| b.name.clone()).unwrap_or_else(|| name.clone());
+        let accent = bot_color(&name, root_bot.and_then(|b| b.color.as_deref()));
+        let icon_opt = root_bot.and_then(|b| b.icon.clone());
         let blocking: usize = bots.iter().map(|b| b.open_blocking_items).sum();
-        // 見出しの状態は、いちばん目を引くもの（エラー > 判断待ち > 作業中）。休んでいるだけなら何も出さない
         let status =
             [BotStatus::Error, BotStatus::WaitingItem, BotStatus::Running].into_iter().find(|s| bots.iter().any(|b| b.status == *s)).unwrap_or(BotStatus::Idle);
-        // 閉じているときは、メンバーのどれかが見た後に返答していれば見出しを未読にする（開いていればメンバーの行に出る）
         let unread = !open && bots.iter().any(|b| self.bot_unread(&b.bot_id));
         let group_in_split = !open && self.is_split() && bots.iter().any(|b| self.pane_of_bot(&b.bot_id).is_some());
         let key = format!("group-{name}");
@@ -270,34 +270,41 @@ impl BotnessApp {
             sublabel: Some(format!("×{}", member_ids.len())),
             color_id: name.clone(),
             color: root_bot.and_then(|b| b.color.clone()),
-            icon: root_bot.and_then(|b| b.icon.clone()),
+            icon: icon_opt.clone(),
             from_pane: None,
             tool: None,
         };
         let shown_rep = self.effective_replicas_of(&name);
         let scaling_out = self.is_scaling_out(&name);
         let rep_label = format!("×{shown_rep}");
-        // T3 Code のフォルダの見出しと同じく、名前は中太の明るい字にしてレプリカの行と分ける
+
+        let group_trail: Option<AnyElement> = match status {
+            BotStatus::Running | BotStatus::WaitingItem | BotStatus::Error => Some(status_dot(("group-dot", rix), status)),
+            _ if unread => Some(unread_dot()),
+            _ => None,
+        };
+
         h_flex()
             .id(("group", rix))
-            .mx_2()
+            .mx_2p5()
             .mb(px(SIDE_ROW_GAP))
-            .px(px(ROW_PAD))
+            .px_2p5()
             .h(px(BOT_ROW))
-            .gap(px(ROW_GAP))
+            .gap_2()
             .items_center()
-            .rounded(px(8.))
+            .rounded(px(9.))
             .cursor_pointer()
             .hover(|s| s.bg(c(pal::HOVER)))
-            .child(div().w(px(ROW_ICON)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::FAINT))))
+            .child(div().w(px(12.)).flex_none().flex().justify_center().child(self.chevron(&key, open, IconName::ChevronRight, 0.25, c(pal::MUTED))))
+            .child(avatar(accent, icon_opt.as_deref(), &display_name, 20.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
-                    .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                    .text_color(if unread { c(pal::TEXT) } else { c(pal::TEXT).opacity(0.9) })
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(pal::TEXT))
                     .child(display_name),
             )
             .child(
@@ -305,21 +312,22 @@ impl BotnessApp {
                     .id(("group-scale-pill", rix))
                     .occlude()
                     .flex_none()
+                    .h(px(20.))
                     .items_center()
-                    .gap(px(2.))
+                    .rounded(px(5.))
+                    .bg(c(pal::BG))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .overflow_hidden()
                     .child(
                         h_flex()
                             .id(("group-scale-manage", rix))
-                            .h(px(18.))
-                            .px(px(5.))
+                            .h_full()
+                            .px(px(6.))
                             .gap_1()
                             .items_center()
-                            .rounded(px(4.))
-                            .bg(c(pal::SURFACE))
-                            .border_1()
-                            .border_color(c(pal::LINE))
                             .cursor_pointer()
-                            .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT)))
+                            .hover(|s| s.bg(c(pal::HOVER)))
                             .when(scaling_out, |d| {
                                 d.child(
                                     Icon::new(IconName::LoaderCircle)
@@ -330,26 +338,22 @@ impl BotnessApp {
                                         }),
                                 )
                             })
-                            .child(div().font_family(mono).text_size(px(10.5)).text_color(c(pal::MUTED)).child(rep_label))
+                            .child(div().font_family(mono).text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(c(pal::MUTED)).child(rep_label))
                             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Remove replicas…")).build(window, cx))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.open_remove_replicas_modal(&scale_dn_id, None, cx);
                             })),
                     )
+                    .child(div().w(px(1.)).h(px(12.)).bg(c(pal::LINE)))
                     .child(
                         div()
                             .id(("group-scale-up", rix))
-                            .w(px(18.))
-                            .h(px(18.))
+                            .w(px(20.))
+                            .h_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(4.))
-                            .bg(c(pal::SURFACE))
-                            .border_1()
-                            .border_color(c(pal::LINE))
-                            .text_xs()
                             .text_color(if shown_rep < 32 { c(pal::MUTED) } else { c(pal::FAINT).opacity(0.35) })
                             .when(shown_rep < 32, |d| d.cursor_pointer().hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
                             .child(Icon::new(IconName::Plus).size(px(11.)))
@@ -371,7 +375,7 @@ impl BotnessApp {
                 )
             })
             .when(blocking > 0, |d| d.child(badge(blocking, true)))
-            .child(if unread && status == BotStatus::Idle { unread_dot() } else { status_dot(("group-dot", rix), status) })
+            .children(group_trail)
             .when(!member_ids.is_empty(), |d| {
                 d.on_drag(group_drag, |drag, _, _, cx| {
                     cx.stop_propagation();
@@ -421,26 +425,19 @@ impl BotnessApp {
     }
 
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.model.selected.clone();
+        let on_global_page = self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page;
+        let selected = (!on_global_page).then(|| self.model.selected.clone()).flatten();
         let mono = cx.theme().mono_font_family.clone();
 
-        let bot_row = |ix: usize, nested: bool, cx: &mut Context<Self>| -> AnyElement {
+        let bot_row = |ix: usize, nested: bool, last_nested: bool, cx: &mut Context<Self>| -> AnyElement {
             let b = &self.model.bots[ix];
             let id = b.bot_id.clone();
             let is_sel = selected.as_deref() == Some(id.as_str());
             let is_split = self.pane_of_bot(&id).is_some_and(|pid| pid != self.active_pane);
-            let in_split_view = self.is_split() && (is_sel || self.is_bot_in_extra_pane(&id));
-            let label = if nested { format!("#{}", b.replica_index.max(1)) } else { b.name.clone() };
+            let in_split_view = !on_global_page && self.is_split() && (is_sel || self.is_bot_in_extra_pane(&id));
             let unread = self.bot_unread(&b.bot_id);
-            let name_color = if is_sel || unread || b.status == BotStatus::Running {
-                c(pal::TEXT)
-            } else if b.status == BotStatus::Stopped {
-                c(pal::FAINT)
-            } else {
-                c(pal::TEXT).opacity(0.84)
-            };
             let resting = matches!(b.status, BotStatus::Idle | BotStatus::Sleeping | BotStatus::Stopped);
-            let recede = !is_sel && !unread && resting;
+            let accent = bot_color(&b.bot_id, b.color.as_deref());
             let bot_drag = DragBot {
                 bots: vec![b.bot_id.clone()],
                 label: b.name.clone(),
@@ -455,7 +452,8 @@ impl BotnessApp {
             let ws = self.bot_ws(&b.bot_id);
             let primary_repo = ws.and_then(|w| w.repos.first());
             let first_port = ws.and_then(|w| w.ports.first().map(|p| p.host_port));
-            let sub_left: AnyElement = if let Some(r) = primary_repo {
+
+            let repo_summary = |r: &botness_protocol::RepoStatus| -> AnyElement {
                 let (added, removed) = r.files.iter().fold((0, 0), |(a, d), f| (a + f.added, d + f.removed));
                 h_flex()
                     .gap_1()
@@ -468,47 +466,177 @@ impl BotnessApp {
                             .child(div().flex_none().font_family(mono.clone()).text_color(c(pal::ROSE)).child(format!("-{removed}")))
                     })
                     .when(added == 0 && removed == 0 && r.base_ahead > 0, |d| {
-                        d.child(div().flex_none().font_family(mono.clone()).text_color(c(pal::FAINT)).child(format!("↑{}", r.base_ahead)))
+                        d.child(div().flex_none().font_family(mono.clone()).text_color(c(pal::MUTED)).child(format!("↑{}", r.base_ahead)))
                     })
                     .when_some(first_port, |d, port| d.child(div().flex_none().font_family(mono.clone()).text_color(c(pal::GREEN)).child(format!(":{port}"))))
                     .into_any_element()
-            } else {
-                let model_hint = b.model_label();
-                div().min_w_0().truncate().font_family(mono.clone()).text_color(c(pal::FAINT)).child(model_hint).into_any_element()
             };
 
-            let sub_right: Option<AnyElement> = match b.status {
-                BotStatus::Running => {
-                    Some(div().flex_none().max_w(px(96.)).truncate().text_color(c(pal::MUTED)).child(self.activity_text(&b.bot_id)).into_any_element())
+            let trail_status: Option<AnyElement> = match b.status {
+                BotStatus::Running => Some(
+                    Icon::new(IconName::LoaderCircle)
+                        .size_3p5()
+                        .flex_none()
+                        .text_color(c(pal::TEXT).opacity(0.85))
+                        .with_animation(("dot", ix), Animation::new(Duration::from_millis(900)).repeat(), |i, t| {
+                            i.transform(Transformation::rotate(percentage(t)))
+                        })
+                        .into_any_element(),
+                ),
+                BotStatus::WaitingItem => Some(ico(Ico::Hand, c(pal::AMBER)).flex_none().into_any_element()),
+                BotStatus::Error => Some(ico(IconName::TriangleAlert, c(pal::ROSE)).flex_none().into_any_element()),
+                _ if unread && resting => Some(div().size(px(7.)).flex_none().rounded_full().bg(c(pal::TEXT)).into_any_element()),
+                BotStatus::Stopped => Some(div().size(px(6.)).flex_none().rounded_full().border_1().border_color(c(pal::FAINT)).into_any_element()),
+                BotStatus::Sleeping => Some(div().size(px(6.)).flex_none().rounded_full().bg(c(pal::FAINT).opacity(0.65)).into_any_element()),
+                BotStatus::Idle => None,
+            };
+
+            if nested {
+                // グループ内レプリカ行（1 行コンパクト表示: #1 / #2 と「今このレプリカで何が違うか」だけを鮮明に出す）
+                let rep_no = format!("#{}", b.replica_index.max(1));
+                let is_primary = b.replica_index <= 1;
+                let detail: AnyElement = match b.status {
+                    BotStatus::Running => {
+                        div().min_w_0().truncate().text_color(c(pal::TEXT).opacity(0.85)).child(self.activity_text(&b.bot_id)).into_any_element()
+                    }
+                    BotStatus::WaitingItem => div().min_w_0().truncate().text_color(c(pal::AMBER)).child(t("Waiting on you")).into_any_element(),
+                    BotStatus::Error => div().min_w_0().truncate().text_color(c(pal::ROSE)).child(status_word(BotStatus::Error)).into_any_element(),
+                    _ if primary_repo.is_some() => repo_summary(primary_repo.unwrap()),
+                    BotStatus::Stopped => div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(c(pal::FAINT))
+                        .child(if is_primary { t("Primary · Stopped") } else { t("Stopped") })
+                        .into_any_element(),
+                    _ => div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(c(pal::MUTED).opacity(0.85))
+                        .child(if is_primary { t("Primary · Idle") } else { t("Idle") })
+                        .into_any_element(),
+                };
+
+                return h_flex()
+                    .id(("bot", ix))
+                    .group("bot-row")
+                    .relative()
+                    .mx_2p5()
+                    .mb(px(SIDE_ROW_GAP))
+                    .pl(px(32.))
+                    .pr_2p5()
+                    .h(px(BOT_NESTED_H))
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
+                    .child(
+                        // ツリー接続線: 最後のレプリカでは中央で止めて └ にする（下に線が飛び出さない）
+                        div()
+                            .absolute()
+                            .left(px(16.))
+                            .top(px(-2.))
+                            .h(px(if last_nested { BOT_NESTED_H * 0.5 + 2. } else { BOT_NESTED_H + SIDE_ROW_GAP + 2. }))
+                            .w(px(1.))
+                            .bg(c(pal::LINE)),
+                    )
+                    .child(div().absolute().left(px(16.)).top(px(BOT_NESTED_H * 0.5)).w(px(9.)).h(px(1.)).bg(c(pal::LINE)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .font_family(mono.clone())
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(is_sel || is_primary, |d| d.bg(c(pal::BG)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)))
+                            .when(!is_sel && !is_primary, |d| d.text_color(c(pal::MUTED)))
+                            .child(rep_no),
+                    )
+                    .child(div().flex_1().min_w_0().text_xs().child(detail))
+                    .when(in_split_view, |d| {
+                        d.child(
+                            div()
+                                .id(("bot-split-ind", ix))
+                                .flex_none()
+                                .text_color(if is_sel { c(pal::MUTED) } else { c(pal::FAINT) })
+                                .child(Icon::from(Ico::Columns2).size_3())
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Shown in split view")).build(window, cx)),
+                        )
+                    })
+                    .when(b.open_blocking_items > 0, |d| d.child(badge(b.open_blocking_items, true)))
+                    .when_some(self.model.running_since.get(&b.bot_id).filter(|_| b.status == BotStatus::Running), |d, at| {
+                        d.child(div().flex_none().font_family(mono.clone()).text_size(px(11.)).text_color(c(pal::MUTED)).child(fmt_mins(at.elapsed().as_secs())))
+                    })
+                    .children(trail_status)
+                    .on_drag(bot_drag, |drag, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| drag.clone())
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| this.select_bot(id.clone(), window, cx)))
+                    .context_menu(self.bot_menu(b, unread, is_split, cx))
+                    .into_any_element();
+            }
+
+            // 単独 Bot カード（左に 24px アバターを貫通配置し、1 段目に名前＋操作、2 段目に進行状況／ブランチ／モデルを鮮明に揃える）
+            let name_color = if b.status == BotStatus::Stopped && !is_sel {
+                c(pal::MUTED)
+            } else {
+                c(pal::TEXT)
+            };
+            let up_id = b.bot_id.clone();
+            let scaling = self.is_scaling_out(&up_id);
+            let target_rep = self.effective_replicas_of(&up_id);
+
+            let sub_line: AnyElement = match b.status {
+                BotStatus::Running => div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(c(pal::TEXT).opacity(0.8))
+                    .child(self.activity_text(&b.bot_id))
+                    .into_any_element(),
+                BotStatus::WaitingItem => {
+                    div().min_w_0().truncate().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(c(pal::AMBER)).child(t("Waiting on you")).into_any_element()
                 }
-                BotStatus::WaitingItem => Some(div().flex_none().text_color(c(pal::AMBER)).child(t("Waiting on you")).into_any_element()),
-                BotStatus::Error => Some(div().flex_none().text_color(c(pal::ROSE)).child(status_word(BotStatus::Error)).into_any_element()),
-                _ => None,
+                BotStatus::Error => {
+                    div().min_w_0().truncate().text_size(px(11.5)).text_color(c(pal::ROSE)).child(status_word(BotStatus::Error)).into_any_element()
+                }
+                _ if primary_repo.is_some() => div().min_w_0().text_size(px(11.5)).child(repo_summary(primary_repo.unwrap())).into_any_element(),
+                _ => {
+                    let model_txt = if b.status == BotStatus::Stopped {
+                        format!("{} · {}", t("Stopped"), b.model_label())
+                    } else {
+                        b.model_label()
+                    };
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono.clone())
+                        .text_size(px(11.5))
+                        .text_color(c(pal::MUTED).opacity(0.82))
+                        .child(model_txt)
+                        .into_any_element()
+                }
             };
 
             let top_line = h_flex()
                 .w_full()
-                .gap(px(8.))
+                .gap_1p5()
                 .items_center()
                 .min_w_0()
-                .when(!nested, |d| {
-                    d.child(
-                        avatar(bot_color(&b.bot_id, b.color.as_deref()), b.icon.as_deref(), &b.name, 19.)
-                            .when(recede, |a| a.opacity(0.6).group_hover("bot-row", |s| s.opacity(1.))),
-                    )
-                })
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .when(nested, |d| d.font_family(mono.clone()).text_xs())
-                        .when(!nested, |d| d.text_sm())
+                        .text_size(px(13.5))
                         .text_color(name_color)
                         .font_weight(if is_sel || unread || b.status == BotStatus::Running { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                        .child(label),
+                        .child(b.name.clone()),
                 )
-                .when(!nested && b.max_replicas > 1, |d| {
+                .when(b.max_replicas > 1, |d| {
                     let max_r = b.max_replicas;
                     d.child(
                         div()
@@ -516,58 +644,56 @@ impl BotnessApp {
                             .flex_none()
                             .px_1()
                             .rounded(px(4.))
-                            .bg(c(pal::SURFACE))
+                            .bg(c(pal::BG))
+                            .border_1()
+                            .border_color(c(pal::LINE))
                             .font_family(mono.clone())
                             .text_size(px(10.))
-                            .text_color(c(pal::FAINT))
+                            .text_color(c(pal::MUTED))
                             .child(format!("1..{max_r}"))
                             .tooltip(|window, cx| {
                                 gpui_component::tooltip::Tooltip::new(t("Autoscales replicas when tasks queue up")).build(window, cx)
                             }),
                     )
                 })
-                .when(!nested, |d| {
-                    let up_id = b.bot_id.clone();
-                    let scaling = self.is_scaling_out(&up_id);
-                    let target_rep = self.effective_replicas_of(&up_id);
-                    d.child(
-                        h_flex()
-                            .id(("bot-scale-up", ix))
-                            .occlude()
-                            .flex_none()
-                            .h(px(17.))
-                            .px_1()
-                            .gap_0p5()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .bg(c(pal::SURFACE))
-                            .border_1()
-                            .border_color(c(pal::LINE))
-                            .text_xs()
-                            .text_color(c(pal::MUTED))
-                            .cursor_pointer()
-                            .when(!scaling, |el| el.opacity(0.).group_hover("bot-row", |s| s.opacity(1.)))
-                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
-                            .when(scaling, |el| {
-                                el.child(
-                                    Icon::new(IconName::LoaderCircle)
-                                        .size(px(10.))
-                                        .text_color(c(pal::MUTED))
-                                        .with_animation(("bot-scale-spin", ix), gpui::Animation::new(Duration::from_millis(900)).repeat(), |i, delta| {
-                                            i.transform(gpui::Transformation::rotate(gpui::percentage(delta)))
-                                        }),
-                                )
-                                .child(div().font_family(mono.clone()).text_size(px(10.)).child(format!("×{target_rep}")))
-                            })
-                            .when(!scaling, |el| el.child(Icon::new(IconName::Plus).size(px(11.))))
-                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Scale up (+1 replica)")).build(window, cx))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.scale_out_bot(&up_id, cx);
-                            })),
-                    )
-                })
+                .child(
+                    h_flex()
+                        .id(("bot-scale-up", ix))
+                        .occlude()
+                        .flex_none()
+                        .h(px(18.))
+                        .min_w(px(18.))
+                        .px_1()
+                        .gap_0p5()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(c(pal::BG))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .text_xs()
+                        .text_color(c(pal::MUTED))
+                        .cursor_pointer()
+                        .when(!scaling, |el| el.opacity(0.).group_hover("bot-row", |s| s.opacity(1.)))
+                        .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT)).text_color(c(pal::TEXT)))
+                        .when(scaling, |el| {
+                            el.child(
+                                Icon::new(IconName::LoaderCircle)
+                                    .size(px(10.))
+                                    .text_color(c(pal::MUTED))
+                                    .with_animation(("bot-scale-spin", ix), gpui::Animation::new(Duration::from_millis(900)).repeat(), |i, delta| {
+                                        i.transform(gpui::Transformation::rotate(gpui::percentage(delta)))
+                                    }),
+                            )
+                            .child(div().font_family(mono.clone()).text_size(px(10.)).child(format!("×{target_rep}")))
+                        })
+                        .when(!scaling, |el| el.child(Icon::new(IconName::Plus).size(px(11.))))
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Scale up (+1 replica)")).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.scale_out_bot(&up_id, cx);
+                        })),
+                )
                 .when(in_split_view, |d| {
                     d.child(
                         div()
@@ -580,44 +706,27 @@ impl BotnessApp {
                 })
                 .when(b.open_blocking_items > 0, |d| d.child(badge(b.open_blocking_items, true)))
                 .when_some(self.model.running_since.get(&b.bot_id).filter(|_| b.status == BotStatus::Running), |d, at| {
-                    d.child(div().flex_none().font_family(mono.clone()).text_xs().text_color(c(pal::FAINT)).child(fmt_mins(at.elapsed().as_secs())))
+                    d.child(div().flex_none().font_family(mono.clone()).text_size(px(11.)).text_color(c(pal::MUTED)).child(fmt_mins(at.elapsed().as_secs())))
                 })
-                .child(match b.status {
-                    _ if unread && resting => unread_dot(),
-                    BotStatus::Sleeping => status_dot(("dot", ix), BotStatus::Idle),
-                    s => status_dot(("dot", ix), s),
-                });
+                .children(trail_status);
 
-            let sub_line = h_flex()
-                .w_full()
-                .pl(px(if nested { 0. } else { 27. }))
-                .gap_1p5()
-                .items_center()
-                .min_w_0()
-                .text_xs()
-                .child(div().flex_1().min_w_0().child(sub_left))
-                .children(sub_right);
-
-            v_flex()
+            h_flex()
                 .id(("bot", ix))
                 .group("bot-row")
-                .relative()
-                .mx_2()
+                .mx_2p5()
                 .mb(px(SIDE_ROW_GAP))
-                .pl(px(if nested { ROW_PAD + 20. } else { ROW_PAD + 2. }))
-                .pr(px(ROW_PAD))
-                .h(px(if nested { BOT_NESTED_H } else { BOT_CARD_H }))
-                .justify_center()
-                .gap_0p5()
+                .px_2p5()
+                .h(px(BOT_CARD_H))
+                .gap_2p5()
+                .items_center()
                 .rounded(px(9.))
                 .cursor_pointer()
                 .when(!is_sel, |d| d.hover(|s| s.bg(c(pal::HOVER))))
-                .when(nested, |d| {
-                    d.child(div().absolute().left(px(ROW_PAD + 7.)).top(px(-2.)).bottom(px(-2.)).w(px(1.)).bg(c(pal::LINE)))
-                        .child(div().absolute().left(px(ROW_PAD + 7.)).top(px(BOT_NESTED_H * 0.5)).w(px(7.)).h(px(1.)).bg(c(pal::LINE)))
-                })
-                .child(top_line)
-                .child(sub_line)
+                .child(
+                    avatar(accent, b.icon.as_deref(), &b.name, 24.)
+                        .when(!is_sel && !unread && b.status == BotStatus::Stopped, |a| a.opacity(0.6).group_hover("bot-row", |s| s.opacity(1.))),
+                )
+                .child(v_flex().flex_1().min_w_0().gap_0p5().justify_center().child(top_line).child(sub_line))
                 .on_drag(bot_drag, |drag, _, _, cx| {
                     cx.stop_propagation();
                     cx.new(|_| drag.clone())
@@ -627,11 +736,15 @@ impl BotnessApp {
                 .into_any_element()
         };
 
-        let mut bots: Vec<AnyElement> = vec![];
-        for (rix, row) in crate::model::side_rows(&self.model.bots, &self.collapsed_groups).into_iter().enumerate() {
+        let side_rows_vec = crate::model::side_rows(&self.model.bots, &self.collapsed_groups);
+        let mut bots: Vec<AnyElement> = Vec::with_capacity(side_rows_vec.len());
+        for (rix, row) in side_rows_vec.iter().enumerate() {
             bots.push(match row {
-                crate::model::SideRow::Bot { ix, nested } => bot_row(ix, nested, cx),
-                crate::model::SideRow::Group { name, members } => self.group_row(rix, name, &members, cx),
+                crate::model::SideRow::Bot { ix, nested } => {
+                    let last_nested = *nested && !matches!(side_rows_vec.get(rix + 1), Some(crate::model::SideRow::Bot { nested: true, .. }));
+                    bot_row(*ix, *nested, last_nested, cx)
+                }
+                crate::model::SideRow::Group { name, members } => self.group_row(rix, name.clone(), members, cx),
             });
         }
 
@@ -642,26 +755,21 @@ impl BotnessApp {
             Conn::Disconnected(_) => Some(t("Can't reach botnessd. Retrying every 2 seconds.").to_string()),
         };
 
-        let head_btn = |id: &'static str, icon: Icon, tip: &'static str, active: bool| {
-            div()
-                .id(id)
-                .occlude()
-                .size(px(26.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .rounded(px(6.))
-                .cursor_pointer()
-                .when(active, |d| d.bg(c(pal::SURFACE)).text_color(c(pal::TEXT)))
-                .when(!active, |d| d.text_color(c(pal::FAINT)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
-                .child(icon.size_3p5())
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
-        };
-        let new_bot = head_btn("new-bot", Icon::new(IconName::Plus), t("New bot"), self.new_bot_modal.open)
-            .on_click(cx.listener(|this, _, window, cx| this.open_new_bot_modal(window, cx)));
-        let app_settings_btn =
-            head_btn("app-settings", Icon::new(IconName::Settings), t("Settings"), self.app_settings).on_click(cx.listener(|this, _, _, cx| {
+        let app_settings_btn = div()
+            .id("app-settings")
+            .occlude()
+            .size(px(28.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .when(self.app_settings, |d| d.bg(c(pal::SURFACE)).border_1().border_color(c(pal::LINE)).text_color(c(pal::TEXT)))
+            .when(!self.app_settings, |d| d.text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT))))
+            .child(Icon::new(IconName::Settings).size_4())
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Settings")).build(window, cx))
+            .on_click(cx.listener(|this, _, _, cx| {
                 if this.app_settings {
                     this.app_settings = false;
                     cx.notify();
@@ -669,6 +777,39 @@ impl BotnessApp {
                     this.open_app_settings(None, cx);
                 }
             }));
+
+        let kbd_shortcut = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
+        let search_bar = h_flex()
+            .id("side-search-btn")
+            .occlude()
+            .mx_2p5()
+            .mb_2()
+            .h(px(30.))
+            .px_2p5()
+            .gap_2()
+            .items_center()
+            .rounded(px(8.))
+            .bg(c(pal::BG))
+            .border_1()
+            .border_color(c(pal::LINE))
+            .cursor_pointer()
+            .hover(|s| s.border_color(c(pal::FAINT)).bg(c(pal::HOVER)))
+            .child(Icon::new(IconName::Search).size_3p5().text_color(c(pal::FAINT)))
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(c(pal::MUTED)).child(t("Search or command…")))
+            .child(
+                div()
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(c(pal::SIDEBAR))
+                    .border_1()
+                    .border_color(c(pal::LINE))
+                    .font_family(mono.clone())
+                    .text_size(px(10.))
+                    .text_color(c(pal::FAINT))
+                    .child(kbd_shortcut),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)));
 
         let adding = (connected && self.adding_bot).then(|| {
             h_flex().mx_2p5().pb_2().gap_1().child(div().flex_1().min_w_0().child(Input::new(&self.new_bot_input))).child(
@@ -683,49 +824,62 @@ impl BotnessApp {
         let open_tasks = self.model.tasks.iter().filter(|t| t.status != "done").count();
         let unread_events = self.activity_unread();
         let waiting_items = self.model.items.len();
+        let today = self.today_usage();
+        let today_str = (today.calls > 0 || today.input > 0 || today.output > 0).then(|| usage_short(&today));
 
-        let gauge = |id: &'static str, icon: Icon, tip: &'static str, on: bool, count: usize, amber: bool| {
+        let nav_row = |id: &'static str, icon: Icon, label: &'static str, on: bool, count: usize, amber: bool, right_hint: Option<String>| {
+            let icon_col = if on {
+                if amber { c(pal::AMBER) } else { c(pal::TEXT) }
+            } else if amber && count > 0 {
+                c(pal::AMBER)
+            } else {
+                c(pal::FAINT)
+            };
             h_flex()
                 .id(id)
-                .flex_1()
-                .h(px(28.))
-                .gap_1()
+                .relative()
+                .h(px(30.))
+                .px_2p5()
+                .gap_2p5()
                 .items_center()
-                .justify_center()
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .border_1()
-                .text_xs()
+                .text_size(px(12.5))
                 .cursor_pointer()
-                .when(on, |d| d.bg(c(pal::SURFACE)).border_color(c(pal::LINE)).text_color(c(pal::TEXT)))
-                .when(!on && amber && count > 0, |d| d.bg(c(pal::AMBER_BG)).border_color(c(pal::AMBER).opacity(0.35)).text_color(c(pal::AMBER)))
+                .when(on, |d| {
+                    d.bg(c(pal::SURFACE))
+                        .border_color(c(pal::LINE))
+                        .text_color(c(pal::TEXT))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(6.))
+                                .bottom(px(6.))
+                                .w(px(2.5))
+                                .rounded_full()
+                                .bg(if amber { c(pal::AMBER) } else { c(pal::TEXT) }),
+                        )
+                })
+                .when(!on && amber && count > 0, |d| {
+                    d.bg(c(pal::AMBER_BG)).border_color(c(pal::AMBER).opacity(0.35)).text_color(c(pal::AMBER)).font_weight(FontWeight::MEDIUM)
+                })
                 .when(!on && !(amber && count > 0), |d| {
                     d.border_color(gpui::transparent_black()).text_color(c(pal::MUTED)).hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
                 })
-                .child(icon.size_3p5())
-                .when(count > 0, |d| d.child(div().font_family(mono.clone()).font_weight(FontWeight::SEMIBOLD).child(count.to_string())))
-                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
+                .child(div().w(px(16.)).flex_none().flex().justify_center().child(icon.size_3p5().text_color(icon_col)))
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .when(count > 0, |d| d.child(badge(count, amber)))
+                .when_some(right_hint.filter(|_| count == 0), |d, hint| {
+                    d.child(div().font_family(mono.clone()).text_size(px(11.)).text_color(c(pal::FAINT)).child(hint))
+                })
         };
 
-        let instrument_bar = h_flex()
+        let nav_section = v_flex()
             .mx_2p5()
-            .mb_2()
-            .p_1()
             .gap_0p5()
-            .rounded(px(9.))
-            .bg(c(pal::BG))
-            .border_1()
-            .border_color(c(pal::LINE))
-            .child(gauge("nav-events", Icon::new(IconName::Bell), t("Events"), self.activity_page, unread_events, false).on_click(cx.listener(
-                |this, _, _, cx| {
-                    if this.activity_page {
-                        this.activity_page = false;
-                        cx.notify();
-                    } else {
-                        this.open_activity(cx);
-                    }
-                },
-            )))
-            .child(gauge("nav-inbox", Icon::new(IconName::Inbox), t("Waiting on you"), self.inbox, waiting_items, true).on_click(cx.listener(
+            .child(nav_row("nav-inbox", Icon::new(IconName::Inbox), t("Waiting on you"), self.inbox, waiting_items, true, None).on_click(cx.listener(
                 |this, _, _, cx| {
                     if this.inbox {
                         this.inbox = false;
@@ -735,7 +889,17 @@ impl BotnessApp {
                     }
                 },
             )))
-            .child(gauge("nav-tasks", Icon::from(Ico::Package), t("Shared tasks"), self.tasks_page, open_tasks, false).on_click(cx.listener(
+            .child(nav_row("nav-events", Icon::new(IconName::Bell), t("Events"), self.activity_page, unread_events, false, None).on_click(cx.listener(
+                |this, _, _, cx| {
+                    if this.activity_page {
+                        this.activity_page = false;
+                        cx.notify();
+                    } else {
+                        this.open_activity(cx);
+                    }
+                },
+            )))
+            .child(nav_row("nav-tasks", Icon::from(Ico::Package), t("Shared tasks"), self.tasks_page, open_tasks, false, None).on_click(cx.listener(
                 |this, _, _, cx| {
                     if this.tasks_page {
                         this.tasks_page = false;
@@ -745,39 +909,79 @@ impl BotnessApp {
                     }
                 },
             )))
-            .child(gauge("nav-usage", Icon::new(IconName::ChartPie), t("Usage"), self.usage_page, 0, false).on_click(cx.listener(|this, _, _, cx| {
-                if this.usage_page {
-                    this.usage_page = false;
-                    cx.notify();
-                } else {
-                    this.open_usage(cx);
-                }
-            })));
+            .child(nav_row("nav-usage", Icon::new(IconName::ChartPie), t("Usage"), self.usage_page, 0, false, today_str).on_click(cx.listener(
+                |this, _, _, cx| {
+                    if this.usage_page {
+                        this.usage_page = false;
+                        cx.notify();
+                    } else {
+                        this.open_usage(cx);
+                    }
+                },
+            )));
 
         let running_count = self.model.bots.iter().filter(|b| b.status == BotStatus::Running).count();
         let total_count = self.model.bots.len();
+        let fleet_count_str = if running_count > 0 { format!("{running_count}/{total_count}") } else { total_count.to_string() };
         let fleet_header = h_flex()
             .px_3p5()
             .pb_1p5()
             .gap_1p5()
             .items_center()
             .text_xs()
-            .text_color(c(pal::FAINT))
-            .child(div().font_weight(FontWeight::MEDIUM).child(t("Agents")))
-            .when(total_count > 0, |d| d.child(div().font_family(mono.clone()).child(format!("{running_count}/{total_count}"))))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(pal::MUTED)).child(t("Agents")))
+            .when(total_count > 0, |d| {
+                d.child(
+                    div()
+                        .px_1p5()
+                        .rounded_full()
+                        .bg(c(pal::BG))
+                        .font_family(mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(if running_count > 0 { c(pal::GREEN) } else { c(pal::FAINT) })
+                        .child(fleet_count_str),
+                )
+            })
             .child(div().flex_1())
             .when(total_count > 1, |d| {
                 d.child(
                     div()
                         .id("side-race-btn")
-                        .p_1()
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .text_color(c(pal::FAINT))
+                        .text_color(c(pal::MUTED))
                         .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
                         .child(Icon::from(Ico::Columns2).size_3())
                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("Parallel race")).build(window, cx))
                         .on_click(cx.listener(|this, _, window, cx| this.open_repo_modal(true, None, window, cx))),
+                )
+            })
+            .when(connected && !self.adding_bot, |d| {
+                d.child(
+                    h_flex()
+                        .id("new-bot")
+                        .occlude()
+                        .h(px(22.))
+                        .px_2()
+                        .gap_1()
+                        .items_center()
+                        .rounded(px(6.))
+                        .bg(c(pal::SURFACE).opacity(0.65))
+                        .border_1()
+                        .border_color(c(pal::LINE))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(c(pal::TEXT).opacity(0.9))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(pal::HOVER)).border_color(c(pal::FAINT)).text_color(c(pal::TEXT)))
+                        .child(Icon::new(IconName::Plus).size(px(11.)))
+                        .child(t("Add"))
+                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(t("New bot")).build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_new_bot_modal(window, cx))),
                 )
             });
 
@@ -851,9 +1055,8 @@ impl BotnessApp {
                 h_flex()
                     .h(px(SIDE_TOP))
                     .flex_none()
-                    .pl(px(14.))
-                    .pr_2p5()
-                    .gap_1p5()
+                    .px_3p5()
+                    .gap_2()
                     .items_center()
                     .child(
                         h_flex()
@@ -876,23 +1079,21 @@ impl BotnessApp {
                             .px_1p5()
                             .py_0p5()
                             .rounded(px(5.))
-                            .bg(c(pal::BG))
-                            .border_1()
-                            .border_color(c(pal::LINE))
                             .font_family(mono)
-                            .text_xs()
-                            .text_color(c(pal::MUTED))
+                            .text_size(px(11.))
+                            .text_color(c(pal::FAINT))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(c(pal::TEXT)).border_color(c(pal::FAINT)))
+                            .hover(|s| s.bg(c(pal::HOVER)).text_color(c(pal::TEXT)))
                             .child(self.active_env_label())
                             .on_click(cx.listener(|this, _, _, cx| this.open_app_settings(Some(3), cx))),
                     )
                     .child(div().flex_1())
-                    .when(connected && !self.adding_bot, |d| d.child(new_bot))
                     .child(app_settings_btn),
             )
             .when_some(conn, |d, msg| d.child(div().px_3p5().pb_1p5().text_xs().text_color(c(pal::ROSE)).child(msg)))
-            .child(instrument_bar)
+            .child(search_bar)
+            .child(nav_section)
+            .child(div().mx_3p5().my_2p5().h(px(1.)).bg(c(pal::LINE)))
             .child(fleet_header)
             .children(adding)
             .child(

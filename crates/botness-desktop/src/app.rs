@@ -84,7 +84,7 @@ const COLUMN: f32 = 820.;
 const LANE: f32 = 720.;
 const LANE_PAD: f32 = 32.;
 /// サイドバーの幅（Orca 流の 2 段ステータスカードと 4 連計器バーが収まる重厚幅）
-const SIDEBAR_W: f32 = 272.;
+const SIDEBAR_W: f32 = 280.;
 /// 会話の本文の列（最大 LANE 幅と左右の余白）を中央に置く。子の幅が決まるので長い文や表も必ず列内で折り返す
 fn centered(child: impl IntoElement) -> Div {
     h_flex().w_full().min_w_0().justify_center().child(div().w_full().max_w(px(LANE + 2. * LANE_PAD)).min_w_0().overflow_x_hidden().child(child))
@@ -150,16 +150,12 @@ const OUTPUT_LINE_CHOICES: [usize; 4] = [1, 3, 10, 30];
 /// 開閉の矢印の回転と、開いた中身が現れるまでの時間
 const MORPH: Duration = Duration::from_millis(220);
 /// サイドバーのグループ見出しの高さと、2 段組 Bot カード（単独・グループ内）・行間の高さ
-const BOT_ROW: f32 = 34.;
+const BOT_ROW: f32 = 38.;
 const BOT_CARD_H: f32 = 54.;
-const BOT_NESTED_H: f32 = 42.;
+const BOT_NESTED_H: f32 = 36.;
 const SIDE_ROW_GAP: f32 = 3.;
 /// ウィンドウ最下部のグローバル・ステータスバー（計器フッター）の高さ
 const STATUS_BAR_H: f32 = 26.;
-/// サイドバーの行の内側の左右の余白、アイコンと文字の間、アイコン（アバター）の幅（T3 Code の px-2.5・gap-2.5）
-const ROW_PAD: f32 = 10.;
-const ROW_GAP: f32 = 10.;
-const ROW_ICON: f32 = 18.;
 /// 返答で終わっていない作業のまとまりで、畳まずに出す最近の手順の数
 const RECENT_STEPS: usize = 4;
 /// 会話を遡る目印の欄の幅（押せる範囲）、目印 1 つの最大の高さ（多いと縮める）、乗せたときに出すカードの幅
@@ -2915,6 +2911,9 @@ impl BotnessApp {
 
     /// サイドバーで選んだ Bot カードの重厚な枠＋左アクセント線。選び直した直後は前の位置・高さから補間して滑らせる
     fn sel_highlight(&self) -> Option<AnyElement> {
+        if self.app_settings || self.inbox || self.usage_page || self.activity_page || self.tasks_page {
+            return None;
+        }
         let rows = crate::model::side_rows(&self.model.bots, &self.collapsed_groups);
         let (to_y, to_h) = Self::side_row_metrics(&rows, self.sel_ix?)?;
         let accent = self
@@ -2924,14 +2923,14 @@ impl BotnessApp {
             .unwrap_or_else(|| c(pal::TEXT));
         let hl = div()
             .absolute()
-            .left(px(8.))
-            .right(px(8.))
+            .left(px(10.))
+            .right(px(10.))
             .rounded(px(9.))
             .bg(c(pal::SURFACE))
             .border_1()
             .border_color(c(pal::LINE))
             .overflow_hidden()
-            .child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(2.5)).rounded_full().bg(accent));
+            .child(div().absolute().left_0().top(px(8.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(accent));
         Some(match self.sel_from.and_then(|(prev, at)| (at.elapsed() < MORPH).then_some((prev?, at))) {
             Some((prev_ix, at)) => {
                 let (from_y, from_h) = Self::side_row_metrics(&rows, prev_ix).unwrap_or((to_y, to_h));
